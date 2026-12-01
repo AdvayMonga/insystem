@@ -5,7 +5,9 @@ An LLM inference engine, written from scratch in Rust.
 - **Core/executor split:** a model-independent core (continuous batching, one token budget for chunked prefill and decode, preemption by recompute) sends the executor only what changed each step; steps can be pipelined so scheduling overlaps the forward pass.
 - **KV cache for mixed layer kinds:** full-attention and sliding-window layers get their own block pools; prefix caching keys every pool by one stable 128-bit block hash (`crates/kvkey`) that routers and stores can compute too.
 - **Block store tier:** `--kv-store-gb` keeps blocks the cache evicts and loads them back on later prefix hits.
-- **Router interface:** `GET /kv/events` (vLLM-shaped prefix events), `GET /kv/info` (hash root, block size), `/metrics` (load).
+- **Session router:** `insystem router --engine URL ...` keeps each agent session on the engine it started on (by `X-Session-ID` / `X-Correlation-ID`), spreads new sessions, and moves sessions off an engine that stops answering.
+- **Router interface on each engine:** `GET /kv/events` (vLLM-shaped prefix events), `GET /kv/info` (hash root, block size), `/metrics` (load).
+- **Trace replay:** `insystem replay` runs AgentX traces through the real scheduler and KV cache on simulated GPUs, one or many behind a simulated router.
 - **Forward pass generated from a model spec:** Hugging Face configs (Llama, Mistral, Qwen2, Qwen3, Qwen3-MoE) or a hand-written `insystem.json` build a graph of unfused ops; fusion passes rewrite it and it lowers to an inspectable, per-op-profiled program.
 - **Kernel registry with live swapping:** kernels are named variants. `POST /admin/kernels` repacks the weights, checks the new kernels against the current ones on a probe batch, and keeps them only if they match.
 - **OpenAI-compatible server:** completions and chat, streaming, token-id prompts, `ignore_eos`, `/metrics`.

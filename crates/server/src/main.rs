@@ -4,6 +4,7 @@ mod engine_thread;
 mod http;
 mod kbench;
 mod replay;
+mod router;
 mod text;
 
 use std::path::PathBuf;
@@ -48,6 +49,8 @@ enum Cmd {
     Check(check::CheckArgs),
     /// Replay agentic traces through the scheduler and KV cache with a simulated executor
     Replay(replay::ReplayArgs),
+    /// Route requests to engines, keeping each session on the engine it started on
+    Router(router::RouterArgs),
     /// Print the model spec and the compiled forward program.
     Inspect {
         #[arg(long)]
@@ -176,6 +179,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Bench(a) => bench::run(a),
         Cmd::Check(a) => check::run(a),
         Cmd::Replay(a) => replay::run(a),
+        Cmd::Router(a) => router::run(a),
         Cmd::Inspect { model } => {
             let spec = insystem_model::hf::load_spec(&model)?;
             println!("{}", serde_json::to_string_pretty(&spec)?);
