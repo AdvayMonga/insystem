@@ -105,9 +105,8 @@ const PROBE_TOKENS: usize = 48;
 /// A zeroed buffer whose pages are all touched now, so no step pays first-touch page faults.
 fn prefaulted(n: usize) -> Vec<u16> {
     use rayon::prelude::*;
-    let mut v: Vec<u16> = Vec::with_capacity(n);
-    // SAFETY: every element is written below before the vector is read.
-    unsafe { v.set_len(n) };
+    // The allocation's pages are mapped lazily; writing them from every thread maps them now.
+    let mut v = vec![0u16; n];
     v.par_chunks_mut(1 << 16).for_each(|c| c.fill(0));
     v
 }
