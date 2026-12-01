@@ -2,9 +2,10 @@
 //!
 //! [`program::compile`] turns a [`insystem_model::ModelSpec`] into a [`program::Program`]: the
 //! flat list of ops one forward pass runs, over named scratch buffers. [`weights::ModelWeights`]
-//! holds the weights packed for the selected kernels. [`executor::CpuExecutor`] runs the program
-//! for each [`insystem_core::BatchPlan`], samples, and can swap kernels on the live engine after
-//! checking the new ones against the current ones on a probe batch.
+//! holds the weights packed for the selected kernels. [`executor::CpuExecutor`] keeps sequence
+//! state in [`insystem_core::Rows`], runs the program on each step's
+//! [`insystem_core::BatchPlan`], samples, and can swap kernels on the live engine after checking
+//! the new ones against the current ones on a probe batch.
 
 pub mod executor;
 pub mod profile;

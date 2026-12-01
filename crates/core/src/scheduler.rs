@@ -1,25 +1,27 @@
 //! Continuous-batching scheduler with one token budget for prefill and decode.
 //!
-//! Each step every sequence wants `len(tokens) - num_computed` more tokens computed: one for a
-//! decoding sequence, the rest of the prompt for a prefilling one. Running sequences are served
-//! first, in admission order, then waiting sequences are admitted while the token budget and the
-//! sequence cap allow. A prompt longer than the remaining budget is computed in chunks over
-//! several steps. When the cache cannot grow a running sequence, the most recently admitted
-//! sequence is preempted: its blocks are released and it is recomputed from its tokens later.
+//! Each step every running sequence wants its next input computed: the rest of its known tokens
+//! (a prefill, chunked to the budget), else one decode step on the token its last in-flight step
+//! will sample. Running sequences are served first, in admission order, then waiting sequences
+//! are admitted while the budget and the sequence cap allow. When the cache cannot grow a running
+//! sequence, the most recently admitted one is preempted: the executor drops it and it is
+//! recomputed later from its tokens.
 //!
-//! With speculative tokens enabled, a greedy decoding sequence also carries up to K draft tokens
-//! copied from what followed the most recent earlier occurrence of its last 3 (else 2) tokens.
-//! All of them are computed and sampled in one step; the longest prefix of drafts that matches
-//! the samples is accepted, plus the first sample that differs, so the output is the same as
-//! decoding one token per step.
+//! Steps are pipelined: a step can be scheduled while earlier ones are still running, so a
+//! sequence's tokens are known only up to its last returned step. The scheduler therefore counts
+//! each sequence's in-flight work (steps that will sample, the drafts they may still accept) and
+//! reserves blocks and length for the most it can produce. A sequence that finishes may already
+//! be part of a later step; that step's output for it is dropped. Blocks are given back only once
+//! no submitted step can still write them. Each sequence carries an epoch that changes when it
+//! is preempted, so results of steps scheduled before the preemption are dropped too.
 
 use std::collections::VecDeque;
 
 use insystem_kvkey::BlockHash;
 
 use crate::kv::BlockManager;
-use crate::plan::{BatchPlan, SamplerSpec, SeqSlice, StepOutput};
 use crate::request::{FinishReason, Request, RequestId, RequestOutput, SamplingParams};
+use crate::step::{NewSeq, Sampling, SeqStep, StepDelta, StepResult};
 
 #[derive(Clone, Debug)]
 pub struct SchedulerConfig {
@@ -27,6 +29,7 @@ pub struct SchedulerConfig {
     pub max_num_batched_tokens: usize,
     pub max_model_len: usize,
     pub eos_token_ids: Vec<u32>,
+    /// Most draft tokens per greedy decode step; 0 turns speculation off.
     pub num_speculative_tokens: usize,
     /// Start of every request's block hash chain (see `insystem_kvkey`).
     pub kv_root: BlockHash,
@@ -34,46 +37,47 @@ pub struct SchedulerConfig {
 
 struct Seq {
     id: RequestId,
+    epoch: u32,
+    /// Tokens known to the core: the prompt, then every returned output token.
     tokens: Vec<u32>,
     num_prompt: usize,
-    num_computed: usize,
+    /// Positions scheduled so far, not counting drafts.
+    num_scheduled: usize,
+    /// In-flight steps that will sample, and the drafts they may still accept.
+    inflight_samples: usize,
+    inflight_drafts: usize,
     blocks: Vec<u32>,
-    /// Chain start for this request: the root, salted if the request carries a cache salt.
     hash_start: BlockHash,
     hashes: Vec<BlockHash>,
     params: SamplingParams,
+    sampling: Sampling,
+    /// The executor holds this sequence's state.
+    known_to_executor: bool,
     num_cached_tokens: usize,
     reported_cached: bool,
-    draft: Vec<u32>,
-}
-
-/// Draft tokens: what followed the most recent earlier occurrence of the last 3 (else 2) tokens.
-fn propose(tokens: &[u32], k: usize) -> Vec<u32> {
-    let len = tokens.len();
-    let lo = len.saturating_sub(4096);
-    for n in [3usize, 2] {
-        if len <= n {
-            continue;
-        }
-        let suffix = &tokens[len - n..];
-        let mut i = len - n;
-        while i > lo {
-            i -= 1;
-            if &tokens[i..i + n] == suffix {
-                let end = (i + n + k).min(len);
-                if end > i + n {
-                    return tokens[i + n..end].to_vec();
-                }
-            }
-        }
-    }
-    Vec::new()
 }
 
 impl Seq {
-    fn num_generated(&self) -> usize {
-        self.tokens.len() - self.num_prompt
+    /// Fewest output tokens once in-flight steps return.
+    fn min_generated(&self) -> usize {
+        self.tokens.len() - self.num_prompt + self.inflight_samples
     }
+    /// Most tokens once in-flight steps return.
+    fn max_len(&self) -> usize {
+        self.tokens.len() + self.inflight_samples + self.inflight_drafts
+    }
+    /// Positions that may hold KV once in-flight steps return.
+    fn max_positions(&self) -> usize {
+        self.num_scheduled + self.inflight_drafts
+    }
+}
+
+/// What one sequence was given in a submitted step.
+struct Scheduled {
+    id: RequestId,
+    epoch: u32,
+    max_drafts: usize,
+    samples: bool,
 }
 
 pub struct Scheduler {
@@ -81,25 +85,35 @@ pub struct Scheduler {
     pub kv: BlockManager,
     waiting: VecDeque<Seq>,
     running: Vec<Seq>,
-    scheduled: Vec<(usize, usize)>,
-    step: u64,
+    /// Submitted steps whose results have not returned, oldest first.
+    inflight: VecDeque<(u64, Vec<Scheduled>)>,
+    /// Blocks to release once the result of the given step has returned.
+    deferred_free: Vec<(u64, Vec<u32>)>,
+    /// Sequences the executor must drop, sent with the next step.
+    to_drop: Vec<RequestId>,
+    next_step: u64,
     pub num_preemptions: u64,
     pub aborted: Vec<RequestOutput>,
     pub spec_proposed: u64,
     pub spec_accepted: u64,
 }
 
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d049bb133111eb);
-    x ^ (x >> 31)
-}
-
 impl Scheduler {
     pub fn new(cfg: SchedulerConfig, kv: BlockManager) -> Self {
-        Self { cfg, kv, waiting: VecDeque::new(), running: Vec::new(), scheduled: Vec::new(), step: 0, num_preemptions: 0, aborted: Vec::new(), spec_proposed: 0, spec_accepted: 0 }
+        Self {
+            cfg,
+            kv,
+            waiting: VecDeque::new(),
+            running: Vec::new(),
+            inflight: VecDeque::new(),
+            deferred_free: Vec::new(),
+            to_drop: Vec::new(),
+            next_step: 0,
+            num_preemptions: 0,
+            aborted: Vec::new(),
+            spec_proposed: 0,
+            spec_accepted: 0,
+        }
     }
 
     pub fn add(&mut self, req: Request) -> anyhow::Result<()> {
@@ -112,11 +126,16 @@ impl Scheduler {
         );
         let blocks_needed = (req.prompt.len() + 1).div_ceil(self.kv.block_size);
         anyhow::ensure!(blocks_needed <= self.kv.num_blocks(), "prompt does not fit the KV cache");
+        let p = &req.params;
+        let sampling = Sampling { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, seed: p.seed.unwrap_or(req.id) };
         self.waiting.push_back(Seq {
             id: req.id,
+            epoch: 0,
             num_prompt: req.prompt.len(),
             tokens: req.prompt,
-            num_computed: 0,
+            num_scheduled: 0,
+            inflight_samples: 0,
+            inflight_drafts: 0,
             blocks: Vec::new(),
             hash_start: match &req.cache_salt {
                 Some(salt) => insystem_kvkey::salted(self.cfg.kv_root, salt),
@@ -124,21 +143,24 @@ impl Scheduler {
             },
             hashes: Vec::new(),
             params: req.params,
+            sampling,
+            known_to_executor: false,
             num_cached_tokens: 0,
             reported_cached: false,
-            draft: Vec::new(),
         });
         Ok(())
     }
 
     pub fn abort(&mut self, id: RequestId) {
-        if let Some(i) = self.waiting.iter().position(|s| s.id == id) {
-            let s = self.waiting.remove(i).unwrap();
-            self.kv.release(&s.blocks);
-            self.aborted.push(Self::finish_output(&s, FinishReason::Abort));
+        let s = if let Some(i) = self.waiting.iter().position(|s| s.id == id) {
+            self.waiting.remove(i)
         } else if let Some(i) = self.running.iter().position(|s| s.id == id) {
-            let s = self.running.remove(i);
-            self.kv.release(&s.blocks);
+            Some(self.running.remove(i))
+        } else {
+            None
+        };
+        if let Some(mut s) = s {
+            self.retire(&mut s);
             self.aborted.push(Self::finish_output(&s, FinishReason::Abort));
         }
     }
@@ -153,249 +175,220 @@ impl Scheduler {
     pub fn num_running(&self) -> usize {
         self.running.len()
     }
+    pub fn num_inflight(&self) -> usize {
+        self.inflight.len()
+    }
     pub fn has_work(&self) -> bool {
-        !self.waiting.is_empty() || !self.running.is_empty()
+        !self.waiting.is_empty() || !self.running.is_empty() || !self.inflight.is_empty()
+    }
+
+    /// Gives back a sequence's blocks (once no submitted step can write them), tells the
+    /// executor to drop it, and resets its progress so it can be recomputed.
+    fn retire(&mut self, s: &mut Seq) {
+        let blocks = std::mem::take(&mut s.blocks);
+        match self.inflight.back() {
+            Some(&(step, _)) => self.deferred_free.push((step, blocks)),
+            None => self.kv.release(&blocks),
+        }
+        if s.known_to_executor {
+            self.to_drop.push(s.id);
+            s.known_to_executor = false;
+        }
+        s.epoch += 1;
+        s.hashes.clear();
+        s.num_scheduled = 0;
+        s.inflight_samples = 0;
+        s.inflight_drafts = 0;
     }
 
     fn preempt_last(&mut self) {
         let mut s = self.running.pop().expect("preempt with nothing running");
-        self.kv.release(&s.blocks);
-        s.blocks.clear();
-        s.hashes.clear();
-        s.num_computed = 0;
+        self.retire(&mut s);
         self.num_preemptions += 1;
         self.waiting.push_front(s);
     }
 
-    fn blocks_for(&self, n_tokens: usize) -> usize {
-        n_tokens.div_ceil(self.kv.block_size)
+    fn blocks_for(&self, positions: usize) -> usize {
+        positions.div_ceil(self.kv.block_size)
     }
 
-    /// Picks this step's work and returns the plan. An empty plan means nothing to do.
-    pub fn schedule(&mut self) -> BatchPlan {
-        self.scheduled.clear();
+    /// Picks the next step's work. A delta without `seqs` means nothing can run now.
+    pub fn schedule(&mut self) -> StepDelta {
         let mut budget = self.cfg.max_num_batched_tokens;
+        let mut steps: Vec<SeqStep> = Vec::new();
+        let mut new_seqs: Vec<NewSeq> = Vec::new();
+        let mut record: Vec<Scheduled> = Vec::new();
         let mut preempted = false;
 
         let mut i = 0;
         while i < self.running.len() && budget > 0 {
             let s = &self.running[i];
-            let remaining = s.tokens.len() - s.num_computed;
-            let mut draft = Vec::new();
-            if remaining == 1 && self.cfg.num_speculative_tokens > 0 && s.params.temperature <= 0.0 {
-                let left = (s.params.max_tokens as usize)
-                    .saturating_sub(s.num_generated() + 1)
-                    .min(self.cfg.max_model_len.saturating_sub(s.tokens.len() + 1));
-                let k = self.cfg.num_speculative_tokens.min(left).min(budget - 1);
-                if k > 0 {
-                    draft = propose(&s.tokens, k);
-                }
-            }
-            let q = if remaining == 1 { 1 + draft.len() } else { remaining.min(budget) };
-            let need = self.blocks_for(s.num_computed + q).saturating_sub(s.blocks.len());
-            let mut fits = true;
-            while !self.kv.can_allocate(need) {
+            // With several decode steps in flight, scheduled positions run ahead of known tokens.
+            let known_left = s.tokens.len().saturating_sub(s.num_scheduled);
+            // A decode step feeds one token: the last known one, or the one an in-flight step
+            // will sample.
+            let (n, max_drafts) = if known_left > 1 {
+                (known_left.min(budget), 0)
+            } else if (known_left == 1 || s.num_scheduled < s.tokens.len() + s.inflight_samples)
+                && s.min_generated() < s.params.max_tokens as usize
+                && s.max_len() < self.cfg.max_model_len
+            {
+                let room = (s.params.max_tokens as usize - s.min_generated() - 1).min(self.cfg.max_model_len - s.max_len() - 1);
+                let k = if s.params.temperature <= 0.0 { self.cfg.num_speculative_tokens.min(room).min(budget - 1) } else { 0 };
+                (1, k)
+            } else {
+                // Waiting for an in-flight step, or it finishes when its results return.
+                i += 1;
+                continue;
+            };
+            let need = self.blocks_for(s.max_positions() + n + max_drafts).saturating_sub(s.blocks.len());
+            if !self.kv.can_allocate(need) {
+                // Free room by preempting the newest sequence. Its blocks may stay in use until
+                // in-flight steps return; then nothing more is scheduled this step.
                 preempted = true;
-                if self.running.len() - 1 == i {
-                    self.preempt_last();
-                    fits = false;
+                let victim_is_self = self.running.len() - 1 == i;
+                self.preempt_last();
+                if victim_is_self || !self.kv.can_allocate(need) {
                     break;
                 }
-                self.preempt_last();
             }
-            if !fits {
-                break;
-            }
-            let new = self.kv.allocate(need).unwrap();
-            self.spec_proposed += draft.len() as u64;
-            self.running[i].blocks.extend(new);
-            self.running[i].draft = draft;
-            self.scheduled.push((i, q));
-            budget -= q;
+            let new_blocks = self.kv.allocate(need).expect("checked");
+            let s = &mut self.running[i];
+            s.blocks.extend_from_slice(&new_blocks);
+            let samples = s.num_scheduled + n >= s.tokens.len();
+            s.num_scheduled += n;
+            s.inflight_samples += samples as usize;
+            s.inflight_drafts += max_drafts;
+            steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: max_drafts as u32, new_blocks });
+            record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts, samples });
+            budget -= n + max_drafts;
             i += 1;
         }
 
         while !preempted && budget > 0 && self.running.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
             let s = self.waiting.front_mut().unwrap();
-            let mut acquired = 0;
-            if s.num_computed == 0 && s.blocks.is_empty() {
-                // At least one token is always left to compute, so the last token is not matched.
-                let mut hashes = insystem_kvkey::block_hashes(s.hash_start, &s.tokens[..s.tokens.len() - 1], self.kv.block_size);
-                let blocks = self.kv.acquire_prefix(&hashes);
-                hashes.truncate(blocks.len());
-                acquired = blocks.len();
-                s.num_computed = blocks.len() * self.kv.block_size;
-                if !s.reported_cached {
-                    s.num_cached_tokens = s.num_computed;
-                }
-                s.blocks = blocks;
-                s.hashes = hashes;
-            }
-            let q = (s.tokens.len() - s.num_computed).min(budget);
-            let need = (s.num_computed + q).div_ceil(self.kv.block_size).saturating_sub(s.blocks.len());
+            // A prefix hit never covers the last token: at least one is computed to sample from.
+            let mut hashes = insystem_kvkey::block_hashes(s.hash_start, &s.tokens[..s.tokens.len() - 1], self.kv.block_size);
+            let hit = self.kv.acquire_prefix(&hashes);
+            hashes.truncate(hit.len());
+            let cached = hit.len() * self.kv.block_size;
+            let n = (s.tokens.len() - cached).min(budget);
+            let need = (cached + n).div_ceil(self.kv.block_size) - hit.len();
             if !self.kv.can_allocate(need) {
-                if acquired > 0 {
-                    let blocks = std::mem::take(&mut s.blocks);
-                    s.hashes.clear();
-                    s.num_computed = 0;
-                    self.kv.release(&blocks);
-                }
+                self.kv.release(&hit);
                 break;
             }
-            let new = self.kv.allocate(need).unwrap();
             let mut s = self.waiting.pop_front().unwrap();
-            s.blocks.extend(new);
-            self.running.push(s);
-            self.scheduled.push((self.running.len() - 1, q));
-            budget -= q;
-        }
-
-        self.build_plan()
-    }
-
-    fn build_plan(&mut self) -> BatchPlan {
-        let bs = self.kv.block_size;
-        let mut plan = BatchPlan { step: self.step, ..Default::default() };
-        self.step += 1;
-        let total: usize = self.scheduled.iter().map(|&(_, q)| q).sum();
-        plan.token_ids.reserve(total);
-        plan.positions.reserve(total);
-        plan.slot_mapping.reserve(total);
-        for &(idx, q) in &self.scheduled {
-            let s = &self.running[idx];
-            let start = s.num_computed;
-            let q_start = plan.token_ids.len() as u32;
-            for p in start..start + q {
-                plan.token_ids.push(if p < s.tokens.len() { s.tokens[p] } else { s.draft[p - s.tokens.len()] });
-                plan.positions.push(p as u32);
-                plan.slot_mapping.push(s.blocks[p / bs] * bs as u32 + (p % bs) as u32);
+            if !s.reported_cached {
+                s.num_cached_tokens = cached;
             }
-            let bt_start = plan.block_tables.len() as u32;
-            let n_blocks = (start + q).div_ceil(bs);
-            plan.block_tables.extend_from_slice(&s.blocks[..n_blocks]);
-            let sample = if start + q >= s.tokens.len() {
-                let seed = s.params.seed.unwrap_or(s.id);
-                Some(SamplerSpec {
-                    temperature: s.params.temperature,
-                    top_k: s.params.top_k,
-                    top_p: s.params.top_p,
-                    rng_seed: mix64(seed ^ mix64(s.num_generated() as u64 + 1)),
-                })
-            } else {
-                None
-            };
-            if q > 1 && s.draft.is_empty() {
-                plan.num_prefill_tokens += q as u32;
-            }
-            plan.seqs.push(SeqSlice {
-                seq_id: s.id,
-                q_start,
-                q_len: q as u32,
-                ctx_len: (start + q) as u32,
-                bt_start,
-                bt_len: n_blocks as u32,
-                sample,
-                n_sample: if sample.is_some() { (start + q + 1 - s.tokens.len()) as u32 } else { 0 },
+            s.blocks = hit;
+            s.blocks.extend(self.kv.allocate(need).expect("checked"));
+            s.hashes = hashes;
+            s.num_scheduled = cached + n;
+            let samples = s.num_scheduled == s.tokens.len();
+            s.inflight_samples = samples as usize;
+            s.known_to_executor = true;
+            new_seqs.push(NewSeq {
+                id: s.id,
+                tokens: s.tokens.clone(),
+                num_prompt: s.num_prompt as u32,
+                num_computed: cached as u32,
+                blocks: s.blocks.clone(),
+                sampling: s.sampling,
             });
+            steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: 0, new_blocks: Vec::new() });
+            record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts: 0, samples });
+            self.running.push(s);
+            budget -= n;
         }
-        plan
+
+        let step = self.next_step;
+        if steps.is_empty() {
+            return StepDelta { step, ..Default::default() };
+        }
+        self.next_step += 1;
+        self.inflight.push_back((step, record));
+        StepDelta { step, finished: std::mem::take(&mut self.to_drop), new_seqs, seqs: steps }
     }
 
-    /// Applies the executor's output to the sequences scheduled by the last [`Self::schedule`].
-    pub fn update(&mut self, out: &StepOutput) -> Vec<RequestOutput> {
+    /// Applies the result of the oldest in-flight step.
+    pub fn update(&mut self, res: &StepResult) -> anyhow::Result<Vec<RequestOutput>> {
+        let (step, record) = self.inflight.pop_front().ok_or_else(|| anyhow::anyhow!("result for step {} with none in flight", res.step))?;
+        anyhow::ensure!(res.step == step && res.seqs.len() == record.len(), "result for step {} ({} seqs), expected step {step} ({} seqs)", res.step, res.seqs.len(), record.len());
         let bs = self.kv.block_size;
         let mut results = std::mem::take(&mut self.aborted);
-        let mut sampled = out.sampled.iter();
         let mut finished_idx = Vec::new();
-        let scheduled = std::mem::take(&mut self.scheduled);
-        for &(idx, q) in &scheduled {
+        for (sc, r) in record.iter().zip(&res.seqs) {
+            anyhow::ensure!(r.id == sc.id, "step {step}: result for seq {} where {} was scheduled", r.id, sc.id);
+            let Some(idx) = self.running.iter().position(|s| s.id == sc.id && s.epoch == sc.epoch) else { continue };
             let s = &mut self.running[idx];
-            let start = s.num_computed;
+            s.inflight_drafts -= sc.max_drafts;
+            if !sc.samples {
+                continue;
+            }
+            s.inflight_samples -= 1;
+            anyhow::ensure!(!r.tokens.is_empty() && r.tokens.len() <= 1 + sc.max_drafts, "step {step}: seq {} returned {} tokens", sc.id, r.tokens.len());
+            let accepted = r.tokens.len() - 1;
+            self.spec_proposed += r.num_drafts as u64;
+            self.spec_accepted += accepted as u64;
+            // Accepted drafts were computed in place of later decode inputs.
+            s.num_scheduled += accepted;
             let mut new_tokens = Vec::new();
             let mut new_logprobs = Vec::new();
             let mut finished = None;
-            if start + q < s.tokens.len() {
-                s.num_computed += q;
-            } else {
-                // The fed token plus each accepted draft now has valid KV; the first sample that
-                // differs from its draft (or the sample after the last draft) is the next token.
-                let draft = std::mem::take(&mut s.draft);
-                let mut accepted = 0;
-                for (i, smp) in sampled.by_ref().take(1 + draft.len()).enumerate() {
-                    if new_tokens.len() == i && (i == 0 || draft[i - 1] == new_tokens[i - 1]) {
-                        new_tokens.push(smp.token);
-                        new_logprobs.push(smp.logprob);
-                        if i > 0 {
-                            accepted += 1;
-                        }
-                    }
+            for (&tok, &lp) in r.tokens.iter().zip(&r.logprobs) {
+                s.tokens.push(tok);
+                new_tokens.push(tok);
+                new_logprobs.push(lp);
+                let is_eos = self.cfg.eos_token_ids.contains(&tok);
+                if (is_eos && !s.params.ignore_eos) || s.params.stop_token_ids.contains(&tok) {
+                    finished = Some(FinishReason::Stop);
+                } else if s.tokens.len() - s.num_prompt >= s.params.max_tokens as usize || s.tokens.len() >= self.cfg.max_model_len {
+                    finished = Some(FinishReason::Length);
                 }
-                assert!(!new_tokens.is_empty(), "executor returned too few samples");
-                self.spec_accepted += accepted;
-                s.num_computed = s.tokens.len() + accepted as usize;
-                let mut kept = 0;
-                for &tok in &new_tokens {
-                    s.tokens.push(tok);
-                    kept += 1;
-                    let is_eos = self.cfg.eos_token_ids.contains(&tok);
-                    if (is_eos && !s.params.ignore_eos) || s.params.stop_token_ids.contains(&tok) {
-                        finished = Some(FinishReason::Stop);
-                    } else if s.num_generated() >= s.params.max_tokens as usize || s.tokens.len() >= self.cfg.max_model_len {
-                        finished = Some(FinishReason::Length);
-                    }
-                    if finished.is_some() {
-                        break;
-                    }
+                if finished.is_some() {
+                    break;
                 }
-                new_tokens.truncate(kept);
-                new_logprobs.truncate(kept);
-                s.num_computed = s.num_computed.min(s.tokens.len() - 1);
             }
-            let full = s.num_computed / bs;
-            while s.hashes.len() < full {
+            // Every known token but the last has its KV computed; register the full blocks.
+            while s.hashes.len() < (s.tokens.len() - 1) / bs {
                 let k = s.hashes.len();
                 let parent = if k == 0 { s.hash_start } else { s.hashes[k - 1] };
                 let h = insystem_kvkey::chain(parent, &s.tokens[k * bs..(k + 1) * bs], &[]);
                 s.hashes.push(h);
                 self.kv.register(s.blocks[k], h);
             }
-            if new_tokens.is_empty() {
-                continue;
-            }
             let cached = if s.reported_cached { 0 } else { s.num_cached_tokens };
             s.reported_cached = true;
-            results.push(RequestOutput {
-                id: s.id,
-                new_tokens,
-                logprobs: new_logprobs,
-                finished,
-                num_prompt_tokens: s.num_prompt,
-                num_cached_tokens: cached,
-            });
+            results.push(RequestOutput { id: s.id, new_tokens, logprobs: new_logprobs, finished, num_prompt_tokens: s.num_prompt, num_cached_tokens: cached });
             if finished.is_some() {
                 finished_idx.push(idx);
             }
         }
-        self.scheduled = scheduled;
-        self.scheduled.clear();
-        if !finished_idx.is_empty() {
-            finished_idx.sort_unstable();
-            for &idx in finished_idx.iter().rev() {
-                let s = self.running.remove(idx);
-                self.kv.release(&s.blocks);
-            }
+        finished_idx.sort_unstable();
+        for &idx in finished_idx.iter().rev() {
+            let mut s = self.running.remove(idx);
+            self.retire(&mut s);
         }
-        results
+        let (ready, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_free).into_iter().partition(|&(after, _)| after <= step);
+        self.deferred_free = later;
+        for (_, blocks) in ready {
+            self.kv.release(&blocks);
+        }
+        Ok(results)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::Sampled;
+    use crate::rows::Rows;
 
-    fn sched(blocks: usize, budget: usize) -> Scheduler {
+    fn sched(blocks: usize, budget: usize, k: usize) -> Scheduler {
         Scheduler::new(
-            SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: budget, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test") },
+            SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: budget, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: k, kv_root: insystem_kvkey::root("test") },
             BlockManager::new(blocks, 4, true),
         )
     }
@@ -404,98 +397,117 @@ mod tests {
         Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
     }
 
-    fn run_to_end(s: &mut Scheduler) -> Vec<RequestOutput> {
+    /// A fake model whose next token is a fixed function of the current one, run through the
+    /// same executor-side state as a real executor, with up to `depth` steps in flight.
+    fn run(s: &mut Scheduler, depth: usize) -> Vec<RequestOutput> {
+        let next = |t: u32| (t + 1) % 5 + 10;
+        let mut rows = Rows::new(s.kv.block_size);
+        let mut queue = VecDeque::new();
         let mut all = vec![];
-        for _ in 0..1000 {
-            let plan = s.schedule();
-            if plan.seqs.is_empty() {
-                break;
+        for _ in 0..10_000 {
+            while queue.len() < depth {
+                let d = s.schedule();
+                if d.seqs.is_empty() {
+                    break;
+                }
+                let plan = rows.apply(&d).unwrap();
+                let mut sampled = vec![];
+                for q in &plan.seqs {
+                    for r in 0..q.n_sample {
+                        let row = (q.q_start + q.q_len - q.n_sample + r) as usize;
+                        sampled.push(Sampled { token: next(plan.token_ids[row]), logprob: 0.0 });
+                    }
+                }
+                queue.push_back(rows.finish(&plan, &sampled).unwrap());
             }
-            let out = StepOutput { sampled: vec![crate::Sampled { token: 7, logprob: 0.0 }; plan.num_sampled()] };
-            all.extend(s.update(&out));
+            let Some(res) = queue.pop_front() else { break };
+            all.extend(s.update(&res).unwrap());
         }
+        assert!(!s.has_work());
         all
+    }
+
+    fn tokens_of(outs: &[RequestOutput], id: u64) -> Vec<u32> {
+        outs.iter().filter(|o| o.id == id).flat_map(|o| o.new_tokens.clone()).collect()
+    }
+
+    #[test]
+    fn first_step_is_a_budget_sized_chunk() {
+        let mut s = sched(64, 8, 0);
+        s.add(req(1, 20, 3)).unwrap();
+        let d = s.schedule();
+        assert_eq!(d.seqs[0].num_tokens, 8);
+        assert_eq!(d.new_seqs[0].tokens.len(), 20);
     }
 
     #[test]
     fn chunked_prefill_then_decode() {
-        let mut s = sched(64, 8);
+        let mut s = sched(64, 8, 0);
         s.add(req(1, 20, 3)).unwrap();
-        let p = s.schedule();
-        assert_eq!(p.num_tokens(), 8);
-        assert!(p.seqs[0].sample.is_none());
-        let outs = run_to_end(&mut s);
-        let toks: usize = outs.iter().map(|o| o.new_tokens.len()).sum();
-        assert_eq!(toks, 3);
+        let outs = run(&mut s, 1);
+        assert_eq!(tokens_of(&outs, 1).len(), 3);
         assert_eq!(outs.last().unwrap().finished, Some(FinishReason::Length));
         assert_eq!(s.kv.num_free(), 64);
     }
 
     #[test]
     fn prefix_cache_hit_on_second_request() {
-        let mut s = sched(64, 64);
+        let mut s = sched(64, 64, 0);
         s.add(req(1, 17, 1)).unwrap();
-        run_to_end(&mut s);
+        run(&mut s, 1);
         s.add(req(2, 17, 1)).unwrap();
-        let outs = run_to_end(&mut s);
+        let outs = run(&mut s, 1);
         assert_eq!(outs[0].num_cached_tokens, 16);
     }
 
-    /// A fake model whose next token is a fixed function of the current one.
-    fn run_model(s: &mut Scheduler) -> Vec<RequestOutput> {
-        let next = |t: u32| (t + 1) % 5 + 10;
-        let mut all = vec![];
-        for _ in 0..1000 {
-            let plan = s.schedule();
-            if plan.seqs.is_empty() {
-                break;
-            }
-            let mut sampled = vec![];
-            for q in &plan.seqs {
-                if q.sample.is_some() {
-                    for r in 0..q.n_sample {
-                        let row = (q.q_start + q.q_len - q.n_sample + r) as usize;
-                        sampled.push(crate::Sampled { token: next(plan.token_ids[row]), logprob: 0.0 });
-                    }
-                }
-            }
-            all.extend(s.update(&StepOutput { sampled }));
-        }
-        all
-    }
-
+    /// Pipelining and speculation change how work is batched, never the tokens.
     #[test]
-    fn speculative_matches_plain_decoding() {
-        let mut outs = vec![];
-        for k in [0, 4] {
-            let mut s = sched(64, 64);
-            s.cfg.num_speculative_tokens = k;
-            s.add(req(1, 9, 40)).unwrap();
-            let o = run_model(&mut s);
-            let toks: Vec<u32> = o.iter().flat_map(|x| x.new_tokens.clone()).collect();
-            assert_eq!(toks.len(), 40);
-            if k > 0 {
-                assert!(s.spec_accepted > 20, "accepted {}", s.spec_accepted);
-                assert!(o.len() < 20, "{} steps", o.len());
+    fn pipelined_and_speculative_match_plain() {
+        let mut want = None;
+        for depth in [1, 2, 3] {
+            for k in [0, 4] {
+                let mut s = sched(64, 64, k);
+                for id in 1..=3 {
+                    s.add(req(id, 5 + id as usize * 3, 30)).unwrap();
+                }
+                let outs = run(&mut s, depth);
+                let got: Vec<Vec<u32>> = (1..=3).map(|id| tokens_of(&outs, id)).collect();
+                assert!(got.iter().all(|t| t.len() == 30), "depth {depth} k {k}");
+                if k > 0 {
+                    assert!(s.spec_accepted > 30, "depth {depth}: accepted {}", s.spec_accepted);
+                }
+                assert_eq!(s.kv.num_free(), 64, "depth {depth} k {k}");
+                assert_eq!(*want.get_or_insert(got.clone()), got, "depth {depth} k {k}");
             }
-            assert_eq!(s.kv.num_free(), 64);
-            outs.push(toks);
         }
-        assert_eq!(outs[0], outs[1]);
     }
 
     #[test]
     fn preemption_recovers() {
-        // 6 blocks of 4 tokens; two requests that each grow to 12 tokens need 3 blocks + growth.
-        let mut s = sched(6, 64);
-        s.add(req(1, 9, 10)).unwrap();
-        s.add(req(2, 9, 10)).unwrap();
-        let outs = run_to_end(&mut s);
-        for id in [1, 2] {
-            let n: usize = outs.iter().filter(|o| o.id == id).map(|o| o.new_tokens.len()).sum();
-            assert_eq!(n, 10);
+        for depth in [1, 2] {
+            // 6 blocks of 4 tokens; two requests that each grow to 19 tokens cannot both fit.
+            let mut s = sched(6, 64, 0);
+            s.add(req(1, 9, 10)).unwrap();
+            s.add(req(2, 9, 10)).unwrap();
+            let outs = run(&mut s, depth);
+            for id in [1, 2] {
+                assert_eq!(tokens_of(&outs, id).len(), 10, "depth {depth}");
+            }
+            assert!(s.num_preemptions > 0);
+            assert_eq!(s.kv.num_free(), 6);
         }
-        assert!(s.num_preemptions > 0);
-        assert_eq!(s.kv.num_free(), 6);
+    }
+
+    #[test]
+    fn stop_token_mid_pipeline() {
+        // The fake model goes 1 → 12 → 13 → 14; stop at 14 while a later step is in flight.
+        let mut s = sched(64, 64, 0);
+        let mut r = req(1, 1, 50);
+        r.params.stop_token_ids = vec![14];
+        s.add(r).unwrap();
+        let outs = run(&mut s, 2);
+        assert_eq!(tokens_of(&outs, 1), vec![12, 13, 14]);
+        assert_eq!(outs.last().unwrap().finished, Some(FinishReason::Stop));
+        assert_eq!(s.kv.num_free(), 64);
     }
 }

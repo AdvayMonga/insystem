@@ -1,0 +1,99 @@
+//! The contract between the core and an executor.
+//!
+//! The core sends one [`StepDelta`] per step: only what changed since the last one. The executor
+//! keeps each sequence's state (its tokens, block table, progress and sampler) from the
+//! `new_seqs` that introduced it until a later delta lists it in `finished`, and builds the step's
+//! inputs itself. Decode steps carry no token ids: the executor feeds each sequence the token it
+//! sampled last, so the core can schedule step N+1 before step N's tokens are known.
+//!
+//! Every submitted delta yields exactly one [`StepResult`], in submission order.
+
+use serde::{Deserialize, Serialize};
+
+use crate::request::RequestId;
+
+/// Sampling settings of one sequence, resolved by the core.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sampling {
+    /// 0 means greedy.
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    /// The draw for output position `i` depends only on `(seed, i)`.
+    pub seed: u64,
+}
+
+/// A sequence the executor has not seen, or sees again after it was finished (preempted).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewSeq {
+    pub id: RequestId,
+    /// Every known token: the prompt, then any tokens generated before a preemption.
+    pub tokens: Vec<u32>,
+    pub num_prompt: u32,
+    /// Leading tokens whose KV is already in the cache (prefix hits).
+    pub num_computed: u32,
+    pub blocks: Vec<u32>,
+    pub sampling: Sampling,
+}
+
+/// One sequence's work this step.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SeqStep {
+    pub id: RequestId,
+    /// Tokens of known input to compute: a prefill chunk, or 1 for a decode step.
+    pub num_tokens: u32,
+    /// Most draft tokens the executor may add after a decode step's input.
+    pub max_drafts: u32,
+    /// Blocks appended to the sequence's block table before this step runs.
+    pub new_blocks: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StepDelta {
+    pub step: u64,
+    /// Sequences whose state the executor drops, before anything else in this delta.
+    pub finished: Vec<RequestId>,
+    pub new_seqs: Vec<NewSeq>,
+    pub seqs: Vec<SeqStep>,
+}
+
+impl StepDelta {
+    pub fn is_empty(&self) -> bool {
+        self.seqs.is_empty() && self.finished.is_empty() && self.new_seqs.is_empty()
+    }
+}
+
+/// Tokens a sequence produced this step: none for a prefill chunk that does not reach the end of
+/// its input, else the sampled token plus every accepted draft.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SeqResult {
+    pub id: RequestId,
+    pub tokens: Vec<u32>,
+    pub logprobs: Vec<f32>,
+    pub num_drafts: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StepResult {
+    pub step: u64,
+    /// One entry per `StepDelta::seqs` entry, in the same order.
+    pub seqs: Vec<SeqResult>,
+}
+
+/// What the executor's cache can hold, published once before the engine starts.
+#[derive(Clone, Debug)]
+pub struct CacheSpec {
+    pub block_size: usize,
+    pub num_blocks: usize,
+    /// Names the model and everything that determines the KV bytes (dtype, layout, sharding).
+    /// Block hashes are rooted at it, so caches with different fingerprints never share blocks.
+    pub fingerprint: String,
+}
+
+/// The forward pass, as seen by the core. `submit` may return before the step has run; `wait`
+/// returns the result of the oldest submitted step that has not been returned yet.
+pub trait Executor {
+    fn cache_spec(&self) -> CacheSpec;
+    fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()>;
+    fn wait(&mut self) -> anyhow::Result<StepResult>;
+}

@@ -1,9 +1,9 @@
-//! The contract between the core and an executor.
+//! One step's inputs as kernels read them.
 //!
-//! A [`BatchPlan`] is flat, struct-of-arrays data: one entry per scheduled token, one
-//! [`SeqSlice`] per scheduled sequence, and block tables in CSR form. The executor reads it and
-//! must not keep any request-to-cache mapping of its own: where each new token's K/V goes is
+//! A [`BatchPlan`] is flat, struct-of-arrays data: one entry per token computed this step, one
+//! [`SeqSlice`] per sequence, and block tables in CSR form. Where each new token's K/V goes is
 //! given by `slot_mapping`, and which slots a sequence reads is given by its block table.
+//! [`crate::rows::Rows`] builds it from the executor's sequence state.
 
 /// Per-row sampling settings, already resolved by the core.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,26 +63,4 @@ impl BatchPlan {
 pub struct Sampled {
     pub token: u32,
     pub logprob: f32,
-}
-
-/// `n_sample` entries per sequence with `sample.is_some()`, in plan order.
-#[derive(Clone, Debug, Default)]
-pub struct StepOutput {
-    pub sampled: Vec<Sampled>,
-}
-
-/// What the executor's cache can hold, published once before the engine starts.
-#[derive(Clone, Debug)]
-pub struct CacheSpec {
-    pub block_size: usize,
-    pub num_blocks: usize,
-    /// Names the model and everything that determines the KV bytes (dtype, layout, sharding).
-    /// Block hashes are rooted at it, so caches with different fingerprints never share blocks.
-    pub fingerprint: String,
-}
-
-/// The forward pass, as seen by the core.
-pub trait Executor {
-    fn cache_spec(&self) -> CacheSpec;
-    fn execute(&mut self, plan: &BatchPlan) -> anyhow::Result<StepOutput>;
 }

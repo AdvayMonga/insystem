@@ -199,3 +199,28 @@ weights (sampled bytes, so fine-tunes of one architecture never share keys), KV 
 block size and sharding. A request's `cache_salt` (as in vLLM's API) starts its chain from a
 salted root, which isolates tenants' prefix caches. The key crate has no dependencies on the
 engine so the router and stores can import it.
+
+**D29. The core sends the executor only what changed each step, the executor owns sequence
+state, and steps can be pipelined** (replaces D5's full `BatchPlan` per step as the boundary).
+A `StepDelta` carries sequences to drop, new sequences (tokens, cached prefix, blocks, sampler)
+and, per scheduled sequence, how many input tokens to compute, the most drafts allowed and the
+blocks appended. Decode steps carry no token ids: the executor feeds each sequence the token it
+sampled last. That lets the core schedule step N+1 before step N's tokens reach it, which is
+what keeps a GPU busy while the CPU schedules (vLLM's async scheduling, SGLang's overlap
+scheduler, both default now, +3–15% throughput). The same delta is what a multi-GPU executor
+broadcasts to its ranks (vLLM sends exactly this through a shared-memory ring).
+- `Rows` in the core is the executor-side state every executor shares (CPU, CUDA, test fakes):
+  it turns a delta into the flat `BatchPlan` kernels read and the sampled rows into results.
+- `Executor` is `submit(delta)` / `wait() -> StepResult`; `pipeline_depth` steps may be in
+  flight. Depth 1 is the synchronous reference; pipelined and speculative runs are tested to
+  produce exactly its tokens. The CPU executor runs a step inside `submit`, so it uses depth 1.
+- The bugs vLLM and SGLang hit in this design have rules of their own: the scheduler reserves
+  blocks and length for the most in-flight steps can produce; a sequence's blocks are released
+  only after the last submitted step that may write them returns; preemption is finishing plus
+  re-adding (vLLM's Model Runner V2 design), and an epoch per sequence drops results of steps
+  scheduled before it; a sequence that stops mid-pipeline wastes at most the step already
+  submitted.
+- N-gram drafting moved into the executor. In the core it would need step N's tokens to draft
+  for step N+1; in the executor the history is always current (vLLM V2 does the same on GPU).
+- Not decided yet, because they depend on the CUDA executor: building inputs on the GPU, the
+  two-phase forward/sample split for grammar-constrained sampling, and the broadcast transport.

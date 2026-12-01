@@ -1,15 +1,21 @@
 //! Model-independent engine core.
 //!
-//! The core owns every request, the scheduler and the KV block allocator. Each step it hands the
-//! executor one read-only [`plan::BatchPlan`] and gets back one sampled token per sampling row.
-//! It never touches weights, tensors or kernels.
+//! The core owns every request, the scheduler and the KV block allocator. Each step it sends the
+//! executor a [`step::StepDelta`] and later gets back a [`step::StepResult`] with the tokens each
+//! sequence produced. It never touches weights, tensors or kernels. [`rows::Rows`] is the
+//! executor-side half: the sequence state every executor keeps, and the flat
+//! [`plan::BatchPlan`] it builds for kernels.
 
 pub mod engine;
 pub mod kv;
 pub mod plan;
 pub mod request;
+pub mod rows;
 pub mod scheduler;
+pub mod step;
 
 pub use engine::{Engine, EngineConfig, EngineStats};
-pub use plan::{BatchPlan, CacheSpec, Executor, Sampled, SamplerSpec, SeqSlice, StepOutput};
+pub use plan::{BatchPlan, Sampled, SamplerSpec, SeqSlice};
 pub use request::{FinishReason, Request, RequestId, RequestOutput, SamplingParams};
+pub use rows::Rows;
+pub use step::{CacheSpec, Executor, NewSeq, Sampling, SeqResult, SeqStep, StepDelta, StepResult};

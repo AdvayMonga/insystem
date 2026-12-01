@@ -2,7 +2,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Context;
-use insystem_core::{BatchPlan, CacheSpec, Executor, Sampled, SamplerSpec, SeqSlice, StepOutput};
+use std::collections::VecDeque;
+
+use insystem_core::{BatchPlan, CacheSpec, Executor, Rows, Sampled, SamplerSpec, SeqSlice, StepDelta, StepResult};
 use insystem_kernels::attention::{AttnArgs, AttnSeq};
 use insystem_kernels::ops::{self, RopeTable};
 use insystem_kernels::par::{par_for, SendPtr};
@@ -83,6 +85,8 @@ pub struct CpuExecutor {
     probe_blocks: usize,
     rope: RopeTable,
     bufs: Bufs,
+    rows: Rows,
+    results: VecDeque<StepResult>,
     pub profile: Option<Profile>,
 }
 
@@ -129,7 +133,8 @@ impl CpuExecutor {
         let rope = RopeTable::new(spec.rope.rotary_dim.unwrap_or(d), spec.rope.theta, cfg.max_model_len.min(spec.max_position).max(PROBE_TOKENS), spec.rope.llama3_scaling);
         let program = compile(&spec);
         let profile = cfg.profile.then(Profile::default);
-        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, num_blocks, probe_blocks, rope, bufs: Bufs::default(), profile })
+        let rows = Rows::new(cfg.block_size);
+        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, num_blocks, probe_blocks, rope, bufs: Bufs::default(), rows, results: VecDeque::new(), profile })
     }
 
     pub fn config(&self) -> &ExecutorConfig {
@@ -325,7 +330,7 @@ impl CpuExecutor {
         }
     }
 
-    fn forward(&mut self, plan: &BatchPlan) -> StepOutput {
+    fn forward(&mut self, plan: &BatchPlan) -> Vec<Sampled> {
         let bt = &plan.block_tables;
         let attn_seqs: Vec<AttnSeq> = plan
             .seqs
@@ -362,7 +367,7 @@ impl CpuExecutor {
         }
         self.profile = prof;
         self.program.instrs = instrs;
-        StepOutput { sampled: out }
+        out
     }
 
     /// A one-sequence plan over the reserved probe blocks.
@@ -438,8 +443,16 @@ impl Executor for CpuExecutor {
         }
     }
 
-    fn execute(&mut self, plan: &BatchPlan) -> anyhow::Result<StepOutput> {
-        anyhow::ensure!(plan.num_tokens() > 0, "empty plan");
-        Ok(self.forward(plan))
+    /// Runs the step to completion; `wait` then returns its result.
+    fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()> {
+        let plan = self.rows.apply(&delta)?;
+        let sampled = if plan.num_tokens() > 0 { self.forward(&plan) } else { Vec::new() };
+        let res = self.rows.finish(&plan, &sampled)?;
+        self.results.push_back(res);
+        Ok(())
+    }
+
+    fn wait(&mut self) -> anyhow::Result<StepResult> {
+        self.results.pop_front().ok_or_else(|| anyhow::anyhow!("wait with no step submitted"))
     }
 }

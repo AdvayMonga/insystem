@@ -88,6 +88,10 @@ pub struct EngineArgs {
     /// Draft tokens per greedy sequence per step, proposed by n-gram lookup (0 = off).
     #[arg(long, default_value_t = 0)]
     pub num_speculative_tokens: usize,
+    /// Steps in flight: 2 schedules the next step while one runs. The CPU executor runs a step
+    /// inside submit, so it gains nothing from more than 1.
+    #[arg(long, default_value_t = 1)]
+    pub pipeline_depth: usize,
 }
 
 pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<CpuExecutor>> {
@@ -129,6 +133,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<CpuExecutor>> {
             enable_prefix_caching: !a.no_prefix_caching,
             eos_token_ids: eos,
             num_speculative_tokens: a.num_speculative_tokens,
+            pipeline_depth: a.pipeline_depth,
         },
         exec,
     )
