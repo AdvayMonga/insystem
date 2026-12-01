@@ -86,3 +86,21 @@ Rows: `replay_sweep_admission.jsonl`. Preemptions fall to near zero everywhere. 
 | 8 | 840K | 4M | 87.7% → 95.8% | 18.8K → 23.3K | 0.3 / 23 s → 0.2 / 3.0 s |
 | 16 | 420K | 4M | 40.9% → 95.6% | 9.0K → 19.7K | 170 / 293 s → 48 / 124 s |
 | 16 | 840K | 4M | 45.2% → 95.6% | 11.1K → 29.4K | 101 / 191 s → 11.5 / 48 s |
+
+### Routing across engines
+
+4 engines (840K KV tokens each), 32 concurrent sessions of 200, footprint admission. Rows: `replay_sweep_routing.jsonl`.
+
+| router | store | hit rate | tok/s per GPU | busiest GPU vs mean | TTFT p50 / p90 |
+|---|---|---|---|---|---|
+| round-robin | none | 31.8% | 10.1K | 1.01 | 10.1 / 121 s |
+| round-robin | 4M per engine | 78.7% | 16.1K | 1.01 | 1.2 / 30 s |
+| round-robin | 16M shared | 91.7% | 19.1K | 1.01 | 0.5 / 9.0 s |
+| least-loaded | 16M shared | 91.8% | 19.6K | 1.36 | 0.4 / 2.3 s |
+| prefix (Dynamo-style score) | 4M per engine | 85.5% | 18.2K | 1.21 | 0.4 / 9.9 s |
+| prefix (Dynamo-style score) | 16M shared | 92.7% | 20.0K | 1.21 | 0.3 / 2.5 s |
+| session-sticky | none | 74.5% | 16.0K | 1.13 | 0.3 / 36 s |
+| session-sticky | 4M per engine | 95.5% | 21.9K | 1.20 | 0.2 / 2.2 s |
+| session-sticky | 16M shared | 95.5% | 21.9K | 1.17 | 0.2 / 1.8 s |
+
+Session-sticky routing reaches the corpus's hit-rate ceiling (~96%) and the most throughput per GPU; with it, per-engine and shared stores perform the same. A shared store recovers most of the loss when routing ignores sessions.
