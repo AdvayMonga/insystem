@@ -57,3 +57,20 @@ Agentic (1024-token shared prefix, 4 turns of 128 new tokens, OSL 32), total tok
 | 8 | 669.6 / 0.8 s | 736.2 / 1.3 s | 17.6 / 34.5 s |
 
 llama.cpp completed every request without errors; its inter-token time grows to 1.4 s at c=32 and 10–18 s on the agentic load. In the agentic runs n-gram speculation adds 10–18% throughput: agent turns re-send their own context, so drafts are accepted.
+
+## Trace replay (AgentX corpus)
+
+`insystem replay --traces cc-traces-weka-062126-256k/traces.jsonl --sessions 100 --concurrency C --kv-tokens K --store-tokens S`: real Claude Code sessions through the scheduler and KV cache, simulated executor with a rough gpt-oss-120b on H100 cost model, gaps capped at 600 s. Rows: `replay_sweep.jsonl`.
+
+| sessions | KV tokens | store tokens | hit rate | preemptions | tok/s of GPU time | TTFT p50 / p90 |
+|---|---|---|---|---|---|---|
+| 2 | 420K | 0 | 93.4% | 86 | 13.2K | 0.2 / 1.4 s |
+| 4 | 420K | 0 | 80.0% | 1,333 | 12.0K | 0.3 / 33 s |
+| 4 | 420K | 4M | 91.9% | 993 | 14.4K | 0.2 / 8.5 s |
+| 4 | 840K | 0 | 94.7% | 6 | 16.5K | 0.2 / 1.0 s |
+| 8 | 420K | 0 | 54.7% | 8,124 | 8.7K | 55 / 142 s |
+| 8 | 840K | 0 | 78.1% | 2,054 | 15.3K | 0.4 / 45 s |
+| 8 | 840K | 4M | 87.7% | 1,823 | 18.8K | 0.3 / 23 s |
+| 16 | 840K | 4M | 45.2% | 12,951 | 11.1K | 101 / 191 s |
+
+KV capacity moves hit rate and latency most; past capacity, preemption by recompute discards 100K-token contexts and throughput halves; the store adds ~10 points of hit rate when the cache is tight but not overloaded.
