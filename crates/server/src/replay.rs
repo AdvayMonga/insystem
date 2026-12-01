@@ -48,6 +48,9 @@ pub struct ReplayArgs {
     pub max_num_batched_tokens: usize,
     #[arg(long, default_value_t = 270_000)]
     pub max_model_len: usize,
+    /// Output tokens each request is promised KV room for when admitted.
+    #[arg(long, default_value_t = 512)]
+    pub decode_reserve_tokens: usize,
     #[command(flatten)]
     pub cost: CostModel,
 }
@@ -232,6 +235,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         num_speculative_tokens: 0,
         pipeline_depth: 1,
         publish_kv_events: false,
+        decode_reserve_tokens: a.decode_reserve_tokens,
     };
     let mut eng = Engine::new(cfg, exec)?;
 
@@ -346,6 +350,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             "kv_tokens": a.kv_tokens,
             "store_tokens": a.store_tokens,
             "max_gap_s": a.max_gap,
+            "decode_reserve_tokens": a.decode_reserve_tokens,
             "prompt_tokens": prompt_tokens,
             "cached_prompt_tokens": cached_tokens,
             "hit_rate": cached_tokens as f64 / prompt_tokens.max(1) as f64,

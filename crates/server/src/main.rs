@@ -98,6 +98,9 @@ pub struct EngineArgs {
     /// inside submit, so it gains nothing from more than 1.
     #[arg(long, default_value_t = 1)]
     pub pipeline_depth: usize,
+    /// Output tokens each request is promised KV room for when admitted.
+    #[arg(long, default_value_t = 512)]
+    pub decode_reserve_tokens: usize,
 }
 
 pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<CpuExecutor>> {
@@ -142,6 +145,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<CpuExecutor>> {
             num_speculative_tokens: a.num_speculative_tokens,
             pipeline_depth: a.pipeline_depth,
             publish_kv_events: false,
+            decode_reserve_tokens: a.decode_reserve_tokens,
         },
         exec,
     )

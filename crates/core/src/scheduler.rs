@@ -39,6 +39,8 @@ pub struct SchedulerConfig {
     pub num_speculative_tokens: usize,
     /// Start of every request's block hash chain (see `insystem_kvkey`).
     pub kv_root: BlockHash,
+    /// Tokens of output each sequence is promised room for when admitted.
+    pub decode_reserve_tokens: usize,
 }
 
 struct Seq {
@@ -289,6 +291,10 @@ impl Scheduler {
     }
 
     fn preempt_last(&mut self) {
+        // Work already scheduled will be computed before any later step reads it: keep it.
+        let last = self.running.len() - 1;
+        let upto = self.running[last].num_scheduled;
+        self.register_full_blocks(last, upto);
         let mut s = self.running.pop().expect("preempt with nothing running");
         self.retire(&mut s);
         self.num_preemptions += 1;
@@ -308,6 +314,13 @@ impl Scheduler {
             s.hashes.push(h);
             self.kv.register(&s.blocks, k, h, (k > 0).then_some(parent));
         }
+    }
+
+    /// Blocks a running sequence may still need: the rest of its known tokens, what in-flight
+    /// steps may add, and its decode reserve.
+    fn promised(&self, s: &Seq) -> usize {
+        let reach = s.tokens.len().max(s.max_positions()) + s.inflight_samples + self.cfg.decode_reserve_tokens;
+        self.blocks_for(reach).saturating_sub(s.blocks[0].len())
     }
 
     fn blocks_for(&self, positions: usize) -> usize {
@@ -379,6 +392,9 @@ impl Scheduler {
             i += 1;
         }
 
+        // Admission keeps the room running sequences were promised, and admits a request only if
+        // its whole uncached prompt and its own reserve fit beside that.
+        let mut promised: usize = self.running.iter().chain(&self.loading).map(|s| self.promised(s)).sum();
         let mut loading = Vec::new();
         while !preempted && budget > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
             let free: usize = self.kv.num_free().iter().sum();
@@ -397,6 +413,15 @@ impl Scheduler {
             let hit = self.kv.acquire_prefix(&hashes, |g, k| use_store && store.contains(&hashes[k], g));
             hashes.truncate(hit.num_blocks());
             let cached = hit.num_blocks() * self.kv.block_size;
+            let footprint = (s.tokens.len() + self.cfg.decode_reserve_tokens).div_ceil(self.kv.block_size) - hit.num_blocks();
+            // Alone in the engine a request is admitted as long as its next chunk fits.
+            let alone = self.running.is_empty() && self.loading.is_empty();
+            if !alone && !self.kv.can_allocate(promised + footprint) {
+                self.kv.release(&hit.tables);
+                self.blocked = Some((s.id, free));
+                break;
+            }
+            promised += footprint;
             if !hit.loads.is_empty() {
                 // The store extends the prefix: load it this step, compute from the next.
                 let mut s = self.waiting.pop_front().unwrap();
@@ -427,6 +452,8 @@ impl Scheduler {
                 s.num_cached_tokens = cached;
             }
             s.blocks = hit;
+            // Blocks allocated now come out of the promise just made.
+            promised -= need.min(promised);
             for (t, new) in s.blocks.iter_mut().zip(self.kv.allocate(need).expect("checked")) {
                 t.extend(new);
             }
@@ -563,7 +590,7 @@ mod tests {
 
     fn sched(blocks: usize, budget: usize, k: usize) -> Scheduler {
         Scheduler::new(
-            SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: budget, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: k, kv_root: insystem_kvkey::root("test") },
+            SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: budget, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: k, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0 },
             KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: blocks }], true),
             0,
         )
@@ -777,7 +804,7 @@ mod tests {
         let mut want = None;
         for (depth, window_blocks) in [(1, 128), (1, 24), (2, 24)] {
             let mut s = Scheduler::new(
-                SchedulerConfig { max_num_seqs: 3, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 2, kv_root: insystem_kvkey::root("test") },
+                SchedulerConfig { max_num_seqs: 3, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 2, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0 },
                 KvCache::new(4, &groups(window_blocks), true),
                 0,
             );
@@ -806,7 +833,7 @@ mod tests {
             let kinds = [KvKind::Full, KvKind::Window(8)];
             let groups: Vec<GroupSpec> = kinds.iter().map(|&kind| GroupSpec { kind, num_blocks: 40 }).collect();
             let mut s = Scheduler::new(
-                SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 32, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 2, kv_root: insystem_kvkey::root("test") },
+                SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 32, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 2, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0 },
                 KvCache::new(4, &groups, true),
                 64,
             );
@@ -840,7 +867,7 @@ mod tests {
     fn preempted_prefill_keeps_its_progress() {
         for depth in [1, 2] {
             let mut s = Scheduler::new(
-                SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test") },
+                SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0 },
                 KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 40 }], true),
                 0,
             );
@@ -850,6 +877,26 @@ mod tests {
             let outs = run(&mut s, &mut x, depth);
             assert_eq!((tokens_of(&outs, 1).len(), tokens_of(&outs, 2).len()), (60, 10), "depth {depth}");
             assert!(s.kv.all_free());
+        }
+    }
+
+    /// Long prompts arriving together are admitted only as their whole footprint fits, so
+    /// nothing computed is thrown away; with no reserve they overcommit and preempt.
+    #[test]
+    fn footprint_admission_avoids_preemption() {
+        for (reserve, preempts) in [(0, true), (24, false)] {
+            let mut s = Scheduler::new(
+                SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: reserve },
+                KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 34 }], true),
+                0,
+            );
+            let mut x = FakeExec::new(&s, &[KvKind::Full]);
+            for id in 1..=3 {
+                s.add(Request { id, prompt: (id as u32 * 100..id as u32 * 100 + 60).collect(), cache_salt: None, params: SamplingParams { max_tokens: 20, ignore_eos: true, ..Default::default() } }).unwrap();
+            }
+            let outs = run(&mut s, &mut x, 1);
+            assert!((1..=3).all(|id| tokens_of(&outs, id).len() == 20));
+            assert_eq!(s.num_preemptions > 0, preempts, "reserve {reserve}: {} preemptions", s.num_preemptions);
         }
     }
 }

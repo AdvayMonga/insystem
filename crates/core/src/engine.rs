@@ -19,11 +19,13 @@ pub struct EngineConfig {
     pub pipeline_depth: usize,
     /// Record changes to the held prefixes for `take_events` (a router reads them).
     pub publish_kv_events: bool,
+    /// Tokens of output each sequence is promised KV room for at admission.
+    pub decode_reserve_tokens: usize,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        Self { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, enable_prefix_caching: true, eos_token_ids: vec![], num_speculative_tokens: 0, pipeline_depth: 2, publish_kv_events: false }
+        Self { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, enable_prefix_caching: true, eos_token_ids: vec![], num_speculative_tokens: 0, pipeline_depth: 2, publish_kv_events: false, decode_reserve_tokens: 512 }
     }
 }
 
@@ -69,6 +71,7 @@ impl<E: Executor> Engine<E> {
                 eos_token_ids: cfg.eos_token_ids.clone(),
                 num_speculative_tokens: cfg.num_speculative_tokens,
                 kv_root: insystem_kvkey::root(&spec.fingerprint),
+                decode_reserve_tokens: cfg.decode_reserve_tokens,
             },
             kv,
             spec.store_blocks,
