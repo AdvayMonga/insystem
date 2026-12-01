@@ -141,6 +141,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<CpuExecutor>> {
             eos_token_ids: eos,
             num_speculative_tokens: a.num_speculative_tokens,
             pipeline_depth: a.pipeline_depth,
+            publish_kv_events: false,
         },
         exec,
     )

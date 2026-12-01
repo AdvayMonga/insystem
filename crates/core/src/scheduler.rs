@@ -249,10 +249,12 @@ impl Scheduler {
                 if self.saves.len() == before {
                     self.evicts.push(gone);
                 }
-                self.events.push(KvEvent::BlockRemoved { block_hashes: vec![gone], medium: Medium::Store });
+                if self.kv.publish_events {
+                    self.events.push(KvEvent::BlockRemoved { block_hashes: vec![gone], medium: Medium::Store });
+                }
             }
             self.saves.push(c);
-            if new {
+            if new && self.kv.publish_events {
                 self.events.push(KvEvent::BlockStored { block_hashes: vec![c.hash], parent_block_hash: parent, medium: Medium::Store });
             }
         }
@@ -472,7 +474,9 @@ impl Scheduler {
                     if self.store.has_hash(h) {
                         self.store.remove(h);
                         self.evicts.push(*h);
-                        self.events.push(KvEvent::BlockRemoved { block_hashes: vec![*h], medium: Medium::Store });
+                        if self.kv.publish_events {
+                            self.events.push(KvEvent::BlockRemoved { block_hashes: vec![*h], medium: Medium::Store });
+                        }
                     }
                 }
                 let blocks = std::mem::replace(&mut s.blocks, self.kv.empty_tables());

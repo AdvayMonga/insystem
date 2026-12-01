@@ -45,6 +45,8 @@ pub struct KvCache {
     kinds: Vec<KvKind>,
     pools: Vec<BlockPool>,
     primary: usize,
+    /// Record [`KvEvent`]s; off unless something reads them with `take_events`.
+    pub publish_events: bool,
     events: Vec<KvEvent>,
     /// Cached blocks of every group taken for reuse, with their parents.
     evicted: Vec<(BlockCopy, Option<BlockHash>)>,
@@ -71,6 +73,7 @@ impl KvCache {
             kinds: groups.iter().map(|g| g.kind).collect(),
             pools: groups.iter().map(|g| BlockPool::new(g.num_blocks, prefix_caching)).collect(),
             primary,
+            publish_events: false,
             events: Vec::new(),
             evicted: Vec::new(),
         }
@@ -95,7 +98,7 @@ impl KvCache {
             if gone.is_empty() {
                 continue;
             }
-            if g == self.primary {
+            if g == self.primary && self.publish_events {
                 self.events.push(KvEvent::BlockRemoved { block_hashes: gone.iter().map(|e| e.hash).collect(), medium: Medium::Device });
             }
             self.evicted.extend(gone.iter().map(|e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent)));
@@ -124,7 +127,9 @@ impl KvCache {
         self.note_evictions();
         self.evicted.clear();
         self.pools.iter_mut().for_each(BlockPool::reset_prefix_cache);
-        self.events.push(KvEvent::AllBlocksCleared);
+        if self.publish_events {
+            self.events.push(KvEvent::AllBlocksCleared);
+        }
     }
 
     /// Whether every group was fully given back.
@@ -236,7 +241,7 @@ impl KvCache {
     /// `parent` (`None` for a sequence's first block).
     pub fn register(&mut self, tables: &Tables, k: usize, hash: BlockHash, parent: Option<BlockHash>) {
         for (g, (p, t)) in self.pools.iter_mut().zip(tables).enumerate() {
-            if t[k] != NULL_BLOCK && p.register(t[k], hash, parent) && g == self.primary {
+            if t[k] != NULL_BLOCK && p.register(t[k], hash, parent) && g == self.primary && self.publish_events {
                 // Extend the last event when it ends with this block's parent.
                 match self.events.last_mut() {
                     Some(KvEvent::BlockStored { block_hashes, medium: Medium::Device, .. }) if parent.is_some() && block_hashes.last() == parent.as_ref() => block_hashes.push(hash),

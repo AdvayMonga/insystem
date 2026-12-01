@@ -17,11 +17,13 @@ pub struct EngineConfig {
     /// Steps submitted to the executor before waiting for the oldest: 1 runs each step to
     /// completion before scheduling the next, 2 schedules step N+1 while step N runs.
     pub pipeline_depth: usize,
+    /// Record changes to the held prefixes for `take_events` (a router reads them).
+    pub publish_kv_events: bool,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        Self { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, enable_prefix_caching: true, eos_token_ids: vec![], num_speculative_tokens: 0, pipeline_depth: 2 }
+        Self { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, enable_prefix_caching: true, eos_token_ids: vec![], num_speculative_tokens: 0, pipeline_depth: 2, publish_kv_events: false }
     }
 }
 
@@ -49,7 +51,8 @@ impl<E: Executor> Engine<E> {
     pub fn new(cfg: EngineConfig, exec: E) -> anyhow::Result<Self> {
         anyhow::ensure!(cfg.pipeline_depth >= 1, "pipeline_depth must be at least 1");
         let spec = exec.cache_spec();
-        let kv = KvCache::new(spec.block_size, &spec.groups, cfg.enable_prefix_caching);
+        let mut kv = KvCache::new(spec.block_size, &spec.groups, cfg.enable_prefix_caching);
+        kv.publish_events = cfg.publish_kv_events;
         anyhow::ensure!(kv.max_tokens() >= cfg.max_model_len, "KV cache holds {} tokens, below max_model_len {}", kv.max_tokens(), cfg.max_model_len);
         for g in &spec.groups {
             // A window group must hold one sequence's window plus a full step of new tokens.

@@ -45,7 +45,9 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
         }
     };
     let model = args.model.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
-    let engine = crate::build_engine(&args)?;
+    let mut engine = crate::build_engine(&args)?;
+    // The server publishes prefix changes at /kv/events.
+    engine.sched.kv.publish_events = true;
     let tx = engine_thread::spawn(engine);
     let app = Arc::new(App { tx, codec, next_id: AtomicU64::new(1), model });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;

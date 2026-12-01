@@ -231,6 +231,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         eos_token_ids: vec![],
         num_speculative_tokens: 0,
         pipeline_depth: 1,
+        publish_kv_events: false,
     };
     let mut eng = Engine::new(cfg, exec)?;
 
