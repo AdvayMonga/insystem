@@ -117,7 +117,9 @@ top-2 margin at every step** (`tools/reference.py`). `insystem check` runs all p
 batch (so batching, chunking and prefix caching are exercised), requires every greedy token to
 match except after a near-tie in the reference (margin < 0.02), and log-probs to match within
 0.05. Tiny random-weight models of each architecture (`tools/make_tiny.py`) cover the adapters
-and the MoE path.
+and the MoE path. A divergence counts as a near-tie when the reference's top-2 margin is below 0.05,
+the same as the log-probability tolerance: logits that may each be off by that much can swap
+two candidates that close.
 
 **D19. The autoresearch metric is offline saturated throughput** (`insystem bench`, as
 `vllm bench throughput`): 16 prompts, input 128, output 64, range ratio 0.8, all submitted at

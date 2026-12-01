@@ -20,7 +20,9 @@ pub struct CheckArgs {
     pub reference: PathBuf,
     #[arg(long, default_value_t = 0.05)]
     pub logprob_tol: f32,
-    #[arg(long, default_value_t = 0.02)]
+    /// Divergences where the reference's top-2 margin is below this are near-ties. It matches
+    /// `logprob_tol`: logits off by that much can swap two candidates that close.
+    #[arg(long, default_value_t = 0.05)]
     pub tie_margin: f32,
 }
 

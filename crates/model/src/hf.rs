@@ -47,9 +47,28 @@ pub fn spec_from_config(cfg: &Value) -> anyhow::Result<ModelSpec> {
         other => bail!("unsupported architecture `{other}`; write a ModelSpec JSON for it"),
     };
 
+    // Which layers use the sliding window: `layer_types` when the config lists them, else every
+    // layer from `max_window_layers` on (the first `max_window_layers` use full attention).
     let use_sw = b(cfg, "use_sliding_window", arch == "MistralForCausalLM");
-    let sw = cfg.get("sliding_window").and_then(Value::as_u64).map(|x| x as usize).filter(|_| use_sw);
-    let max_window_layers = cfg.get("max_window_layers").and_then(Value::as_u64).map(|x| x as usize).unwrap_or(n_layers);
+    let sw = cfg.get("sliding_window").and_then(Value::as_u64).map(|x| x as usize);
+    let windowed: Vec<bool> = match cfg.get("layer_types").and_then(Value::as_array) {
+        Some(types) => {
+            anyhow::ensure!(types.len() == n_layers, "layer_types lists {} layers, config has {n_layers}", types.len());
+            types
+                .iter()
+                .map(|t| match t.as_str() {
+                    Some("full_attention") => Ok(false),
+                    Some("sliding_attention") => Ok(true),
+                    other => bail!("unsupported layer type {other:?}"),
+                })
+                .collect::<anyhow::Result<_>>()?
+        }
+        None => {
+            let first = cfg.get("max_window_layers").and_then(Value::as_u64).map(|x| x as usize).unwrap_or(0);
+            (0..n_layers).map(|i| use_sw && i >= first).collect()
+        }
+    };
+    anyhow::ensure!(sw.is_some() || !windowed.contains(&true), "sliding layers without `sliding_window`");
 
     // Newer configs put theta and scaling together under `rope_parameters`.
     let rope_params = cfg.get("rope_parameters").filter(|r| r.is_object());
@@ -94,7 +113,7 @@ pub fn spec_from_config(cfg: &Value) -> anyhow::Result<ModelSpec> {
                 qkv_bias,
                 o_bias: false,
                 qk_norm,
-                sliding_window: if i < max_window_layers { sw } else { None },
+                sliding_window: if windowed[i] { sw } else { None },
             },
             ffn,
         });
