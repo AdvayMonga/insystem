@@ -55,6 +55,9 @@ struct Seq {
     blocks: Tables,
     hash_start: BlockHash,
     hashes: Vec<BlockHash>,
+    /// Block hashes of the full blocks of `tokens[..len - 1]`, for admission; kept while the
+    /// sequence waits so a blocked admission does not hash its prompt again every step.
+    prefix_hashes: Vec<BlockHash>,
     params: SamplingParams,
     sampling: Sampling,
     /// The executor holds this sequence's state.
@@ -110,6 +113,9 @@ pub struct Scheduler {
     saves: Vec<BlockCopy>,
     loads: Vec<Load>,
     events: Vec<KvEvent>,
+    /// The waiting sequence that last failed admission for lack of blocks, and the free blocks
+    /// then; it is not tried again until more are free.
+    blocked: Option<(RequestId, usize)>,
     /// Blocks to release once the result of the given step has returned.
     deferred_free: Vec<(u64, Tables)>,
     /// Sequences the executor must drop, sent with the next step.
@@ -136,6 +142,7 @@ impl Scheduler {
             saves: Vec::new(),
             loads: Vec::new(),
             events: Vec::new(),
+            blocked: None,
             deferred_free: Vec::new(),
             to_drop: Vec::new(),
             next_step: 0,
@@ -171,6 +178,7 @@ impl Scheduler {
                 None => self.cfg.kv_root,
             },
             hashes: Vec::new(),
+            prefix_hashes: Vec::new(),
             params: req.params,
             sampling,
             known_to_executor: false,
@@ -371,9 +379,17 @@ impl Scheduler {
 
         let mut loading = Vec::new();
         while !preempted && budget > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
+            let free: usize = self.kv.num_free().iter().sum();
+            if self.blocked.is_some_and(|(id, f)| id == self.waiting[0].id && free <= f) {
+                break;
+            }
             let s = self.waiting.front_mut().unwrap();
             // A prefix hit never covers the last token: at least one is computed to sample from.
-            let mut hashes = insystem_kvkey::block_hashes(s.hash_start, &s.tokens[..s.tokens.len() - 1], self.kv.block_size);
+            let full = (s.tokens.len() - 1) / self.kv.block_size;
+            if s.prefix_hashes.len() != full {
+                s.prefix_hashes = insystem_kvkey::block_hashes(s.hash_start, &s.tokens[..s.tokens.len() - 1], self.kv.block_size);
+            }
+            let mut hashes = s.prefix_hashes.clone();
             let store = &self.store;
             let use_store = s.use_store && store.is_enabled();
             let hit = self.kv.acquire_prefix(&hashes, |g, k| use_store && store.contains(&hashes[k], g));
@@ -401,6 +417,7 @@ impl Scheduler {
             let need = (cached + n).div_ceil(self.kv.block_size) - hit[0].len();
             if !self.kv.can_allocate(need) {
                 self.kv.release(&hit);
+                self.blocked = Some((s.id, free));
                 break;
             }
             let mut s = self.waiting.pop_front().unwrap();
@@ -809,6 +826,25 @@ mod tests {
             assert_eq!(cached, if fail { 0 } else { 44 }, "depth {depth} fail {fail}");
             // 11 full-attention blocks, and the 2 window blocks under the window at token 44.
             assert_eq!(x.num_loads, 13, "depth {depth} fail {fail}");
+            assert!(s.kv.all_free());
+        }
+    }
+
+    /// Two sequences that cannot fit together: the newer one is preempted again and again while
+    /// the older one decodes, and must still keep the prefill it computed so both finish.
+    #[test]
+    fn preempted_prefill_keeps_its_progress() {
+        for depth in [1, 2] {
+            let mut s = Scheduler::new(
+                SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test") },
+                KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 40 }], true),
+                0,
+            );
+            let mut x = FakeExec::new(&s, &[KvKind::Full]);
+            s.add(req(1, 60, 60)).unwrap();
+            s.add(Request { id: 2, prompt: (500..600).collect(), cache_salt: None, params: SamplingParams { max_tokens: 10, ignore_eos: true, ..Default::default() } }).unwrap();
+            let outs = run(&mut s, &mut x, depth);
+            assert_eq!((tokens_of(&outs, 1).len(), tokens_of(&outs, 2).len()), (60, 10), "depth {depth}");
             assert!(s.kv.all_free());
         }
     }

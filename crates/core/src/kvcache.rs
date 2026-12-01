@@ -154,9 +154,12 @@ impl KvCache {
     /// The deepest `n <= hashes.len()` at which every group has what it needs, counting entry
     /// `k` of group `g` as present when `have(g, k)`.
     fn deepest(&self, n_max: usize, have: impl Fn(usize, usize) -> bool) -> usize {
-        (0..=n_max)
+        // Full groups need every entry, so they bound the answer by their unbroken prefix; then
+        // only window groups, which need a few entries each, are checked at each depth.
+        let full = (0..self.kinds.len()).filter(|&g| self.kinds[g] == KvKind::Full).map(|g| (0..n_max).take_while(|&k| have(g, k)).count()).min().unwrap_or(n_max);
+        (0..=full)
             .rev()
-            .find(|&n| self.kinds.iter().enumerate().all(|(g, &kind)| (self.first_needed(kind, n * self.block_size)..n).all(|k| have(g, k))))
+            .find(|&n| self.kinds.iter().enumerate().filter(|(_, k)| **k != KvKind::Full).all(|(g, &kind)| (self.first_needed(kind, n * self.block_size)..n).all(|k| have(g, k))))
             .unwrap_or(0)
     }
 
