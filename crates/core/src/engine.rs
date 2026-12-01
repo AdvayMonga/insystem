@@ -53,6 +53,7 @@ impl<E: Executor> Engine<E> {
                 max_model_len: cfg.max_model_len,
                 eos_token_ids: cfg.eos_token_ids.clone(),
                 num_speculative_tokens: cfg.num_speculative_tokens,
+                kv_root: insystem_kvkey::root(&spec.fingerprint),
             },
             kv,
         );

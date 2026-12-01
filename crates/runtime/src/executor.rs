@@ -431,7 +431,11 @@ impl CpuExecutor {
 
 impl Executor for CpuExecutor {
     fn cache_spec(&self) -> CacheSpec {
-        CacheSpec { block_size: self.cfg.block_size, num_blocks: self.num_blocks }
+        CacheSpec {
+            block_size: self.cfg.block_size,
+            num_blocks: self.num_blocks,
+            fingerprint: format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", self.spec.name, self.store.content_id(), self.cfg.block_size),
+        }
     }
 
     fn execute(&mut self, plan: &BatchPlan) -> anyhow::Result<StepOutput> {

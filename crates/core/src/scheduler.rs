@@ -15,7 +15,9 @@
 
 use std::collections::VecDeque;
 
-use crate::kv::{chain_hash, BlockManager};
+use insystem_kvkey::BlockHash;
+
+use crate::kv::BlockManager;
 use crate::plan::{BatchPlan, SamplerSpec, SeqSlice, StepOutput};
 use crate::request::{FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 
@@ -26,6 +28,8 @@ pub struct SchedulerConfig {
     pub max_model_len: usize,
     pub eos_token_ids: Vec<u32>,
     pub num_speculative_tokens: usize,
+    /// Start of every request's block hash chain (see `insystem_kvkey`).
+    pub kv_root: BlockHash,
 }
 
 struct Seq {
@@ -34,7 +38,9 @@ struct Seq {
     num_prompt: usize,
     num_computed: usize,
     blocks: Vec<u32>,
-    hashes: Vec<u64>,
+    /// Chain start for this request: the root, salted if the request carries a cache salt.
+    hash_start: BlockHash,
+    hashes: Vec<BlockHash>,
     params: SamplingParams,
     num_cached_tokens: usize,
     reported_cached: bool,
@@ -112,6 +118,10 @@ impl Scheduler {
             tokens: req.prompt,
             num_computed: 0,
             blocks: Vec::new(),
+            hash_start: match &req.cache_salt {
+                Some(salt) => insystem_kvkey::salted(self.cfg.kv_root, salt),
+                None => self.cfg.kv_root,
+            },
             hashes: Vec::new(),
             params: req.params,
             num_cached_tokens: 0,
@@ -209,7 +219,10 @@ impl Scheduler {
             let s = self.waiting.front_mut().unwrap();
             let mut acquired = 0;
             if s.num_computed == 0 && s.blocks.is_empty() {
-                let (blocks, hashes) = self.kv.acquire_prefix(&s.tokens);
+                // At least one token is always left to compute, so the last token is not matched.
+                let mut hashes = insystem_kvkey::block_hashes(s.hash_start, &s.tokens[..s.tokens.len() - 1], self.kv.block_size);
+                let blocks = self.kv.acquire_prefix(&hashes);
+                hashes.truncate(blocks.len());
                 acquired = blocks.len();
                 s.num_computed = blocks.len() * self.kv.block_size;
                 if !s.reported_cached {
@@ -341,8 +354,8 @@ impl Scheduler {
             let full = s.num_computed / bs;
             while s.hashes.len() < full {
                 let k = s.hashes.len();
-                let parent = if k == 0 { 0 } else { s.hashes[k - 1] };
-                let h = chain_hash(parent, &s.tokens[k * bs..(k + 1) * bs]);
+                let parent = if k == 0 { s.hash_start } else { s.hashes[k - 1] };
+                let h = insystem_kvkey::chain(parent, &s.tokens[k * bs..(k + 1) * bs], &[]);
                 s.hashes.push(h);
                 self.kv.register(s.blocks[k], h);
             }
@@ -382,13 +395,13 @@ mod tests {
 
     fn sched(blocks: usize, budget: usize) -> Scheduler {
         Scheduler::new(
-            SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: budget, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0 },
+            SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: budget, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test") },
             BlockManager::new(blocks, 4, true),
         )
     }
 
     fn req(id: u64, n: usize, max_tokens: u32) -> Request {
-        Request { id, prompt: (1..=n as u32).collect(), params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
+        Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
     }
 
     fn run_to_end(s: &mut Scheduler) -> Vec<RequestOutput> {

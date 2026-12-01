@@ -28,6 +28,8 @@ pub struct Request {
     pub id: RequestId,
     pub prompt: Vec<u32>,
     pub params: SamplingParams,
+    /// Prefix-cache namespace: requests share cached blocks only with requests of the same salt.
+    pub cache_salt: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

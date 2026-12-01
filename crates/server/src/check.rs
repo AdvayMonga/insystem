@@ -44,6 +44,7 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
         eng.add_request(Request {
             id: i as u64,
             prompt: p.clone(),
+            cache_salt: None,
             params: SamplingParams { max_tokens: o.tokens.len() as u32, ignore_eos: true, temperature: 0.0, ..Default::default() },
         })?;
     }

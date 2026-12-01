@@ -6,23 +6,16 @@
 //! with the same prefix takes it back off the list. Allocation pops the head of the list (the
 //! least recently freed block) and drops its hash.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+
+use insystem_kvkey::BlockHash;
 
 const NIL: u32 = u32::MAX;
-
-pub fn chain_hash(parent: u64, tokens: &[u32]) -> u64 {
-    let mut h = DefaultHasher::new();
-    parent.hash(&mut h);
-    tokens.hash(&mut h);
-    h.finish()
-}
 
 #[derive(Clone, Copy)]
 struct Block {
     ref_cnt: u32,
-    hash: Option<u64>,
+    hash: Option<BlockHash>,
     prev: u32,
     next: u32,
     in_free: bool,
@@ -34,7 +27,7 @@ pub struct BlockManager {
     head: u32,
     tail: u32,
     num_free: usize,
-    cached: HashMap<u64, u32>,
+    cached: HashMap<BlockHash, u32>,
     pub prefix_caching: bool,
 }
 
@@ -100,33 +93,21 @@ impl BlockManager {
         self.num_free -= 1;
     }
 
-    /// Takes a reference on each cached full block matching a prefix of `tokens`, stopping so that
-    /// at least one token is left to compute. Returns the blocks and their hashes.
-    pub fn acquire_prefix(&mut self, tokens: &[u32]) -> (Vec<u32>, Vec<u64>) {
+    /// Takes a reference on the cached block of each hash in order, stopping at the first miss.
+    pub fn acquire_prefix(&mut self, hashes: &[BlockHash]) -> Vec<u32> {
         let mut blocks = Vec::new();
-        let mut hashes = Vec::new();
-        if !self.prefix_caching || tokens.len() < 2 {
-            return (blocks, hashes);
+        if !self.prefix_caching {
+            return blocks;
         }
-        let bs = self.block_size;
-        let max_full = (tokens.len() - 1) / bs;
-        let mut parent = 0u64;
-        for i in 0..max_full {
-            let h = chain_hash(parent, &tokens[i * bs..(i + 1) * bs]);
-            match self.cached.get(&h) {
-                Some(&b) => {
-                    if self.blocks[b as usize].in_free {
-                        self.unlink(b);
-                    }
-                    self.blocks[b as usize].ref_cnt += 1;
-                    blocks.push(b);
-                    hashes.push(h);
-                    parent = h;
-                }
-                None => break,
+        for h in hashes {
+            let Some(&b) = self.cached.get(h) else { break };
+            if self.blocks[b as usize].in_free {
+                self.unlink(b);
             }
+            self.blocks[b as usize].ref_cnt += 1;
+            blocks.push(b);
         }
-        (blocks, hashes)
+        blocks
     }
 
     pub fn can_allocate(&self, n: usize) -> bool {
@@ -187,7 +168,7 @@ impl BlockManager {
     }
 
     /// Records the hash of a block that has just become full and computed.
-    pub fn register(&mut self, block: u32, hash: u64) {
+    pub fn register(&mut self, block: u32, hash: BlockHash) {
         if !self.prefix_caching {
             return;
         }
@@ -214,29 +195,23 @@ mod tests {
     fn prefix_hit_after_release() {
         let mut m = BlockManager::new(8, 4, true);
         let toks: Vec<u32> = (0..10).collect();
+        let hs = insystem_kvkey::block_hashes(insystem_kvkey::root("m"), &toks, 4);
         let a = m.allocate(3).unwrap();
-        let mut parent = 0;
-        for i in 0..2 {
-            let h = chain_hash(parent, &toks[i * 4..(i + 1) * 4]);
-            m.register(a[i], h);
-            parent = h;
-        }
+        m.register(a[0], hs[0]);
+        m.register(a[1], hs[1]);
         m.release(&a);
         assert_eq!(m.num_free(), 8);
-        let (hit, _) = m.acquire_prefix(&toks);
-        assert_eq!(hit, vec![a[0], a[1]]);
+        assert_eq!(m.acquire_prefix(&hs), vec![a[0], a[1]]);
         assert_eq!(m.num_free(), 6);
-        // A prompt of exactly 8 tokens reuses only the first block, leaving a token to compute.
-        let (hit2, _) = m.acquire_prefix(&toks[..8]);
-        assert_eq!(hit2, vec![a[0]]);
+        assert_eq!(m.acquire_prefix(&hs[..1]), vec![a[0]]);
     }
 
     #[test]
     fn allocation_evicts_lru_cached_blocks() {
         let mut m = BlockManager::new(2, 2, true);
         let a = m.allocate(2).unwrap();
-        m.register(a[0], 11);
-        m.register(a[1], 22);
+        m.register(a[0], BlockHash(11));
+        m.register(a[1], BlockHash(22));
         m.release(&a);
         let b = m.allocate(2).unwrap();
         assert_eq!(b.len(), 2);

@@ -144,7 +144,7 @@ fn main() -> anyhow::Result<()> {
             let prompt_text = if chat { tok.chat_prompt(&[("user".into(), prompt)])? } else { prompt };
             let ids = tok.encode(&prompt_text)?;
             let params = insystem_core::SamplingParams { temperature, max_tokens, ..Default::default() };
-            eng.add_request(insystem_core::Request { id: 1, prompt: ids, params })?;
+            eng.add_request(insystem_core::Request { id: 1, prompt: ids, params, cache_salt: None })?;
             let t0 = std::time::Instant::now();
             let mut out = Vec::new();
             while eng.has_work() {

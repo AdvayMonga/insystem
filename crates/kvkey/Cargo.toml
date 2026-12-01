@@ -1,0 +1,9 @@
+[package]
+name = "insystem-kvkey"
+description = "Content-addressed identity of KV cache blocks, shared by engines, routers and KV stores."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

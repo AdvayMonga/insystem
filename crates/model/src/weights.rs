@@ -91,6 +91,23 @@ pub fn f16_to_f32(h: u16) -> f32 {
 }
 
 impl WeightStore {
+    /// Identifies the checkpoint's contents: every shard's length and 64 evenly spaced 4 KiB
+    /// samples of its bytes. Different fine-tunes of one architecture differ in every sample.
+    pub fn content_id(&self) -> String {
+        const SAMPLES: usize = 64;
+        const LEN: usize = 4096;
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        for mm in &self.shards {
+            h.update(&(mm.len() as u64).to_le_bytes());
+            let span = mm.len().saturating_sub(LEN);
+            for i in 0..SAMPLES {
+                let at = span / (SAMPLES - 1) * i;
+                h.update(&mm[at..(at + LEN).min(mm.len())]);
+            }
+        }
+        format!("{:032x}", h.digest128())
+    }
+
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
         let mut files: Vec<_> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))

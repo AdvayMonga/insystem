@@ -72,10 +72,13 @@ pub struct StepOutput {
 }
 
 /// What the executor's cache can hold, published once before the engine starts.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct CacheSpec {
     pub block_size: usize,
     pub num_blocks: usize,
+    /// Names the model and everything that determines the KV bytes (dtype, layout, sharding).
+    /// Block hashes are rooted at it, so caches with different fingerprints never share blocks.
+    pub fingerprint: String,
 }
 
 /// The forward pass, as seen by the core.

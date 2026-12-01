@@ -166,8 +166,9 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, is_chat: bool) -> Respo
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let params = sampling_params(&body);
     let n_prompt = prompt.len();
+    let cache_salt = body.get("cache_salt").and_then(Value::as_str).map(String::from);
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
-    if app.tx.send(Cmd::Add { req: Request { id, prompt, params }, tx }).is_err() {
+    if app.tx.send(Cmd::Add { req: Request { id, prompt, params, cache_salt }, tx }).is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);

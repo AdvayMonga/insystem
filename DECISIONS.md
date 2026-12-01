@@ -184,3 +184,18 @@ so a microbenchmark that reuses one weight matrix measures cache bandwidth and m
 experiment; `insystem kbench` rotates ~1 GiB of weight copies. `insystem peaks` measures the
 machine's own ceilings (DRAM read, AMX in registers, AMX with tile loads) so each kernel's number
 has a roof to be read against.
+
+## Phase 0: interfaces for a distributed, agent-first engine
+
+**D28. A KV block is named by a 128-bit xxh3 hash chained over fixed little-endian bytes,
+rooted at a fingerprint of the model and its KV layout** (`crates/kvkey`; replaces the
+process-local `DefaultHasher`). A cache-aware router and a tiered or remote KV store only work
+if the engine, router and store compute the same key from the same tokens, in different
+processes and languages; Rust's `DefaultHasher` promises neither. vLLM hit the same problem with
+its pickle-based sha256 and added reproducible `sha256_cbor`/`xxhash_cbor`. xxh3 is fast enough
+to hash every block on the scheduler thread; 128 bits keeps collisions negligible in a
+cluster-wide store with billions of blocks. The root is the model name, a content id of the
+weights (sampled bytes, so fine-tunes of one architecture never share keys), KV dtype, layout,
+block size and sharding. A request's `cache_salt` (as in vLLM's API) starts its chain from a
+salted root, which isolates tenants' prefix caches. The key crate has no dependencies on the
+engine so the router and stores can import it.
