@@ -118,3 +118,17 @@ Session routing, 4 engines, 32 sessions of 200. Rows: `replay_sweep_elastic.json
 | move sessions above 2x lightest load | 16M shared | 93.7% | 20.8K | 1.13 | 0.22 / 2.1 s |
 
 One failure loses a handful of live contexts, recomputed once: invisible against 3.6B prompt tokens. Moving sessions evens the load but costs more hit rate than it gains; a shared store halves that cost.
+
+### Throughput against interactivity (one GPU)
+
+840K KV tokens, footprint admission, 100 sessions, concurrency 1–32, with and without a 4M-token store. Rows: `replay_sweep_curve.jsonl`; chart: `replay_curve.png`. Throughput is wall-clock tokens/s per GPU.
+
+| sessions | no store: tok/s, tok/s per user, TTFT p50 | 4M store: tok/s, tok/s per user, TTFT p50 |
+|---|---|---|
+| 4 | 12.0K, 84, 0.19 s | 12.1K, 84, 0.19 s |
+| 8 | 14.9K, 58, 0.35 s | 21.8K, 65, 0.25 s |
+| 12 | 10.4K, 25, 63 s | 27.2K, 53, 0.95 s |
+| 16 | 9.8K, 21, 129 s | 28.7K, 51, 11.5 s |
+| 32 | 9.7K, 20, 312 s | 22.6K, 49, 81 s |
+
+Without a store the curve collapses past 8 sessions (hit rate 69% → 12%); with it, throughput keeps rising to ~29K at 16 sessions. Past 24 sessions the 4M-token store is full and hit rate falls.
