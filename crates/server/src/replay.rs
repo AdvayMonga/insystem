@@ -315,8 +315,10 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         next_session += 1;
     }
 
-    // Request id → (session, request, issue time, first token seen, engine).
-    let mut inflight: HashMap<u64, (usize, usize, f64, bool, usize)> = HashMap::new();
+    // Request id → (session, request, issue time, first token time, engine).
+    let mut inflight: HashMap<u64, (usize, usize, f64, Option<f64>, usize)> = HashMap::new();
+    // Per request with two or more output tokens: seconds per output token after the first.
+    let mut itl = Vec::new();
     let mut sticky: HashMap<usize, usize> = HashMap::new();
     let mut next_id = 0u64;
     let mut turn = 0usize;
@@ -385,7 +387,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             match eng.add_request(req) {
                 Ok(()) => {
                     prompt_tokens += n as u64;
-                    inflight.insert(id, (si, ri, t, false, e));
+                    inflight.insert(id, (si, ri, t, None, e));
                 }
                 Err(_) => {
                     // Too long for this configuration: counted, and its followers go on.
@@ -408,15 +410,19 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         let now = eng.exec.clock;
         for o in outs {
             let Some(entry) = inflight.get_mut(&o.id) else { continue };
-            if !entry.3 && !o.new_tokens.is_empty() {
-                entry.3 = true;
+            if entry.3.is_none() && !o.new_tokens.is_empty() {
+                entry.3 = Some(now);
                 ttft.push(now - entry.2);
                 cached_tokens += o.num_cached_tokens as u64;
             }
             output_tokens += o.new_tokens.len() as u64;
             if o.finished.is_some() {
-                let (si, ri, t_issue, _, _) = inflight.remove(&o.id).unwrap();
+                let (si, ri, t_issue, first, _) = inflight.remove(&o.id).unwrap();
                 e2e.push(now - t_issue);
+                let out = sessions[si][ri].out as f64;
+                if let Some(f) = first.filter(|_| out > 1.0) {
+                    itl.push((now - f) / (out - 1.0));
+                }
                 done += 1;
                 finish(si, ri, now, &sessions, &followers, &mut remaining, &mut heap, &mut next_session, &start_session);
             }
@@ -456,6 +462,8 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             // split (1.0 is perfectly balanced).
             "busy_tok_s": tokens / busy_total.max(1e-9),
             "imbalance": busy_max * engines.len() as f64 / busy_total.max(1e-9),
+            // AgentX's interactivity: output tokens per second a user sees, 1 / inter-token latency.
+            "interactivity_p50_tok_s": 1.0 / pct(&mut itl, 0.5).max(1e-9),
             "ttft_p50_s": pct(&mut ttft, 0.5),
             "ttft_p90_s": pct(&mut ttft, 0.9),
             "e2e_p50_s": pct(&mut e2e, 0.5),
