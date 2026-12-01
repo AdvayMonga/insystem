@@ -1,7 +1,9 @@
 //! Equivalence against a reference (Hugging Face transformers, fp32) written by
 //! `tools/reference.py`: greedy tokens must match, except after a step where the reference's top
 //! two log-probabilities are within `tie_margin` (a near-tie either side may take); log-probs of
-//! matched tokens must be within `logprob_tol`. All prompts run in one batch.
+//! matched tokens must be within `logprob_tol`. All prompts run in one batch; with `--repeat`,
+//! the batch runs again after each pass, so later passes are served from what earlier ones
+//! left in the prefix cache and the block store.
 
 use std::path::PathBuf;
 
@@ -24,6 +26,9 @@ pub struct CheckArgs {
     /// `logprob_tol`: logits off by that much can swap two candidates that close.
     #[arg(long, default_value_t = 0.05)]
     pub tie_margin: f32,
+    /// Passes over the prompts.
+    #[arg(long, default_value_t = 1)]
+    pub repeat: usize,
 }
 
 #[derive(Deserialize)]
@@ -42,27 +47,30 @@ struct Reference {
 pub fn run(a: CheckArgs) -> anyhow::Result<()> {
     let r: Reference = serde_json::from_str(&std::fs::read_to_string(&a.reference)?)?;
     let mut eng = build_engine(&a.engine)?;
-    for (i, (p, o)) in r.prompts.iter().zip(&r.outputs).enumerate() {
-        eng.add_request(Request {
-            id: i as u64,
-            prompt: p.clone(),
-            cache_salt: None,
-            params: SamplingParams { max_tokens: o.tokens.len() as u32, ignore_eos: true, temperature: 0.0, ..Default::default() },
-        })?;
-    }
-    let mut got: Vec<(Vec<u32>, Vec<f32>)> = vec![(vec![], vec![]); r.prompts.len()];
-    while eng.has_work() {
-        for o in eng.step()? {
-            let g = &mut got[o.id as usize];
-            g.0.extend(&o.new_tokens);
-            g.1.extend(&o.logprobs);
+    let n = r.prompts.len();
+    let mut got: Vec<(Vec<u32>, Vec<f32>)> = vec![(vec![], vec![]); n * a.repeat];
+    for pass in 0..a.repeat {
+        for (i, (p, o)) in r.prompts.iter().zip(&r.outputs).enumerate() {
+            eng.add_request(Request {
+                id: (pass * n + i) as u64,
+                prompt: p.clone(),
+                cache_salt: None,
+                params: SamplingParams { max_tokens: o.tokens.len() as u32, ignore_eos: true, temperature: 0.0, ..Default::default() },
+            })?;
+        }
+        while eng.has_work() {
+            for o in eng.step()? {
+                let g = &mut got[o.id as usize];
+                g.0.extend(&o.new_tokens);
+                g.1.extend(&o.logprobs);
+            }
         }
     }
     let mut ok = true;
     let mut max_lp = 0f32;
     let mut compared = 0usize;
     let mut ties = 0usize;
-    for (i, (o, g)) in r.outputs.iter().zip(&got).enumerate() {
+    for (i, (o, g)) in r.outputs.iter().cycle().zip(&got).enumerate() {
         for j in 0..o.tokens.len() {
             if g.0[j] != o.tokens[j] {
                 if o.margins[j] < a.tie_margin {
@@ -81,7 +89,7 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
         ok = false;
         eprintln!("max log-prob difference {max_lp:.4} exceeds {}", a.logprob_tol);
     }
-    println!("{}", json!({"pass": ok, "prompts": r.prompts.len(), "tokens_compared": compared, "near_tie_divergences": ties, "max_logprob_diff": max_lp, "cached_prompt_tokens": eng.stats.cached_prompt_tokens}));
+    println!("{}", json!({"pass": ok, "prompts": got.len(), "tokens_compared": compared, "near_tie_divergences": ties, "max_logprob_diff": max_lp, "cached_prompt_tokens": eng.stats.cached_prompt_tokens}));
     if !ok {
         std::process::exit(1);
     }

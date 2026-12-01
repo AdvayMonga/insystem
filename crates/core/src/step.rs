@@ -6,12 +6,16 @@
 //! inputs itself. Decode steps carry no token ids: the executor feeds each sequence the token it
 //! sampled last, so the core can schedule step N+1 before step N's tokens are known.
 //!
-//! Every submitted delta yields exactly one [`StepResult`], in submission order.
+//! The executor applies a delta in this order: `evicts`, `saves` and `loads` (block store
+//! traffic), `finished`, `new_seqs`, then computes `seqs`. Every submitted delta yields exactly
+//! one [`StepResult`], in submission order.
 
 use serde::{Deserialize, Serialize};
 
 use crate::kvcache::{GroupSpec, Tables};
 use crate::request::RequestId;
+use crate::store::BlockCopy;
+use insystem_kvkey::BlockHash;
 
 /// Sampling settings of one sequence, resolved by the core.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -54,16 +58,22 @@ pub struct SeqStep {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StepDelta {
     pub step: u64,
+    /// Store entries to drop.
+    pub evicts: Vec<BlockHash>,
+    /// Cache blocks to copy into the store.
+    pub saves: Vec<BlockCopy>,
+    /// Store entries to copy into cache blocks, for the sequence that will use them.
+    pub loads: Vec<Load>,
     /// Sequences whose state the executor drops, before anything else in this delta.
     pub finished: Vec<RequestId>,
     pub new_seqs: Vec<NewSeq>,
     pub seqs: Vec<SeqStep>,
 }
 
-impl StepDelta {
-    pub fn is_empty(&self) -> bool {
-        self.seqs.is_empty() && self.finished.is_empty() && self.new_seqs.is_empty()
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Load {
+    pub seq: RequestId,
+    pub copy: BlockCopy,
 }
 
 /// Tokens a sequence produced this step: none for a prefill chunk that does not reach the end of
@@ -81,6 +91,8 @@ pub struct StepResult {
     pub step: u64,
     /// One entry per `StepDelta::seqs` entry, in the same order.
     pub seqs: Vec<SeqResult>,
+    /// Sequences with a load that failed; their loaded blocks hold nothing usable.
+    pub failed_loads: Vec<RequestId>,
 }
 
 /// What the executor's cache can hold, published once before the engine starts.
@@ -89,6 +101,8 @@ pub struct CacheSpec {
     pub block_size: usize,
     /// One entry per group of layers that keep the same kind of KV state.
     pub groups: Vec<GroupSpec>,
+    /// Entries the block store holds (0: no store). An entry is one block hash in every group.
+    pub store_blocks: usize,
     /// Names the model and everything that determines the KV bytes (dtype, layout, sharding).
     /// Block hashes are rooted at it, so caches with different fingerprints never share blocks.
     pub fingerprint: String,

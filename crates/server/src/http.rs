@@ -1,6 +1,8 @@
 //! OpenAI-compatible HTTP API: `/v1/completions`, `/v1/chat/completions` (streaming and not),
-//! `/v1/models`, `/health`, `/metrics`, and `/admin/kernels` to switch kernels on the live engine.
+//! `/v1/models`, `/health`, `/metrics`, `/admin/kernels` to switch kernels on the live engine, and
+//! `/kv/events` and `/kv/info` for cache-aware routers.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -55,6 +57,8 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
             .route("/v1/chat/completions", post(chat))
             .route("/metrics", get(metrics))
             .route("/admin/kernels", post(swap_kernels))
+            .route("/kv/events", get(kv_events))
+            .route("/kv/info", get(kv_info))
             .with_state(app);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         eprintln!("serving on http://{addr}");
@@ -68,8 +72,23 @@ async fn models(State(app): State<Shared>) -> Json<Value> {
 }
 
 async fn metrics(State(app): State<Shared>) -> Response {
+    ask(&app, Cmd::Stats).await
+}
+
+/// `GET /kv/events?after=N`: prefix changes numbered above N (vLLM's event shapes), for routers.
+async fn kv_events(State(app): State<Shared>, axum::extract::Query(q): axum::extract::Query<HashMap<String, u64>>) -> Response {
+    let after = q.get("after").copied().unwrap_or(0);
+    ask(&app, |reply| Cmd::KvEvents { after, reply }).await
+}
+
+/// `GET /kv/info`: what a router needs to compute this engine's block hashes.
+async fn kv_info(State(app): State<Shared>) -> Response {
+    ask(&app, Cmd::KvInfo).await
+}
+
+async fn ask(app: &Shared, cmd: impl FnOnce(oneshot::Sender<Value>) -> Cmd) -> Response {
     let (tx, rx) = oneshot::channel();
-    if app.tx.send(Cmd::Stats(tx)).is_err() {
+    if app.tx.send(cmd(tx)).is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     match rx.await {

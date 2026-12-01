@@ -71,6 +71,9 @@ pub struct EngineArgs {
     pub max_model_len: usize,
     #[arg(long, default_value_t = 3.0)]
     pub kv_cache_gb: f64,
+    /// Memory for the block store, which keeps KV blocks after the cache reuses them.
+    #[arg(long, default_value_t = 0.0)]
+    pub kv_store_gb: f64,
     #[arg(long, default_value_t = 16)]
     pub block_size: usize,
     #[arg(long)]
@@ -104,6 +107,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<CpuExecutor>> {
         &a.model,
         ExecutorConfig {
             kv_cache_bytes: (a.kv_cache_gb * (1u64 << 30) as f64) as usize,
+            kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
             block_size: a.block_size,
             max_num_batched_tokens: a.max_num_batched_tokens,
             max_num_seqs: a.max_num_seqs,

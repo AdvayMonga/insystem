@@ -36,6 +36,20 @@ impl fmt::Display for BlockHash {
     }
 }
 
+/// Serialized as 32 lowercase hex digits.
+impl serde::Serialize for BlockHash {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{self}"))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BlockHash {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        u128::from_str_radix(&s, 16).map(BlockHash).map_err(serde::de::Error::custom)
+    }
+}
+
 const DOMAIN: &[u8] = b"insystem-kv-v1\0";
 
 pub fn root(fingerprint: &str) -> BlockHash {

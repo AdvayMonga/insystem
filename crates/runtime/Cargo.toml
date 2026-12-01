@@ -6,6 +6,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+insystem-kvkey.workspace = true
 insystem-core.workspace = true
 insystem-model.workspace = true
 insystem-kernels.workspace = true

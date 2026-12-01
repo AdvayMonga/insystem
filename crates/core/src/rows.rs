@@ -144,7 +144,7 @@ impl Rows {
     pub fn finish(&mut self, plan: &BatchPlan, sampled: &[Sampled]) -> anyhow::Result<StepResult> {
         ensure!(sampled.len() == plan.num_sampled(), "{} samples for {} sampling rows", sampled.len(), plan.num_sampled());
         let mut next = sampled.iter();
-        let mut out = StepResult { step: plan.step, seqs: Vec::with_capacity(plan.seqs.len()) };
+        let mut out = StepResult { step: plan.step, seqs: Vec::with_capacity(plan.seqs.len()), ..Default::default() };
         for s in &plan.seqs {
             let row = self.rows.get_mut(&s.seq_id).context("finished seq vanished")?;
             let mut r = SeqResult { id: s.seq_id, ..Default::default() };

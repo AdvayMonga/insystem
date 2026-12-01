@@ -14,10 +14,12 @@ pub mod request;
 pub mod rows;
 pub mod scheduler;
 pub mod step;
+pub mod store;
 
 pub use engine::{Engine, EngineConfig, EngineStats};
 pub use kvcache::{GroupSpec, KvCache, KvKind, Tables, NULL_BLOCK};
 pub use plan::{BatchPlan, Sampled, SamplerSpec, SeqSlice};
 pub use request::{FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 pub use rows::Rows;
-pub use step::{CacheSpec, Executor, NewSeq, Sampling, SeqResult, SeqStep, StepDelta, StepResult};
+pub use step::{CacheSpec, Executor, Load, NewSeq, Sampling, SeqResult, SeqStep, StepDelta, StepResult};
+pub use store::{BlockCopy, KvEvent, Medium};

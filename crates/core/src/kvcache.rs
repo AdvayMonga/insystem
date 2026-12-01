@@ -9,11 +9,16 @@
 //! Prefix caching keys every group's blocks by the same chained block hash. A cached prefix of
 //! `n` blocks can be resumed when every group has what it needs there: a full-attention group
 //! all `n` blocks, a window group the blocks holding the window before position `n * block_size`.
+//! What a group lacks may come from the block store, as loads into newly allocated blocks.
+//!
+//! Changes to the prefixes held by the primary group (the first full-attention group, which
+//! decides how far a prefix reaches) are recorded as [`KvEvent`]s for routers.
 
 use insystem_kvkey::BlockHash;
 use serde::{Deserialize, Serialize};
 
 use crate::kv::BlockPool;
+use crate::store::{BlockCopy, KvEvent, Medium};
 
 /// A table entry whose block was given back or never needed.
 pub const NULL_BLOCK: u32 = u32::MAX;
@@ -39,12 +44,62 @@ pub struct KvCache {
     pub block_size: usize,
     kinds: Vec<KvKind>,
     pools: Vec<BlockPool>,
+    primary: usize,
+    events: Vec<KvEvent>,
+    /// Cached blocks of every group taken for reuse, with their parents.
+    evicted: Vec<(BlockCopy, Option<BlockHash>)>,
+}
+
+/// A prefix taken from the cache: its tables, and the entries to fill from the block store.
+pub struct PrefixHit {
+    pub tables: Tables,
+    pub loads: Vec<BlockCopy>,
+}
+
+impl PrefixHit {
+    pub fn num_blocks(&self) -> usize {
+        self.tables[0].len()
+    }
 }
 
 impl KvCache {
     pub fn new(block_size: usize, groups: &[GroupSpec], prefix_caching: bool) -> Self {
         assert!(!groups.is_empty(), "a KV cache needs at least one group");
-        Self { block_size, kinds: groups.iter().map(|g| g.kind).collect(), pools: groups.iter().map(|g| BlockPool::new(g.num_blocks, prefix_caching)).collect() }
+        let primary = groups.iter().position(|g| g.kind == KvKind::Full).unwrap_or(0);
+        Self {
+            block_size,
+            kinds: groups.iter().map(|g| g.kind).collect(),
+            pools: groups.iter().map(|g| BlockPool::new(g.num_blocks, prefix_caching)).collect(),
+            primary,
+            events: Vec::new(),
+            evicted: Vec::new(),
+        }
+    }
+
+    /// Prefix changes since the last call, in order.
+    pub fn take_events(&mut self) -> Vec<KvEvent> {
+        self.note_evictions();
+        std::mem::take(&mut self.events)
+    }
+
+    /// Cached blocks taken for reuse since the last call. Their contents stay intact until the
+    /// step they were allocated for runs, so they can still be saved to the store.
+    pub fn take_evicted(&mut self) -> Vec<(BlockCopy, Option<BlockHash>)> {
+        self.note_evictions();
+        std::mem::take(&mut self.evicted)
+    }
+
+    fn note_evictions(&mut self) {
+        for (g, p) in self.pools.iter_mut().enumerate() {
+            let gone = p.take_evicted();
+            if gone.is_empty() {
+                continue;
+            }
+            if g == self.primary {
+                self.events.push(KvEvent::BlockRemoved { block_hashes: gone.iter().map(|e| e.hash).collect(), medium: Medium::Device });
+            }
+            self.evicted.extend(gone.iter().map(|e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent)));
+        }
     }
 
     pub fn num_groups(&self) -> usize {
@@ -66,7 +121,10 @@ impl KvCache {
     }
 
     pub fn reset_prefix_cache(&mut self) {
+        self.note_evictions();
+        self.evicted.clear();
         self.pools.iter_mut().for_each(BlockPool::reset_prefix_cache);
+        self.events.push(KvEvent::AllBlocksCleared);
     }
 
     /// Whether every group was fully given back.
@@ -93,28 +151,46 @@ impl KvCache {
         }
     }
 
-    /// Takes the longest cached prefix of `hashes` that every group can resume from. Returns
-    /// its tables (all `n` long, `n <= hashes.len()`).
-    pub fn acquire_prefix(&mut self, hashes: &[BlockHash]) -> Tables {
+    /// The deepest `n <= hashes.len()` at which every group has what it needs, counting entry
+    /// `k` of group `g` as present when `have(g, k)`.
+    fn deepest(&self, n_max: usize, have: impl Fn(usize, usize) -> bool) -> usize {
+        (0..=n_max)
+            .rev()
+            .find(|&n| self.kinds.iter().enumerate().all(|(g, &kind)| (self.first_needed(kind, n * self.block_size)..n).all(|k| have(g, k))))
+            .unwrap_or(0)
+    }
+
+    /// Takes the longest prefix of `hashes` that every group can resume from, using cached
+    /// blocks and, where `in_store(group, k)`, blocks loaded from the store into new blocks.
+    /// Falls back to cached blocks alone if the cache has no room for the loads.
+    pub fn acquire_prefix(&mut self, hashes: &[BlockHash], in_store: impl Fn(usize, usize) -> bool) -> PrefixHit {
         let found: Vec<Vec<Option<u32>>> = self.pools.iter().map(|p| hashes.iter().map(|h| p.lookup(h)).collect()).collect();
-        let resumable = |n: usize| {
-            self.kinds.iter().zip(&found).all(|(&kind, f)| f[self.first_needed(kind, n * self.block_size)..n].iter().all(Option::is_some))
-        };
-        let n = (0..=hashes.len()).rev().find(|&n| resumable(n)).unwrap_or(0);
-        let mut tables = self.empty_tables();
-        for (g, t) in tables.iter_mut().enumerate() {
+        let mut n = self.deepest(hashes.len(), |g, k| found[g][k].is_some() || in_store(g, k));
+        let missing = |n: usize, g: usize| (self.first_needed(self.kinds[g], n * self.block_size)..n).filter(|&k| found[g][k].is_none()).count();
+        if !(0..self.pools.len()).all(|g| self.pools[g].can_allocate(missing(n, g))) {
+            n = self.deepest(hashes.len(), |g, k| found[g][k].is_some());
+        }
+        let mut hit = PrefixHit { tables: self.empty_tables(), loads: Vec::new() };
+        for g in 0..self.pools.len() {
             let lo = self.first_needed(self.kinds[g], n * self.block_size);
-            for (i, b) in found[g][..n].iter().enumerate() {
-                match b {
-                    Some(b) if i >= lo => {
-                        self.pools[g].acquire(*b);
-                        t.push(*b);
+            for k in 0..n {
+                let b = match found[g][k] {
+                    _ if k < lo => NULL_BLOCK,
+                    Some(b) => {
+                        self.pools[g].acquire(b);
+                        b
                     }
-                    _ => t.push(NULL_BLOCK),
-                }
+                    None => {
+                        let b = self.pools[g].allocate(1).expect("checked")[0];
+                        hit.loads.push(BlockCopy { hash: hashes[k], group: g as u32, block: b });
+                        b
+                    }
+                };
+                hit.tables[g].push(b);
             }
         }
-        tables
+        self.note_evictions();
+        hit
     }
 
     pub fn can_allocate(&self, n: usize) -> bool {
@@ -126,7 +202,9 @@ impl KvCache {
         if !self.can_allocate(n) {
             return None;
         }
-        Some(self.pools.iter_mut().map(|p| p.allocate(n).expect("checked")).collect())
+        let t = self.pools.iter_mut().map(|p| p.allocate(n).expect("checked")).collect();
+        self.note_evictions();
+        Some(t)
     }
 
     pub fn release(&mut self, tables: &Tables) {
@@ -151,11 +229,16 @@ impl KvCache {
         out
     }
 
-    /// Records that entry `k` of `tables`, now full and computed, holds `hash`.
-    pub fn register(&mut self, tables: &Tables, k: usize, hash: BlockHash) {
-        for (p, t) in self.pools.iter_mut().zip(tables) {
-            if t[k] != NULL_BLOCK {
-                p.register(t[k], hash);
+    /// Records that entry `k` of `tables`, now full and computed, holds `hash`, which follows
+    /// `parent` (`None` for a sequence's first block).
+    pub fn register(&mut self, tables: &Tables, k: usize, hash: BlockHash, parent: Option<BlockHash>) {
+        for (g, (p, t)) in self.pools.iter_mut().zip(tables).enumerate() {
+            if t[k] != NULL_BLOCK && p.register(t[k], hash, parent) && g == self.primary {
+                // Extend the last event when it ends with this block's parent.
+                match self.events.last_mut() {
+                    Some(KvEvent::BlockStored { block_hashes, medium: Medium::Device, .. }) if parent.is_some() && block_hashes.last() == parent.as_ref() => block_hashes.push(hash),
+                    _ => self.events.push(KvEvent::BlockStored { block_hashes: vec![hash], parent_block_hash: parent, medium: Medium::Device }),
+                }
             }
         }
     }
@@ -179,7 +262,7 @@ mod tests {
         let mut t = c.allocate(5).unwrap();
         let hs = hashes(5);
         for (k, h) in hs.iter().enumerate() {
-            c.register(&t, k, *h);
+            c.register(&t, k, *h, None);
         }
         // A query at 20 sees positions 15..=20: blocks 3 (12..16) and up.
         let freed = c.trim(&mut t, 20);
@@ -189,7 +272,7 @@ mod tests {
         c.release(&t);
         assert!(c.all_free());
         // All five blocks are still cached in both groups.
-        let got = c.acquire_prefix(&hs);
+        let got = c.acquire_prefix(&hs, |_, _| false).tables;
         assert_eq!(got[0].len(), 5);
         // Resuming at 20 needs window blocks 3 and 4 only.
         assert_eq!(&got[1][..3], &[NULL_BLOCK; 3]);
@@ -205,11 +288,11 @@ mod tests {
         let mut partial = t.clone();
         partial[1][3] = NULL_BLOCK;
         for (k, h) in hs.iter().enumerate() {
-            c.register(&partial, k, *h);
+            c.register(&partial, k, *h, None);
         }
         c.release(&t);
         // Resuming at block 5 or 4 needs window block 3; at block 3 it needs blocks 1 and 2.
-        let got = c.acquire_prefix(&hs);
+        let got = c.acquire_prefix(&hs, |_, _| false).tables;
         assert_eq!((got[0].len(), &got[1][..]), (3, &[NULL_BLOCK, t[1][1], t[1][2]][..]));
     }
 }

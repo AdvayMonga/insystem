@@ -12,10 +12,20 @@ use insystem_kvkey::BlockHash;
 
 const NIL: u32 = u32::MAX;
 
+/// A cached block taken for reuse: its hash, the hash before it, and the block, whose contents
+/// stay intact until the step it was allocated for runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Evicted {
+    pub hash: BlockHash,
+    pub parent: Option<BlockHash>,
+    pub block: u32,
+}
+
 #[derive(Clone, Copy)]
 struct Block {
     ref_cnt: u32,
     hash: Option<BlockHash>,
+    parent: Option<BlockHash>,
     prev: u32,
     next: u32,
     in_free: bool,
@@ -28,17 +38,20 @@ pub struct BlockPool {
     num_free: usize,
     cached: HashMap<BlockHash, u32>,
     pub prefix_caching: bool,
+    /// Cached blocks reused since the last `take_evicted`.
+    evicted: Vec<Evicted>,
 }
 
 impl BlockPool {
     pub fn new(num_blocks: usize, prefix_caching: bool) -> Self {
         let mut m = Self {
-            blocks: vec![Block { ref_cnt: 0, hash: None, prev: NIL, next: NIL, in_free: false }; num_blocks],
+            blocks: vec![Block { ref_cnt: 0, hash: None, parent: None, prev: NIL, next: NIL, in_free: false }; num_blocks],
             head: NIL,
             tail: NIL,
             num_free: 0,
             cached: HashMap::new(),
             prefix_caching,
+            evicted: Vec::new(),
         };
         for b in 0..num_blocks as u32 {
             m.push_tail(b);
@@ -123,6 +136,7 @@ impl BlockPool {
             if let Some(h) = blk.hash.take() {
                 if self.cached.get(&h) == Some(&b) {
                     self.cached.remove(&h);
+                    self.evicted.push(Evicted { hash: h, parent: blk.parent, block: b });
                 }
             }
             blk.ref_cnt = 1;
@@ -164,16 +178,21 @@ impl BlockPool {
         self.num_free += 1;
     }
 
-    /// Records the hash of a block that has just become full and computed.
-    pub fn register(&mut self, block: u32, hash: BlockHash) {
-        if !self.prefix_caching {
-            return;
-        }
-        if self.cached.contains_key(&hash) {
-            return;
+    /// Records the hash of a block that has just become full and computed. Returns whether the
+    /// hash is new to the pool.
+    pub fn register(&mut self, block: u32, hash: BlockHash, parent: Option<BlockHash>) -> bool {
+        if !self.prefix_caching || self.cached.contains_key(&hash) {
+            return false;
         }
         self.blocks[block as usize].hash = Some(hash);
+        self.blocks[block as usize].parent = parent;
         self.cached.insert(hash, block);
+        true
+    }
+
+    /// Cached blocks taken for reuse since the last call.
+    pub fn take_evicted(&mut self) -> Vec<Evicted> {
+        std::mem::take(&mut self.evicted)
     }
 
     /// Drops every cached hash (the blocks themselves stay where they are).
@@ -181,6 +200,7 @@ impl BlockPool {
         for (_, b) in self.cached.drain() {
             self.blocks[b as usize].hash = None;
         }
+        self.evicted.clear();
     }
 }
 
@@ -194,8 +214,8 @@ mod tests {
         let toks: Vec<u32> = (0..10).collect();
         let hs = insystem_kvkey::block_hashes(insystem_kvkey::root("m"), &toks, 4);
         let a = m.allocate(3).unwrap();
-        m.register(a[0], hs[0]);
-        m.register(a[1], hs[1]);
+        m.register(a[0], hs[0], None);
+        m.register(a[1], hs[1], Some(hs[0]));
         m.release(&a);
         assert_eq!(m.num_free(), 8);
         assert_eq!(hs.iter().map(|h| m.lookup(h)).collect::<Vec<_>>(), vec![Some(a[0]), Some(a[1])]);
@@ -208,8 +228,8 @@ mod tests {
     fn allocation_evicts_lru_cached_blocks() {
         let mut m = BlockPool::new(2, true);
         let a = m.allocate(2).unwrap();
-        m.register(a[0], BlockHash(11));
-        m.register(a[1], BlockHash(22));
+        m.register(a[0], BlockHash(11), None);
+        m.register(a[1], BlockHash(22), None);
         m.release(&a);
         let b = m.allocate(2).unwrap();
         assert_eq!(b.len(), 2);

@@ -2,9 +2,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Context;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-use insystem_core::{BatchPlan, CacheSpec, Executor, GroupSpec, KvKind, Rows, Sampled, SamplerSpec, SeqSlice, StepDelta, StepResult};
+use insystem_core::{BatchPlan, BlockCopy, CacheSpec, Executor, GroupSpec, KvKind, Rows, Sampled, SamplerSpec, SeqSlice, StepDelta, StepResult};
+use insystem_kvkey::BlockHash;
 use insystem_kernels::attention::{AttnArgs, AttnSeq};
 use insystem_kernels::ops::{self, RopeTable};
 use insystem_kernels::par::{par_for, SendPtr};
@@ -19,6 +20,8 @@ use crate::weights::{FfnW, ModelWeights};
 #[derive(Clone, Debug)]
 pub struct ExecutorConfig {
     pub kv_cache_bytes: usize,
+    /// Memory for the block store, the tier behind the KV cache (0: no store).
+    pub kv_store_bytes: usize,
     pub block_size: usize,
     pub max_num_batched_tokens: usize,
     pub max_num_seqs: usize,
@@ -32,6 +35,7 @@ impl Default for ExecutorConfig {
     fn default() -> Self {
         Self {
             kv_cache_bytes: 2 << 30,
+            kv_store_bytes: 0,
             block_size: 16,
             max_num_batched_tokens: 512,
             max_num_seqs: 64,
@@ -88,6 +92,9 @@ pub struct CpuExecutor {
     rope: RopeTable,
     bufs: Bufs,
     rows: Rows,
+    /// The block store: a block's K and V for every layer of its group.
+    block_store: HashMap<(BlockHash, u32), Vec<u16>>,
+    store_blocks: usize,
     results: VecDeque<StepResult>,
     pub profile: Option<Profile>,
 }
@@ -134,7 +141,9 @@ impl CpuExecutor {
         let program = compile(&spec);
         let profile = cfg.profile.then(Profile::default);
         let rows = Rows::new(cfg.block_size, groups.len());
-        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, results: VecDeque::new(), profile })
+        let entry_bytes: usize = spec.layers.iter().map(|l| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim * cfg.block_size).sum();
+        let store_blocks = cfg.kv_store_bytes / entry_bytes;
+        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store: HashMap::new(), store_blocks, results: VecDeque::new(), profile })
     }
 
     pub fn config(&self) -> &ExecutorConfig {
@@ -367,6 +376,37 @@ impl CpuExecutor {
         out
     }
 
+    /// The layers of `c`'s group and the span of one block in each layer's cache.
+    fn block_spans(&self, c: &BlockCopy) -> Vec<(usize, std::ops::Range<usize>)> {
+        let bs = self.cfg.block_size;
+        (0..self.spec.layers.len())
+            .filter(|&l| self.layer_group[l] == c.group as usize)
+            .map(|l| {
+                let n = bs * self.spec.layers[l].attn.n_kv_heads * self.spec.layers[l].attn.head_dim;
+                (l, c.block as usize * n..(c.block as usize + 1) * n)
+            })
+            .collect()
+    }
+
+    fn read_block(&self, c: &BlockCopy) -> Vec<u16> {
+        let mut out = Vec::new();
+        for (l, r) in self.block_spans(c) {
+            out.extend_from_slice(&self.k_cache[l][r.clone()]);
+            out.extend_from_slice(&self.v_cache[l][r]);
+        }
+        out
+    }
+
+    fn write_block(&mut self, c: &BlockCopy, data: &[u16]) {
+        let mut at = 0;
+        for (l, r) in self.block_spans(c) {
+            let n = r.len();
+            self.k_cache[l][r.clone()].copy_from_slice(&data[at..at + n]);
+            self.v_cache[l][r].copy_from_slice(&data[at + n..at + 2 * n]);
+            at += 2 * n;
+        }
+    }
+
     /// A one-sequence plan over the reserved probe blocks.
     fn probe_plan(&self) -> BatchPlan {
         let bs = self.cfg.block_size;
@@ -436,15 +476,32 @@ impl Executor for CpuExecutor {
         CacheSpec {
             block_size: self.cfg.block_size,
             groups: self.groups.clone(),
+            store_blocks: self.store_blocks,
             fingerprint: format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", self.spec.name, self.store.content_id(), self.cfg.block_size),
         }
     }
 
     /// Runs the step to completion; `wait` then returns its result.
     fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()> {
+        for h in &delta.evicts {
+            self.block_store.retain(|(k, _), _| k != h);
+        }
+        for c in &delta.saves {
+            let data = self.read_block(c);
+            self.block_store.insert((c.hash, c.group), data);
+        }
+        let mut failed_loads = Vec::new();
+        for l in &delta.loads {
+            match self.block_store.get(&(l.copy.hash, l.copy.group)).cloned() {
+                Some(data) => self.write_block(&l.copy, &data),
+                None => failed_loads.push(l.seq),
+            }
+        }
+        failed_loads.dedup();
         let plan = self.rows.apply(&delta)?;
         let sampled = if plan.num_tokens() > 0 { self.forward(&plan) } else { Vec::new() };
-        let res = self.rows.finish(&plan, &sampled)?;
+        let mut res = self.rows.finish(&plan, &sampled)?;
+        res.failed_loads = failed_loads;
         self.results.push_back(res);
         Ok(())
     }

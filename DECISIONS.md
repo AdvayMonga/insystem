@@ -248,3 +248,30 @@ memory on them; and prefix hits must stay correct across kinds, which agent traf
 - Full blocks are registered in the prefix cache when they are scheduled, not when the step
   returns (as vLLM does): steps run in order, so any later reader runs after the writer, and a
   window block can leave the window before its step returns.
+
+**D31. KV moves between tiers as typed lists in the step delta, a block store behind the cache
+keeps what the cache gives up, and the engine publishes its prefix changes for routers.**
+Agent traffic re-sends a growing context every turn, so throughput hinges on whether that
+context is still somewhere when the next turn arrives: in this engine's cache, in a slower tier
+behind it, or on another engine a router can send the turn to. SGLang's hierarchical cache
+reports up to 6x throughput on such traffic, LMCache up to 15x on multi-round QA, and Dynamo
+and llm-d cut time to first token 20x and more with cache-aware routing on production traces.
+- The delta carries `evicts`, `saves` and `loads` (`BlockCopy`: hash, group, block), applied
+  in that order before the step computes. Not vLLM's opaque per-connector metadata blob, which
+  made connectors re-derive state the scheduler already had.
+- A cached block is saved when the cache reuses it (write-back, SGLang HiCache's mode): the
+  store holds exactly what the cache gave up, nothing is written twice, and every group is
+  covered, including window blocks trimmed mid-sequence. Saving finished sequences instead
+  missed those and gave no hits on a re-sent prompt with a window model.
+- The core owns the store's index and LRU eviction; the executor moves bytes. A sequence whose
+  prefix the store extends waits one step in `loading` while its blocks load, then runs from
+  the end of the prefix (vLLM's `WAITING_FOR_REMOTE_KVS`). A failed load drops those entries
+  and readmits the sequence without the store (vLLM's recompute policy).
+- Today the store is host memory beside the CPU cache (`--kv-store-gb`); on a GPU it is the
+  host-DRAM tier, and remote stores and other engines are more sources for the same loads.
+- Events: `BlockStored` / `BlockRemoved` / `AllBlocksCleared` with a `medium` (device or
+  store), the shapes vLLM publishes, so our router and Dynamo or llm-d can read them.
+  `GET /kv/events?after=N` returns numbered events with a reset flag when the reader fell
+  behind; `GET /kv/info` gives the hash root and block size a router needs to hash requests
+  itself; `/metrics` gives load. Events cover the primary group (the first full-attention
+  group), which decides how far a prefix reaches.

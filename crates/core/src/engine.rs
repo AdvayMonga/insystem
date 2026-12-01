@@ -68,6 +68,7 @@ impl<E: Executor> Engine<E> {
                 kv_root: insystem_kvkey::root(&spec.fingerprint),
             },
             kv,
+            spec.store_blocks,
         );
         Ok(Self { sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth })
     }
@@ -81,6 +82,11 @@ impl<E: Executor> Engine<E> {
         self.sched.abort(id);
     }
 
+    /// Changes to the prefixes this engine holds since the last call, for routers.
+    pub fn take_events(&mut self) -> Vec<crate::store::KvEvent> {
+        self.sched.take_events()
+    }
+
     pub fn has_work(&self) -> bool {
         self.sched.has_work() || !self.sched.aborted.is_empty()
     }
@@ -91,7 +97,7 @@ impl<E: Executor> Engine<E> {
         let t0 = Instant::now();
         while self.sched.num_inflight() < self.depth {
             let delta = self.sched.schedule();
-            if delta.seqs.is_empty() {
+            if delta.seqs.is_empty() && delta.loads.is_empty() {
                 break;
             }
             self.stats.steps += 1;
