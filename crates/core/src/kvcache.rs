@@ -168,17 +168,12 @@ impl KvCache {
             .unwrap_or(0)
     }
 
-    /// Takes the longest prefix of `hashes` that every group can resume from, using cached
-    /// blocks and, where `in_store(group, k)`, blocks loaded from the store into new blocks.
-    /// Falls back to cached blocks alone if the cache has no room for the loads.
-    pub fn acquire_prefix(&mut self, hashes: &[BlockHash], in_store: impl Fn(usize, usize) -> bool) -> PrefixHit {
-        let found: Vec<Vec<Option<u32>>> = self.pools.iter().map(|p| hashes.iter().map(|h| p.lookup(h)).collect()).collect();
-        let mut n = self.deepest(hashes.len(), |g, k| found[g][k].is_some() || in_store(g, k));
-        let missing = |n: usize, g: usize| (self.first_needed(self.kinds[g], n * self.block_size)..n).filter(|&k| found[g][k].is_none()).count();
-        if !(0..self.pools.len()).all(|g| self.pools[g].can_allocate(missing(n, g))) {
-            n = self.deepest(hashes.len(), |g, k| found[g][k].is_some());
-        }
+    /// Takes the first `n` entries: holds every cached block first (so allocating cannot reuse
+    /// one of them), then allocates a block for each entry to load from the store. Returns
+    /// `None`, holding nothing, if a group lacks room for its loads.
+    fn take_prefix(&mut self, hashes: &[BlockHash], found: &[Vec<Option<u32>>], n: usize) -> Option<PrefixHit> {
         let mut hit = PrefixHit { tables: self.empty_tables(), loads: Vec::new() };
+        let mut missing = vec![Vec::new(); self.pools.len()];
         for g in 0..self.pools.len() {
             let lo = self.first_needed(self.kinds[g], n * self.block_size);
             for k in 0..n {
@@ -189,14 +184,39 @@ impl KvCache {
                         b
                     }
                     None => {
-                        let b = self.pools[g].allocate(1).expect("checked")[0];
-                        hit.loads.push(BlockCopy { hash: hashes[k], group: g as u32, block: b });
-                        b
+                        missing[g].push(k);
+                        NULL_BLOCK
                     }
                 };
                 hit.tables[g].push(b);
             }
         }
+        if !(0..self.pools.len()).all(|g| self.pools[g].can_allocate(missing[g].len())) {
+            self.release(&hit.tables);
+            return None;
+        }
+        for (g, ks) in missing.iter().enumerate() {
+            for (&k, b) in ks.iter().zip(self.pools[g].allocate(ks.len()).expect("checked")) {
+                hit.tables[g][k] = b;
+                hit.loads.push(BlockCopy { hash: hashes[k], group: g as u32, block: b });
+            }
+        }
+        Some(hit)
+    }
+
+    /// Takes the longest prefix of `hashes` that every group can resume from, using cached
+    /// blocks and, where `in_store(group, k)`, blocks loaded from the store into new blocks.
+    /// Falls back to cached blocks alone if the cache has no room for the loads.
+    pub fn acquire_prefix(&mut self, hashes: &[BlockHash], in_store: impl Fn(usize, usize) -> bool) -> PrefixHit {
+        let found: Vec<Vec<Option<u32>>> = self.pools.iter().map(|p| hashes.iter().map(|h| p.lookup(h)).collect()).collect();
+        let with_store = self.deepest(hashes.len(), |g, k| found[g][k].is_some() || in_store(g, k));
+        let hit = match self.take_prefix(hashes, &found, with_store) {
+            Some(hit) => hit,
+            None => {
+                let cached = self.deepest(hashes.len(), |g, k| found[g][k].is_some());
+                self.take_prefix(hashes, &found, cached).expect("a cached prefix needs no new blocks")
+            }
+        };
         self.note_evictions();
         hit
     }
@@ -302,5 +322,33 @@ mod tests {
         // Resuming at block 5 or 4 needs window block 3; at block 3 it needs blocks 1 and 2.
         let got = c.acquire_prefix(&hs, |_, _| false).tables;
         assert_eq!((got[0].len(), &got[1][..]), (3, &[NULL_BLOCK, t[1][1], t[1][2]][..]));
+    }
+
+    /// Loads into new blocks must not take the cached blocks the same prefix reuses: every
+    /// cached block is held before any load block is allocated.
+    #[test]
+    fn loads_never_take_the_prefix_cached_blocks() {
+        let mut c = KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 4 }], true);
+        let hs = hashes(4);
+        // Blocks 1..4 of the prefix are cached (and free); block 0 is only in the store.
+        let t = c.allocate(4).unwrap();
+        for k in 1..4 {
+            c.register(&t, k, hs[k], Some(hs[k - 1]));
+        }
+        let lost = t[0][0];
+        c.release(&t);
+        let hit = c.acquire_prefix(&hs, |_, k| k == 0);
+        assert_eq!(hit.num_blocks(), 4);
+        assert_eq!(hit.loads.len(), 1);
+        assert_eq!(hit.loads[0].block, lost);
+        assert_eq!(&hit.tables[0][1..], &t[0][1..]);
+        // With no room for the load, the hit falls back to what is cached: nothing here.
+        let mut c2 = KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 3 }], true);
+        let t2 = c2.allocate(3).unwrap();
+        for k in 1..4 {
+            c2.register(&t2, k - 1, hs[k], None);
+        }
+        c2.release(&t2);
+        assert_eq!(c2.acquire_prefix(&hs, |_, k| k == 0).num_blocks(), 0);
     }
 }
