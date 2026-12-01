@@ -140,7 +140,10 @@ and greedy tokens still match. Weights are packed into 1 KiB VNNI tiles at load;
 packed tile-contiguous per call (a 4 KiB row stride made tile loads alias in L1). m ≤ 16 uses one
 row tile against four weight panels; larger m uses 2×2 tile blocking (4 tile loads per 4 tile
 multiplies). Measured ceilings on this machine: 51.7 GB/s DRAM read, 3.5 TFLOP/s for the 2×2
-loop with loads from L1. Decode matmuls run near the first, prefill near half the second.
+loop with loads from L1. Decode matmuls run near the first, prefill near half the second. The random-weight tiny MoE is the exception
+to the check: it is so sensitive to bf16 that transformers' own bf16 run moves its
+log-probabilities by 0.41 against its fp32 run (0.05 for the dense tiny model); ours moves them
+by 0.09. Its equivalence is checked with f32 matmuls (`--matmul tile_f32`, 0.012).
 
 **D21. KV cache is bf16, laid out `[block][kv head][slot][head dim]`** (replaces f32
 `[block][slot][kv head][dim]`). One kv head's keys in a block are one contiguous run, so the
