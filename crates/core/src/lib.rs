@@ -8,6 +8,7 @@
 
 pub mod engine;
 pub mod kv;
+pub mod kvcache;
 pub mod plan;
 pub mod request;
 pub mod rows;
@@ -15,6 +16,7 @@ pub mod scheduler;
 pub mod step;
 
 pub use engine::{Engine, EngineConfig, EngineStats};
+pub use kvcache::{GroupSpec, KvCache, KvKind, Tables, NULL_BLOCK};
 pub use plan::{BatchPlan, Sampled, SamplerSpec, SeqSlice};
 pub use request::{FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 pub use rows::Rows;

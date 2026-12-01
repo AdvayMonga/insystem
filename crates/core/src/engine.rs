@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::kv::BlockManager;
+use crate::kvcache::{KvCache, KvKind};
 use crate::request::{Request, RequestId, RequestOutput};
 use crate::scheduler::{Scheduler, SchedulerConfig};
 use crate::step::Executor;
@@ -49,9 +49,15 @@ impl<E: Executor> Engine<E> {
     pub fn new(cfg: EngineConfig, exec: E) -> anyhow::Result<Self> {
         anyhow::ensure!(cfg.pipeline_depth >= 1, "pipeline_depth must be at least 1");
         let spec = exec.cache_spec();
-        let capacity = spec.num_blocks * spec.block_size;
-        anyhow::ensure!(capacity >= cfg.max_model_len, "KV cache holds {capacity} tokens, below max_model_len {}", cfg.max_model_len);
-        let kv = BlockManager::new(spec.num_blocks, spec.block_size, cfg.enable_prefix_caching);
+        let kv = KvCache::new(spec.block_size, &spec.groups, cfg.enable_prefix_caching);
+        anyhow::ensure!(kv.max_tokens() >= cfg.max_model_len, "KV cache holds {} tokens, below max_model_len {}", kv.max_tokens(), cfg.max_model_len);
+        for g in &spec.groups {
+            // A window group must hold one sequence's window plus a full step of new tokens.
+            if let KvKind::Window(w) = g.kind {
+                let need = (w + cfg.max_num_batched_tokens).div_ceil(spec.block_size) + 1;
+                anyhow::ensure!(g.num_blocks >= need, "window group has {} blocks, one sequence needs {need}", g.num_blocks);
+            }
+        }
         let sched = Scheduler::new(
             SchedulerConfig {
                 max_num_seqs: cfg.max_num_seqs,

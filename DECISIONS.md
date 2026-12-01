@@ -226,3 +226,25 @@ broadcasts to its ranks (vLLM sends exactly this through a shared-memory ring).
   for step N+1; in the executor the history is always current (vLLM V2 does the same on GPU).
 - Not decided yet, because they depend on the CUDA executor: building inputs on the GPU, the
   two-phase forward/sample split for grammar-constrained sampling, and the broadcast transport.
+
+**D30. Layers that keep the same kind of KV state form a group with its own block pool; one
+block hash keys every group's prefix cache** (`KvCache`; replaces one pool for all layers).
+Models now mix layer kinds: gpt-oss and Gemma 3 alternate full and sliding-window attention,
+Qwen3-Next and Nemotron-H mix attention with recurrent state, DeepSeek keeps an MLA latent. A
+window layer needs only its window, so one pool sized for full attention wastes most of its
+memory on them; and prefix hits must stay correct across kinds, which agent traffic depends on.
+- Kinds today: `Full` and `Window(w)` (MLA is `Full` with a smaller block). A recurrent kind
+  will add a state snapshot per resume point; the interfaces below already take it.
+- Every sequence has one table per group, all the same length. Window groups give back blocks
+  wholly behind the window as the sequence moves on (`NULL_BLOCK` in the table; kernels start
+  at the window). Freed blocks keep their hash in the LRU list, so they still serve hits.
+- A hit is the longest cached prefix every group can resume from: full groups need all its
+  blocks, window groups only the blocks under the window before the resume point (vLLM's rule).
+- Separate pools per group, as TensorRT-LLM does, not vLLM's single pool with one page size:
+  vLLM had to pad pages to the largest kind (1568-token blocks on Falcon-H1, fp8 saving
+  nothing) and is now moving to per-group page sizes. The executor sizes each window group for
+  its window and a step's tokens for every sequence, twice over so recent blocks stay cached,
+  and gives the rest to full groups in equal block counts.
+- Full blocks are registered in the prefix cache when they are scheduled, not when the step
+  returns (as vLLM does): steps run in order, so any later reader runs after the writer, and a
+  window block can leave the window before its step returns.

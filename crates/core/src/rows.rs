@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use anyhow::{bail, ensure, Context};
 
+use crate::kvcache::Tables;
 use crate::plan::{BatchPlan, Sampled, SamplerSpec, SeqSlice};
 use crate::request::RequestId;
 use crate::step::{Sampling, SeqResult, StepDelta, StepResult};
@@ -18,7 +19,7 @@ struct Row {
     num_prompt: usize,
     /// Leading tokens whose KV is in the cache.
     num_computed: usize,
-    blocks: Vec<u32>,
+    blocks: Tables,
     sampling: Sampling,
     /// Drafts fed this step.
     drafts: Vec<u32>,
@@ -26,6 +27,7 @@ struct Row {
 
 pub struct Rows {
     block_size: usize,
+    num_groups: usize,
     rows: HashMap<RequestId, Row>,
 }
 
@@ -67,8 +69,8 @@ pub fn propose(tokens: &[u32], k: usize) -> Vec<u32> {
 }
 
 impl Rows {
-    pub fn new(block_size: usize) -> Self {
-        Self { block_size, rows: HashMap::new() }
+    pub fn new(block_size: usize, num_groups: usize) -> Self {
+        Self { block_size, num_groups, rows: HashMap::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -85,33 +87,38 @@ impl Rows {
         }
         for n in &d.new_seqs {
             ensure!(n.num_computed as usize <= n.tokens.len(), "seq {}: computed {} of {} tokens", n.id, n.num_computed, n.tokens.len());
+            ensure!(n.blocks.len() == self.num_groups, "seq {}: {} block tables for {} KV groups", n.id, n.blocks.len(), self.num_groups);
             let row = Row { tokens: n.tokens.clone(), num_prompt: n.num_prompt as usize, num_computed: n.num_computed as usize, blocks: n.blocks.clone(), sampling: n.sampling, drafts: Vec::new() };
             if self.rows.insert(n.id, row).is_some() {
                 bail!("seq {} added twice", n.id);
             }
         }
         let bs = self.block_size;
-        let mut plan = BatchPlan { step: d.step, ..Default::default() };
+        let g = self.num_groups;
+        let mut plan = BatchPlan { step: d.step, slot_mapping: vec![Vec::new(); g], block_tables: vec![Vec::new(); g], ..Default::default() };
         for s in &d.seqs {
             let row = self.rows.get_mut(&s.id).with_context(|| format!("seq {} is not known to the executor", s.id))?;
-            row.blocks.extend_from_slice(&s.new_blocks);
+            ensure!(s.new_blocks.len() == g, "seq {}: new blocks for {} of {g} KV groups", s.id, s.new_blocks.len());
+            for (t, new) in row.blocks.iter_mut().zip(&s.new_blocks) {
+                t.extend_from_slice(new);
+            }
             let start = row.num_computed;
             let n = s.num_tokens as usize;
             ensure!(n > 0 && start + n <= row.tokens.len(), "seq {}: {n} tokens from {start} of {}", s.id, row.tokens.len());
             let reaches_end = start + n == row.tokens.len();
             row.drafts = if reaches_end && s.max_drafts > 0 && row.sampling.temperature <= 0.0 { propose(&row.tokens, s.max_drafts as usize) } else { Vec::new() };
             let q = n + row.drafts.len();
-            ensure!((start + q).div_ceil(bs) <= row.blocks.len(), "seq {}: {} positions need more than {} blocks", s.id, start + q, row.blocks.len());
+            ensure!(row.blocks.iter().all(|t| (start + q).div_ceil(bs) <= t.len()), "seq {}: {} positions need more blocks", s.id, start + q);
             let q_start = plan.token_ids.len() as u32;
             plan.token_ids.extend_from_slice(&row.tokens[start..start + n]);
             plan.token_ids.extend_from_slice(&row.drafts);
-            for p in start..start + q {
-                plan.positions.push(p as u32);
-                plan.slot_mapping.push(row.blocks[p / bs] * bs as u32 + (p % bs) as u32);
-            }
-            let bt_start = plan.block_tables.len() as u32;
+            plan.positions.extend((start..start + q).map(|p| p as u32));
             let n_blocks = (start + q).div_ceil(bs);
-            plan.block_tables.extend_from_slice(&row.blocks[..n_blocks]);
+            let bt_start = plan.block_tables[0].len() as u32;
+            for (grp, t) in row.blocks.iter().enumerate() {
+                plan.slot_mapping[grp].extend((start..start + q).map(|p| t[p / bs] * bs as u32 + (p % bs) as u32));
+                plan.block_tables[grp].extend_from_slice(&t[..n_blocks]);
+            }
             let sample = reaches_end.then(|| {
                 let sp = row.sampling;
                 SamplerSpec { temperature: sp.temperature, top_k: sp.top_k, top_p: sp.top_p, rng_seed: draw_seed(sp.seed, row.tokens.len() - row.num_prompt) }
@@ -174,21 +181,21 @@ mod tests {
 
     #[test]
     fn prefill_chunks_then_decode_with_drafts() {
-        let mut rows = Rows::new(4);
+        let mut rows = Rows::new(4, 1);
         let tokens = vec![5, 6, 7, 5, 6, 7, 5, 6];
         let d = StepDelta {
             step: 0,
-            new_seqs: vec![NewSeq { id: 1, tokens: tokens.clone(), num_prompt: 8, num_computed: 0, blocks: vec![3], sampling: greedy() }],
-            seqs: vec![SeqStep { id: 1, num_tokens: 4, max_drafts: 0, new_blocks: vec![] }],
+            new_seqs: vec![NewSeq { id: 1, tokens: tokens.clone(), num_prompt: 8, num_computed: 0, blocks: vec![vec![3]], sampling: greedy() }],
+            seqs: vec![SeqStep { id: 1, num_tokens: 4, max_drafts: 0, new_blocks: vec![vec![]] }],
             ..Default::default()
         };
         let p = rows.apply(&d).unwrap();
-        assert_eq!(p.slot_mapping, vec![12, 13, 14, 15]);
+        assert_eq!(p.slot_mapping, vec![vec![12, 13, 14, 15]]);
         assert_eq!(rows.finish(&p, &[]).unwrap().seqs[0].tokens, Vec::<u32>::new());
 
         // The last chunk reaches the end of the input and is sampled; the last 3 tokens "7 5 6"
         // occurred before, followed by "7 5", which become the drafts.
-        let d = StepDelta { step: 1, seqs: vec![SeqStep { id: 1, num_tokens: 4, max_drafts: 2, new_blocks: vec![9, 2] }], ..Default::default() };
+        let d = StepDelta { step: 1, seqs: vec![SeqStep { id: 1, num_tokens: 4, max_drafts: 2, new_blocks: vec![vec![9, 2]] }], ..Default::default() };
         let p = rows.apply(&d).unwrap();
         assert_eq!(p.token_ids, vec![6, 7, 5, 6, 7, 5]);
         assert_eq!(p.seqs[0].n_sample, 3);
@@ -197,20 +204,20 @@ mod tests {
         assert_eq!(r.seqs[0].tokens, vec![7, 9]);
         assert_eq!(r.seqs[0].num_drafts, 2);
         // One draft accepted: 9 positions computed, 10 tokens known.
-        let d = StepDelta { step: 2, seqs: vec![SeqStep { id: 1, num_tokens: 1, max_drafts: 0, new_blocks: vec![] }], ..Default::default() };
+        let d = StepDelta { step: 2, seqs: vec![SeqStep { id: 1, num_tokens: 1, max_drafts: 0, new_blocks: vec![vec![]] }], ..Default::default() };
         let p = rows.apply(&d).unwrap();
         assert_eq!((p.token_ids.clone(), p.positions.clone()), (vec![9], vec![9]));
     }
 
     #[test]
     fn rejects_unknown_and_overrun() {
-        let mut rows = Rows::new(4);
-        let d = StepDelta { step: 0, seqs: vec![SeqStep { id: 7, num_tokens: 1, max_drafts: 0, new_blocks: vec![] }], ..Default::default() };
+        let mut rows = Rows::new(4, 1);
+        let d = StepDelta { step: 0, seqs: vec![SeqStep { id: 7, num_tokens: 1, max_drafts: 0, new_blocks: vec![vec![]] }], ..Default::default() };
         assert!(rows.apply(&d).is_err());
         let d = StepDelta {
             step: 0,
-            new_seqs: vec![NewSeq { id: 1, tokens: vec![1, 2], num_prompt: 2, num_computed: 0, blocks: vec![0], sampling: greedy() }],
-            seqs: vec![SeqStep { id: 1, num_tokens: 3, max_drafts: 0, new_blocks: vec![] }],
+            new_seqs: vec![NewSeq { id: 1, tokens: vec![1, 2], num_prompt: 2, num_computed: 0, blocks: vec![vec![0]], sampling: greedy() }],
+            seqs: vec![SeqStep { id: 1, num_tokens: 3, max_drafts: 0, new_blocks: vec![vec![]] }],
             ..Default::default()
         };
         assert!(rows.apply(&d).is_err());

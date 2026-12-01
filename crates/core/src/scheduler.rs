@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 
 use insystem_kvkey::BlockHash;
 
-use crate::kv::BlockManager;
+use crate::kvcache::{KvCache, Tables};
 use crate::request::{FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 use crate::step::{NewSeq, Sampling, SeqStep, StepDelta, StepResult};
 
@@ -46,7 +46,7 @@ struct Seq {
     /// In-flight steps that will sample, and the drafts they may still accept.
     inflight_samples: usize,
     inflight_drafts: usize,
-    blocks: Vec<u32>,
+    blocks: Tables,
     hash_start: BlockHash,
     hashes: Vec<BlockHash>,
     params: SamplingParams,
@@ -82,13 +82,13 @@ struct Scheduled {
 
 pub struct Scheduler {
     pub cfg: SchedulerConfig,
-    pub kv: BlockManager,
+    pub kv: KvCache,
     waiting: VecDeque<Seq>,
     running: Vec<Seq>,
     /// Submitted steps whose results have not returned, oldest first.
     inflight: VecDeque<(u64, Vec<Scheduled>)>,
     /// Blocks to release once the result of the given step has returned.
-    deferred_free: Vec<(u64, Vec<u32>)>,
+    deferred_free: Vec<(u64, Tables)>,
     /// Sequences the executor must drop, sent with the next step.
     to_drop: Vec<RequestId>,
     next_step: u64,
@@ -99,7 +99,7 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn new(cfg: SchedulerConfig, kv: BlockManager) -> Self {
+    pub fn new(cfg: SchedulerConfig, kv: KvCache) -> Self {
         Self {
             cfg,
             kv,
@@ -124,8 +124,7 @@ impl Scheduler {
             req.prompt.len(),
             self.cfg.max_model_len
         );
-        let blocks_needed = (req.prompt.len() + 1).div_ceil(self.kv.block_size);
-        anyhow::ensure!(blocks_needed <= self.kv.num_blocks(), "prompt does not fit the KV cache");
+        anyhow::ensure!(req.prompt.len() < self.kv.max_tokens(), "prompt does not fit the KV cache");
         let p = &req.params;
         let sampling = Sampling { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, seed: p.seed.unwrap_or(req.id) };
         self.waiting.push_back(Seq {
@@ -136,7 +135,7 @@ impl Scheduler {
             num_scheduled: 0,
             inflight_samples: 0,
             inflight_drafts: 0,
-            blocks: Vec::new(),
+            blocks: self.kv.empty_tables(),
             hash_start: match &req.cache_salt {
                 Some(salt) => insystem_kvkey::salted(self.cfg.kv_root, salt),
                 None => self.cfg.kv_root,
@@ -185,11 +184,8 @@ impl Scheduler {
     /// Gives back a sequence's blocks (once no submitted step can write them), tells the
     /// executor to drop it, and resets its progress so it can be recomputed.
     fn retire(&mut self, s: &mut Seq) {
-        let blocks = std::mem::take(&mut s.blocks);
-        match self.inflight.back() {
-            Some(&(step, _)) => self.deferred_free.push((step, blocks)),
-            None => self.kv.release(&blocks),
-        }
+        let blocks = std::mem::replace(&mut s.blocks, self.kv.empty_tables());
+        self.release_after_inflight(blocks);
         if s.known_to_executor {
             self.to_drop.push(s.id);
             s.known_to_executor = false;
@@ -201,11 +197,34 @@ impl Scheduler {
         s.inflight_drafts = 0;
     }
 
+    /// Releases blocks once every submitted step, which may still write them, has returned.
+    fn release_after_inflight(&mut self, blocks: Tables) {
+        match self.inflight.back() {
+            Some(&(step, _)) => self.deferred_free.push((step, blocks)),
+            None => self.kv.release(&blocks),
+        }
+    }
+
     fn preempt_last(&mut self) {
         let mut s = self.running.pop().expect("preempt with nothing running");
         self.retire(&mut s);
         self.num_preemptions += 1;
         self.waiting.push_front(s);
+    }
+
+    /// Registers the full blocks of running sequence `i` below position `upto` in the prefix
+    /// cache. Steps run in order, so a block whose positions were scheduled in a submitted step
+    /// is computed before any later step can read it through a prefix hit.
+    fn register_full_blocks(&mut self, i: usize, upto: usize) {
+        let bs = self.kv.block_size;
+        let s = &mut self.running[i];
+        while s.hashes.len() < upto.min(s.tokens.len()) / bs {
+            let k = s.hashes.len();
+            let parent = if k == 0 { s.hash_start } else { s.hashes[k - 1] };
+            let h = insystem_kvkey::chain(parent, &s.tokens[k * bs..(k + 1) * bs], &[]);
+            s.hashes.push(h);
+            self.kv.register(&s.blocks, k, h);
+        }
     }
 
     fn blocks_for(&self, positions: usize) -> usize {
@@ -241,7 +260,13 @@ impl Scheduler {
                 i += 1;
                 continue;
             };
-            let need = self.blocks_for(s.max_positions() + n + max_drafts).saturating_sub(s.blocks.len());
+            // Window groups give back what no query from here on sees, once it is cached.
+            let num_scheduled = s.num_scheduled;
+            self.register_full_blocks(i, num_scheduled);
+            let trimmed = self.kv.trim(&mut self.running[i].blocks, num_scheduled);
+            self.release_after_inflight(trimmed);
+            let s = &self.running[i];
+            let need = self.blocks_for(s.max_positions() + n + max_drafts).saturating_sub(s.blocks[0].len());
             if !self.kv.can_allocate(need) {
                 // Free room by preempting the newest sequence. Its blocks may stay in use until
                 // in-flight steps return; then nothing more is scheduled this step.
@@ -254,7 +279,9 @@ impl Scheduler {
             }
             let new_blocks = self.kv.allocate(need).expect("checked");
             let s = &mut self.running[i];
-            s.blocks.extend_from_slice(&new_blocks);
+            for (t, new) in s.blocks.iter_mut().zip(&new_blocks) {
+                t.extend_from_slice(new);
+            }
             let samples = s.num_scheduled + n >= s.tokens.len();
             s.num_scheduled += n;
             s.inflight_samples += samples as usize;
@@ -270,10 +297,10 @@ impl Scheduler {
             // A prefix hit never covers the last token: at least one is computed to sample from.
             let mut hashes = insystem_kvkey::block_hashes(s.hash_start, &s.tokens[..s.tokens.len() - 1], self.kv.block_size);
             let hit = self.kv.acquire_prefix(&hashes);
-            hashes.truncate(hit.len());
-            let cached = hit.len() * self.kv.block_size;
+            hashes.truncate(hit[0].len());
+            let cached = hit[0].len() * self.kv.block_size;
             let n = (s.tokens.len() - cached).min(budget);
-            let need = (cached + n).div_ceil(self.kv.block_size) - hit.len();
+            let need = (cached + n).div_ceil(self.kv.block_size) - hit[0].len();
             if !self.kv.can_allocate(need) {
                 self.kv.release(&hit);
                 break;
@@ -283,7 +310,9 @@ impl Scheduler {
                 s.num_cached_tokens = cached;
             }
             s.blocks = hit;
-            s.blocks.extend(self.kv.allocate(need).expect("checked"));
+            for (t, new) in s.blocks.iter_mut().zip(self.kv.allocate(need).expect("checked")) {
+                t.extend(new);
+            }
             s.hashes = hashes;
             s.num_scheduled = cached + n;
             let samples = s.num_scheduled == s.tokens.len();
@@ -297,7 +326,7 @@ impl Scheduler {
                 blocks: s.blocks.clone(),
                 sampling: s.sampling,
             });
-            steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: 0, new_blocks: Vec::new() });
+            steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: 0, new_blocks: self.kv.empty_tables() });
             record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts: 0, samples });
             self.running.push(s);
             budget -= n;
@@ -316,7 +345,6 @@ impl Scheduler {
     pub fn update(&mut self, res: &StepResult) -> anyhow::Result<Vec<RequestOutput>> {
         let (step, record) = self.inflight.pop_front().ok_or_else(|| anyhow::anyhow!("result for step {} with none in flight", res.step))?;
         anyhow::ensure!(res.step == step && res.seqs.len() == record.len(), "result for step {} ({} seqs), expected step {step} ({} seqs)", res.step, res.seqs.len(), record.len());
-        let bs = self.kv.block_size;
         let mut results = std::mem::take(&mut self.aborted);
         let mut finished_idx = Vec::new();
         for (sc, r) in record.iter().zip(&res.seqs) {
@@ -351,17 +379,12 @@ impl Scheduler {
                     break;
                 }
             }
-            // Every known token but the last has its KV computed; register the full blocks.
-            while s.hashes.len() < (s.tokens.len() - 1) / bs {
-                let k = s.hashes.len();
-                let parent = if k == 0 { s.hash_start } else { s.hashes[k - 1] };
-                let h = insystem_kvkey::chain(parent, &s.tokens[k * bs..(k + 1) * bs], &[]);
-                s.hashes.push(h);
-                self.kv.register(s.blocks[k], h);
-            }
             let cached = if s.reported_cached { 0 } else { s.num_cached_tokens };
             s.reported_cached = true;
             results.push(RequestOutput { id: s.id, new_tokens, logprobs: new_logprobs, finished, num_prompt_tokens: s.num_prompt, num_cached_tokens: cached });
+            // Every known token but the last has its KV computed.
+            let computed = self.running[idx].tokens.len() - 1;
+            self.register_full_blocks(idx, computed);
             if finished.is_some() {
                 finished_idx.push(idx);
             }
@@ -383,13 +406,14 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kvcache::{GroupSpec, KvKind};
     use crate::plan::Sampled;
     use crate::rows::Rows;
 
     fn sched(blocks: usize, budget: usize, k: usize) -> Scheduler {
         Scheduler::new(
             SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: budget, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: k, kv_root: insystem_kvkey::root("test") },
-            BlockManager::new(blocks, 4, true),
+            KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: blocks }], true),
         )
     }
 
@@ -401,7 +425,7 @@ mod tests {
     /// same executor-side state as a real executor, with up to `depth` steps in flight.
     fn run(s: &mut Scheduler, depth: usize) -> Vec<RequestOutput> {
         let next = |t: u32| (t + 1) % 5 + 10;
-        let mut rows = Rows::new(s.kv.block_size);
+        let mut rows = Rows::new(s.kv.block_size, s.kv.num_groups());
         let mut queue = VecDeque::new();
         let mut all = vec![];
         for _ in 0..10_000 {
@@ -447,7 +471,7 @@ mod tests {
         let outs = run(&mut s, 1);
         assert_eq!(tokens_of(&outs, 1).len(), 3);
         assert_eq!(outs.last().unwrap().finished, Some(FinishReason::Length));
-        assert_eq!(s.kv.num_free(), 64);
+        assert!(s.kv.all_free());
     }
 
     #[test]
@@ -476,7 +500,7 @@ mod tests {
                 if k > 0 {
                     assert!(s.spec_accepted > 30, "depth {depth}: accepted {}", s.spec_accepted);
                 }
-                assert_eq!(s.kv.num_free(), 64, "depth {depth} k {k}");
+                assert!(s.kv.all_free(), "depth {depth} k {k}");
                 assert_eq!(*want.get_or_insert(got.clone()), got, "depth {depth} k {k}");
             }
         }
@@ -494,7 +518,7 @@ mod tests {
                 assert_eq!(tokens_of(&outs, id).len(), 10, "depth {depth}");
             }
             assert!(s.num_preemptions > 0);
-            assert_eq!(s.kv.num_free(), 6);
+            assert!(s.kv.all_free());
         }
     }
 
@@ -508,6 +532,32 @@ mod tests {
         let outs = run(&mut s, 2);
         assert_eq!(tokens_of(&outs, 1), vec![12, 13, 14]);
         assert_eq!(outs.last().unwrap().finished, Some(FinishReason::Stop));
-        assert_eq!(s.kv.num_free(), 64);
+        assert!(s.kv.all_free());
+    }
+
+    /// A window group sized for its window alone serves long sequences, because blocks behind
+    /// the window are given back as decoding moves on, and prefix hits still resume.
+    #[test]
+    fn window_group_runs_long_sequences_in_little_memory() {
+        let groups = |window_blocks| [GroupSpec { kind: KvKind::Full, num_blocks: 128 }, GroupSpec { kind: KvKind::Window(8), num_blocks: window_blocks }];
+        let mut want = None;
+        for (depth, window_blocks) in [(1, 128), (1, 24), (2, 24)] {
+            let mut s = Scheduler::new(
+                SchedulerConfig { max_num_seqs: 3, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 2, kv_root: insystem_kvkey::root("test") },
+                KvCache::new(4, &groups(window_blocks), true),
+            );
+            for id in 1..=3 {
+                s.add(req(id, 60, 40)).unwrap();
+            }
+            let outs = run(&mut s, depth);
+            assert_eq!(s.num_preemptions, 0, "window blocks {window_blocks} depth {depth}");
+            assert!(s.kv.all_free());
+            let got: Vec<Vec<u32>> = (1..=3).map(|id| tokens_of(&outs, id)).collect();
+            assert_eq!(*want.get_or_insert(got.clone()), got);
+            // The same prompt again resumes from the cache in both groups.
+            s.add(req(9, 60, 1)).unwrap();
+            let outs = run(&mut s, depth);
+            assert_eq!(outs[0].num_cached_tokens, 56);
+        }
     }
 }

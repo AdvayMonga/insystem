@@ -4,7 +4,7 @@ use std::time::Instant;
 use anyhow::Context;
 use std::collections::VecDeque;
 
-use insystem_core::{BatchPlan, CacheSpec, Executor, Rows, Sampled, SamplerSpec, SeqSlice, StepDelta, StepResult};
+use insystem_core::{BatchPlan, CacheSpec, Executor, GroupSpec, KvKind, Rows, Sampled, SamplerSpec, SeqSlice, StepDelta, StepResult};
 use insystem_kernels::attention::{AttnArgs, AttnSeq};
 use insystem_kernels::ops::{self, RopeTable};
 use insystem_kernels::par::{par_for, SendPtr};
@@ -79,9 +79,11 @@ pub struct CpuExecutor {
     pub kernels: KernelSet,
     store: WeightStore,
     cfg: ExecutorConfig,
+    /// Per layer, K and V of every block of the layer's KV group (probe blocks last).
     k_cache: Vec<Vec<u16>>,
     v_cache: Vec<Vec<u16>>,
-    num_blocks: usize,
+    groups: Vec<GroupSpec>,
+    layer_group: Vec<usize>,
     probe_blocks: usize,
     rope: RopeTable,
     bufs: Bufs,
@@ -118,14 +120,12 @@ impl CpuExecutor {
     pub fn from_parts(spec: ModelSpec, store: WeightStore, cfg: ExecutorConfig) -> anyhow::Result<Self> {
         let kernels = KernelSet::by_names(&cfg.matmul, &cfg.attention).map_err(anyhow::Error::msg)?;
         let weights = ModelWeights::load(&store, &spec, kernels.matmul).context("loading weights")?;
-        let per_token = spec.kv_bytes_per_token(2);
         let probe_blocks = PROBE_TOKENS.div_ceil(cfg.block_size);
-        let total_blocks = (cfg.kv_cache_bytes / (per_token * cfg.block_size)).max(probe_blocks + 1);
-        let num_blocks = total_blocks - probe_blocks;
+        let (groups, layer_group) = kv_groups(&spec, &cfg, probe_blocks)?;
         let mut k_cache = Vec::new();
         let mut v_cache = Vec::new();
-        for l in &spec.layers {
-            let n = total_blocks * cfg.block_size * l.attn.n_kv_heads * l.attn.head_dim;
+        for (l, &g) in spec.layers.iter().zip(&layer_group) {
+            let n = (groups[g].num_blocks + probe_blocks) * cfg.block_size * l.attn.n_kv_heads * l.attn.head_dim;
             k_cache.push(prefaulted(n));
             v_cache.push(prefaulted(n));
         }
@@ -133,8 +133,8 @@ impl CpuExecutor {
         let rope = RopeTable::new(spec.rope.rotary_dim.unwrap_or(d), spec.rope.theta, cfg.max_model_len.min(spec.max_position).max(PROBE_TOKENS), spec.rope.llama3_scaling);
         let program = compile(&spec);
         let profile = cfg.profile.then(Profile::default);
-        let rows = Rows::new(cfg.block_size);
-        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, num_blocks, probe_blocks, rope, bufs: Bufs::default(), rows, results: VecDeque::new(), profile })
+        let rows = Rows::new(cfg.block_size, groups.len());
+        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, results: VecDeque::new(), profile })
     }
 
     pub fn config(&self) -> &ExecutorConfig {
@@ -157,7 +157,7 @@ impl CpuExecutor {
         }
     }
 
-    fn run_instr(&mut self, ins: &Instr, plan: &BatchPlan, attn_seqs: &[AttnSeq], sampled: &[(usize, SamplerSpec)], out: &mut Vec<Sampled>) {
+    fn run_instr(&mut self, ins: &Instr, plan: &BatchPlan, attn_seqs: &[Vec<AttnSeq>], sampled: &[(usize, SamplerSpec)], out: &mut Vec<Sampled>) {
         let t = plan.num_tokens();
         let s = sampled.len();
         let h = self.spec.hidden;
@@ -212,7 +212,7 @@ impl CpuExecutor {
                 let stride = (nh + 2 * nkv) * d;
                 let w = nkv * d;
                 let (kc, vc) = (&mut self.k_cache[layer], &mut self.v_cache[layer]);
-                for (r, &slot) in plan.slot_mapping.iter().enumerate() {
+                for (r, &slot) in plan.slot_mapping[self.layer_group[layer]].iter().enumerate() {
                     let row = &self.bufs.qkv[r * stride..(r + 1) * stride];
                     let slot = slot as usize;
                     for g in 0..nkv {
@@ -237,7 +237,7 @@ impl CpuExecutor {
                     k_cache: &self.k_cache[layer],
                     v_cache: &self.v_cache[layer],
                     out: SendPtr(self.bufs.attn.as_mut_ptr()),
-                    seqs: attn_seqs,
+                    seqs: &attn_seqs[self.layer_group[layer]],
                     n_heads: nh,
                     n_kv_heads: nkv,
                     head_dim: d,
@@ -331,15 +331,12 @@ impl CpuExecutor {
     }
 
     fn forward(&mut self, plan: &BatchPlan) -> Vec<Sampled> {
-        let bt = &plan.block_tables;
-        let attn_seqs: Vec<AttnSeq> = plan
-            .seqs
-            .iter()
-            .map(|s: &SeqSlice| AttnSeq {
-                q_start: s.q_start as usize,
-                q_len: s.q_len as usize,
-                ctx_len: s.ctx_len as usize,
-                block_table: &bt[s.bt_start as usize..(s.bt_start + s.bt_len) as usize],
+        let attn_seqs: Vec<Vec<AttnSeq>> = (0..self.groups.len())
+            .map(|g| {
+                plan.seqs
+                    .iter()
+                    .map(|s: &SeqSlice| AttnSeq { q_start: s.q_start as usize, q_len: s.q_len as usize, ctx_len: s.ctx_len as usize, block_table: plan.block_table(g, s) })
+                    .collect()
             })
             .collect();
         let sampled: Vec<(usize, SamplerSpec)> = plan
@@ -374,23 +371,23 @@ impl CpuExecutor {
     fn probe_plan(&self) -> BatchPlan {
         let bs = self.cfg.block_size;
         let n = PROBE_TOKENS;
-        let blocks: Vec<u32> = (0..self.probe_blocks as u32).map(|b| self.num_blocks as u32 + b).collect();
+        let tables: Vec<Vec<u32>> = self.groups.iter().map(|g| (0..self.probe_blocks as u32).map(|b| g.num_blocks as u32 + b).collect()).collect();
         BatchPlan {
             step: u64::MAX,
             token_ids: (0..n as u32).map(|i| (i * 7919 + 13) % self.spec.vocab_size as u32).collect(),
             positions: (0..n as u32).collect(),
-            slot_mapping: (0..n).map(|p| blocks[p / bs] * bs as u32 + (p % bs) as u32).collect(),
+            slot_mapping: tables.iter().map(|t| (0..n).map(|p| t[p / bs] * bs as u32 + (p % bs) as u32).collect()).collect(),
             seqs: vec![SeqSlice {
                 seq_id: u64::MAX,
                 q_start: 0,
                 q_len: n as u32,
                 ctx_len: n as u32,
                 bt_start: 0,
-                bt_len: blocks.len() as u32,
+                bt_len: self.probe_blocks as u32,
                 sample: Some(SamplerSpec { temperature: 0.0, top_k: 0, top_p: 1.0, rng_seed: 0 }),
                 n_sample: 1,
             }],
-            block_tables: blocks,
+            block_tables: tables,
             num_prefill_tokens: n as u32,
         }
     }
@@ -438,7 +435,7 @@ impl Executor for CpuExecutor {
     fn cache_spec(&self) -> CacheSpec {
         CacheSpec {
             block_size: self.cfg.block_size,
-            num_blocks: self.num_blocks,
+            groups: self.groups.clone(),
             fingerprint: format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", self.spec.name, self.store.content_id(), self.cfg.block_size),
         }
     }
@@ -455,4 +452,48 @@ impl Executor for CpuExecutor {
     fn wait(&mut self) -> anyhow::Result<StepResult> {
         self.results.pop_front().ok_or_else(|| anyhow::anyhow!("wait with no step submitted"))
     }
+}
+
+/// Groups the layers by the kind of KV state they keep and splits `cfg.kv_cache_bytes` between
+/// the groups, keeping `probe_blocks` more per group. Returns the groups and each layer's group.
+///
+/// Every sequence holds the same number of table entries in every group, so full-attention
+/// groups get equal block counts. A window group needs at most its window plus a step's new
+/// tokens per sequence; it gets twice that for all sequences, so blocks behind the window stay
+/// cached a while for prefix hits, and the rest goes to the full-attention groups.
+pub fn kv_groups(spec: &ModelSpec, cfg: &ExecutorConfig, probe_blocks: usize) -> anyhow::Result<(Vec<GroupSpec>, Vec<usize>)> {
+    let bs = cfg.block_size;
+    let mut kinds: Vec<KvKind> = Vec::new();
+    let mut layer_group = Vec::with_capacity(spec.layers.len());
+    for l in &spec.layers {
+        let kind = match l.attn.sliding_window {
+            Some(w) => KvKind::Window(w),
+            None => KvKind::Full,
+        };
+        let g = kinds.iter().position(|&k| k == kind).unwrap_or_else(|| {
+            kinds.push(kind);
+            kinds.len() - 1
+        });
+        layer_group.push(g);
+    }
+    // Bytes of one block in each group: K and V in bf16 for each of its layers.
+    let block_bytes: Vec<usize> = (0..kinds.len())
+        .map(|g| spec.layers.iter().zip(&layer_group).filter(|(_, &lg)| lg == g).map(|(l, _)| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim * bs).sum())
+        .collect();
+    let has_full = kinds.contains(&KvKind::Full);
+    let mut counts = vec![0usize; kinds.len()];
+    let mut left = cfg.kv_cache_bytes;
+    for (g, kind) in kinds.iter().enumerate() {
+        if let (KvKind::Window(w), true) = (kind, has_full) {
+            counts[g] = 2 * (cfg.max_num_seqs * (w.div_ceil(bs) + 2) + cfg.max_num_batched_tokens.div_ceil(bs));
+            left = left.saturating_sub((counts[g] + probe_blocks) * block_bytes[g]);
+        }
+    }
+    let rest: usize = (0..kinds.len()).filter(|&g| counts[g] == 0).map(|g| block_bytes[g]).sum();
+    let n = (left / rest).saturating_sub(probe_blocks);
+    anyhow::ensure!(n > 0, "KV cache of {} bytes is too small for this model", cfg.kv_cache_bytes);
+    for c in counts.iter_mut().filter(|c| **c == 0) {
+        *c = n;
+    }
+    Ok((kinds.into_iter().zip(counts).map(|(kind, num_blocks)| GroupSpec { kind, num_blocks }).collect(), layer_group))
 }

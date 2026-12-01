@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::kvcache::{GroupSpec, Tables};
 use crate::request::RequestId;
 
 /// Sampling settings of one sequence, resolved by the core.
@@ -32,7 +33,9 @@ pub struct NewSeq {
     pub num_prompt: u32,
     /// Leading tokens whose KV is already in the cache (prefix hits).
     pub num_computed: u32,
-    pub blocks: Vec<u32>,
+    /// One block table per KV group; entries before a window group's window may be
+    /// `NULL_BLOCK`.
+    pub blocks: Tables,
     pub sampling: Sampling,
 }
 
@@ -44,8 +47,8 @@ pub struct SeqStep {
     pub num_tokens: u32,
     /// Most draft tokens the executor may add after a decode step's input.
     pub max_drafts: u32,
-    /// Blocks appended to the sequence's block table before this step runs.
-    pub new_blocks: Vec<u32>,
+    /// Blocks appended to each of the sequence's block tables before this step runs.
+    pub new_blocks: Tables,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -84,7 +87,8 @@ pub struct StepResult {
 #[derive(Clone, Debug)]
 pub struct CacheSpec {
     pub block_size: usize,
-    pub num_blocks: usize,
+    /// One entry per group of layers that keep the same kind of KV state.
+    pub groups: Vec<GroupSpec>,
     /// Names the model and everything that determines the KV bytes (dtype, layout, sharding).
     /// Block hashes are rooted at it, so caches with different fingerprints never share blocks.
     pub fingerprint: String,

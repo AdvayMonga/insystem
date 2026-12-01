@@ -114,14 +114,14 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<CpuExecutor>> {
         },
     )?;
     eprintln!(
-        "loaded {} ({:.2}B params, {} layers) in {:.1}s; kernels matmul={} attention={}; KV blocks {} x {}",
+        "loaded {} ({:.2}B params, {} layers) in {:.1}s; kernels matmul={} attention={}; KV groups {:?}, {} tokens per block",
         exec.spec.name,
         exec.spec.num_params() as f64 / 1e9,
         exec.spec.layers.len(),
         t0.elapsed().as_secs_f64(),
         exec.kernels.matmul.name,
         exec.kernels.attention.name,
-        insystem_core::Executor::cache_spec(&exec).num_blocks,
+        insystem_core::Executor::cache_spec(&exec).groups.iter().map(|g| (g.kind, g.num_blocks)).collect::<Vec<_>>(),
         a.block_size
     );
     let eos = exec.spec.eos_token_ids.clone();

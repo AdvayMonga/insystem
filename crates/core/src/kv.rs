@@ -1,10 +1,10 @@
-//! Paged KV block allocator with prefix caching.
+//! One pool of KV blocks with prefix caching.
 //!
-//! Blocks hold `block_size` tokens. A full block is identified by a hash chained over its parent
-//! block's hash and its own tokens, so equal hashes mean equal prefixes. A block whose reference
-//! count drops to zero goes to the tail of an LRU free list but keeps its hash: a later request
-//! with the same prefix takes it back off the list. Allocation pops the head of the list (the
-//! least recently freed block) and drops its hash.
+//! A full block is identified by a hash chained over its parent block's hash and its own tokens
+//! (see `insystem_kvkey`), so equal hashes mean equal prefixes. A block whose reference count
+//! drops to zero goes to the tail of an LRU free list but keeps its hash: a later request with
+//! the same prefix takes it back off the list. Allocation pops the head of the list (the least
+//! recently freed block) and drops its hash.
 
 use std::collections::HashMap;
 
@@ -21,8 +21,7 @@ struct Block {
     in_free: bool,
 }
 
-pub struct BlockManager {
-    pub block_size: usize,
+pub struct BlockPool {
     blocks: Vec<Block>,
     head: u32,
     tail: u32,
@@ -31,10 +30,9 @@ pub struct BlockManager {
     pub prefix_caching: bool,
 }
 
-impl BlockManager {
-    pub fn new(num_blocks: usize, block_size: usize, prefix_caching: bool) -> Self {
+impl BlockPool {
+    pub fn new(num_blocks: usize, prefix_caching: bool) -> Self {
         let mut m = Self {
-            block_size,
             blocks: vec![Block { ref_cnt: 0, hash: None, prev: NIL, next: NIL, in_free: false }; num_blocks],
             head: NIL,
             tail: NIL,
@@ -93,21 +91,20 @@ impl BlockManager {
         self.num_free -= 1;
     }
 
-    /// Takes a reference on the cached block of each hash in order, stopping at the first miss.
-    pub fn acquire_prefix(&mut self, hashes: &[BlockHash]) -> Vec<u32> {
-        let mut blocks = Vec::new();
+    /// The cached block holding `hash`, if any.
+    pub fn lookup(&self, hash: &BlockHash) -> Option<u32> {
         if !self.prefix_caching {
-            return blocks;
+            return None;
         }
-        for h in hashes {
-            let Some(&b) = self.cached.get(h) else { break };
-            if self.blocks[b as usize].in_free {
-                self.unlink(b);
-            }
-            self.blocks[b as usize].ref_cnt += 1;
-            blocks.push(b);
+        self.cached.get(hash).copied()
+    }
+
+    /// Takes a reference on a block (a prefix hit), taking it off the free list if needed.
+    pub fn acquire(&mut self, b: u32) {
+        if self.blocks[b as usize].in_free {
+            self.unlink(b);
         }
-        blocks
+        self.blocks[b as usize].ref_cnt += 1;
     }
 
     pub fn can_allocate(&self, n: usize) -> bool {
@@ -193,7 +190,7 @@ mod tests {
 
     #[test]
     fn prefix_hit_after_release() {
-        let mut m = BlockManager::new(8, 4, true);
+        let mut m = BlockPool::new(8, true);
         let toks: Vec<u32> = (0..10).collect();
         let hs = insystem_kvkey::block_hashes(insystem_kvkey::root("m"), &toks, 4);
         let a = m.allocate(3).unwrap();
@@ -201,14 +198,15 @@ mod tests {
         m.register(a[1], hs[1]);
         m.release(&a);
         assert_eq!(m.num_free(), 8);
-        assert_eq!(m.acquire_prefix(&hs), vec![a[0], a[1]]);
+        assert_eq!(hs.iter().map(|h| m.lookup(h)).collect::<Vec<_>>(), vec![Some(a[0]), Some(a[1])]);
+        m.acquire(a[0]);
+        m.acquire(a[1]);
         assert_eq!(m.num_free(), 6);
-        assert_eq!(m.acquire_prefix(&hs[..1]), vec![a[0]]);
     }
 
     #[test]
     fn allocation_evicts_lru_cached_blocks() {
-        let mut m = BlockManager::new(2, 2, true);
+        let mut m = BlockPool::new(2, true);
         let a = m.allocate(2).unwrap();
         m.register(a[0], BlockHash(11));
         m.register(a[1], BlockHash(22));

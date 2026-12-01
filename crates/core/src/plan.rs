@@ -25,7 +25,7 @@ pub struct SeqSlice {
     pub q_len: u32,
     /// Tokens in the KV cache for this sequence after this step (cached + new).
     pub ctx_len: u32,
-    /// Range of this sequence's block ids in `BatchPlan::block_tables`.
+    /// Range of this sequence's block ids in each of `BatchPlan::block_tables`.
     pub bt_start: u32,
     pub bt_len: u32,
     /// Whether the last `n_sample` new tokens' logits are sampled this step (more than one when
@@ -39,10 +39,12 @@ pub struct BatchPlan {
     pub step: u64,
     pub token_ids: Vec<u32>,
     pub positions: Vec<u32>,
-    /// Flat KV slot (block * block_size + offset) for each new token.
-    pub slot_mapping: Vec<u32>,
+    /// Per KV group, the flat KV slot (block * block_size + offset) of each new token.
+    pub slot_mapping: Vec<Vec<u32>>,
     pub seqs: Vec<SeqSlice>,
-    pub block_tables: Vec<u32>,
+    /// Per KV group, every sequence's block table back to back; a sequence's tables have the
+    /// same range in every group.
+    pub block_tables: Vec<Vec<u32>>,
     /// Number of tokens that are prefill (q_len > 1 sequences); used for stats only.
     pub num_prefill_tokens: u32,
 }
@@ -54,8 +56,8 @@ impl BatchPlan {
     pub fn num_sampled(&self) -> usize {
         self.seqs.iter().filter(|s| s.sample.is_some()).map(|s| s.n_sample as usize).sum()
     }
-    pub fn block_table(&self, s: &SeqSlice) -> &[u32] {
-        &self.block_tables[s.bt_start as usize..(s.bt_start + s.bt_len) as usize]
+    pub fn block_table(&self, group: usize, s: &SeqSlice) -> &[u32] {
+        &self.block_tables[group][s.bt_start as usize..(s.bt_start + s.bt_len) as usize]
     }
 }
 

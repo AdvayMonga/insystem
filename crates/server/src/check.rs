@@ -81,7 +81,7 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
         ok = false;
         eprintln!("max log-prob difference {max_lp:.4} exceeds {}", a.logprob_tol);
     }
-    println!("{}", json!({"pass": ok, "prompts": r.prompts.len(), "tokens_compared": compared, "near_tie_divergences": ties, "max_logprob_diff": max_lp}));
+    println!("{}", json!({"pass": ok, "prompts": r.prompts.len(), "tokens_compared": compared, "near_tie_divergences": ties, "max_logprob_diff": max_lp, "cached_prompt_tokens": eng.stats.cached_prompt_tokens}));
     if !ok {
         std::process::exit(1);
     }
