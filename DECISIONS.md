@@ -293,3 +293,38 @@ interpreting a flat instruction list, which is what CUDA graphs capture.
 - Not yet: sharding annotations on values (with tensor parallelism), per-shape kernel choice
   from a tuned table, and the GPU fusions (activation into the matmul epilogue). Each is a new
   pass or a new lowering of the same graph.
+
+## Agentic traffic, measured
+
+**D33. Levers are ranked by replaying real agent traces through the real scheduler and KV cache
+with a simulated GPU** (`insystem replay`). The AgentX corpus (SemiAnalysis's Claude Code
+sessions, public on Hugging Face) records every request's timing, lengths and 64-token prefix
+blocks; replaying it through our own core, with a cost model in place of the model, measures
+hit rate, recompute, preemptions, throughput per GPU and time to first token for any cache,
+store, admission or routing design before a GPU exists. Published numbers agree with it: one
+session alone hits ~96% of its prompt tokens in the cache, the corpus's ceiling.
+
+**D34. A request is admitted only when its whole uncached prompt plus a decode reserve fits
+beside what running requests were promised** (replaces admitting whenever the next chunk fits).
+Agent prompts are 100K–250K tokens. Admitting one because its first 8K-token chunk fit let it
+outgrow the cache, and every preemption threw away a long context that was then recomputed:
+with 16 sessions on one GPU, 13,000 preemptions and half the throughput. With footprint
+admission preemptions fall to near zero; with the block store beside it, the hit rate goes from
+45% to 96% and throughput per GPU 2.7x (11.1K to 29.4K tokens/s). The reserve (512 output
+tokens) does not look at a request's `max_tokens`; agents' replies are a few hundred tokens and a
+reply that outgrows it still falls back to preemption. This is SGLang's conservative admission;
+vLLM admits greedily and preempts.
+
+**D35. The router places by session: a session's requests go to the engine it started on.**
+Across 4 GPUs and 32 concurrent sessions, session-sticky routing reaches the hit-rate ceiling
+(95.5%) and 21.9K tokens/s per GPU; scoring engines by cached prefix and load (Dynamo's KV
+router) reached 85.5–92.7% and 18.2–20.0K, because its load term moves sessions and splits
+their contexts; round-robin reached 32% without a store. The session id is the benchmark's own
+affinity header (`X-Session-ID` / `X-Correlation-ID`). The cost is imbalance: the busiest GPU
+does ~20% more work than the mean.
+
+**D36. The block store index is a handle an engine owns or shares with others.** Whether state
+lives with each engine or in a cluster-wide store is now a deployment choice, not a code path.
+With session routing the two perform the same, since affinity keeps state local; with routing
+that ignores sessions a shared store recovers most of the loss (round-robin 32% to 92%). The
+shared store's remaining case is when affinity breaks: failures, scaling, moving hot sessions.

@@ -8,7 +8,8 @@
 //! turn (`round-robin`), by load (`least-loaded`), by session (`session`: a session stays where
 //! it started) or by cached prefix (`prefix`: the fewest uncached blocks plus the engine's active
 //! blocks, as Dynamo's KV router scores). The block store is either one per engine or one index
-//! shared by all (`--store-scope`).
+//! shared by all (`--store-scope`). `--fail-at` fails engine 0 mid-run; `--spill-ratio` lets
+//! session routing move a session off an overloaded engine.
 //!
 //! Each trace is one session: main-agent requests and sub-agent chains, each with its start
 //! time, original latency, output length and the 64-token hash blocks of its prompt (equal ids
@@ -64,6 +65,14 @@ pub struct ReplayArgs {
     pub router: Router,
     #[arg(long, value_enum, default_value_t = StoreScope::Engine)]
     pub store_scope: StoreScope,
+    /// Simulated time at which engine 0 fails: its cache and its own store are lost and its
+    /// requests are sent again through the router.
+    #[arg(long)]
+    pub fail_at: Option<f64>,
+    /// Session routing moves a session whose engine carries more than this many times the
+    /// lightest engine's load (0: never moves).
+    #[arg(long, default_value_t = 0.0)]
+    pub spill_ratio: f64,
     #[command(flatten)]
     pub cost: CostModel,
 }
@@ -318,9 +327,23 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
     let mut stalled = 0usize;
     let total: usize = sessions.iter().map(Vec::len).sum();
     let load = |e: &Engine<SimExecutor>| e.sched.num_running() + e.sched.num_waiting();
+    let mut alive = vec![true; engines.len()];
+    let mut moved = 0usize;
     while done + skipped < total {
+        let clock_now = engines.iter().zip(&alive).filter(|(_, &a)| a).map(|(e, _)| e.exec.clock).fold(f64::INFINITY, f64::min);
+        if let Some(t_fail) = a.fail_at.filter(|&t| alive[0] && engines.len() > 1 && (clock_now >= t || heap.peek().is_some_and(|Reverse((d, _, _))| *d as f64 / 1e9 >= t))) {
+            // Engine 0 fails: what it was running is sent again, from the failure time.
+            alive[0] = false;
+            let lost: Vec<u64> = inflight.iter().filter(|(_, v)| v.4 == 0).map(|(&id, _)| id).collect();
+            for id in lost {
+                let (si, ri, _, _, _) = inflight.remove(&id).unwrap();
+                heap.push(Reverse((ns(t_fail), si, ri)));
+            }
+            sticky.retain(|_, e| *e != 0);
+            continue;
+        }
         // The busy engine furthest behind steps next, unless a request is due before its clock.
-        let next_engine = (0..engines.len()).filter(|&e| engines[e].has_work()).min_by(|&x, &y| engines[x].exec.clock.total_cmp(&engines[y].exec.clock));
+        let next_engine = (0..engines.len()).filter(|&e| alive[e] && engines[e].has_work()).min_by(|&x, &y| engines[x].exec.clock.total_cmp(&engines[y].exec.clock));
         let due = heap.peek().map(|Reverse((t, _, _))| *t as f64 / 1e9);
         if let Some(t) = due.filter(|&t| next_engine.is_none_or(|e| t <= engines[e].exec.clock)) {
             let Reverse((_, si, ri)) = heap.pop().unwrap();
@@ -329,16 +352,28 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             for &h in &r.hash_ids {
                 block_tokens(si, h, trace_block, &mut prompt);
             }
+            let live: Vec<usize> = (0..engines.len()).filter(|&e| alive[e]).collect();
+            let lightest = *live.iter().min_by_key(|&&e| load(&engines[e])).unwrap();
             let e = match a.router {
                 Router::RoundRobin => {
                     turn += 1;
-                    turn % engines.len()
+                    live[turn % live.len()]
                 }
-                Router::LeastLoaded => (0..engines.len()).min_by_key(|&e| load(&engines[e])).unwrap(),
-                Router::Session => *sticky.entry(si).or_insert_with(|| (0..engines.len()).min_by_key(|&e| load(&engines[e])).unwrap()),
+                Router::LeastLoaded => lightest,
+                Router::Session => {
+                    let e = *sticky.entry(si).or_insert(lightest);
+                    let over = a.spill_ratio > 0.0 && load(&engines[e]) as f64 > a.spill_ratio * load(&engines[lightest]).max(1) as f64;
+                    if over && e != lightest {
+                        moved += 1;
+                        sticky.insert(si, lightest);
+                        lightest
+                    } else {
+                        e
+                    }
+                }
                 Router::Prefix => {
                     let hashes = insystem_kvkey::block_hashes(root, &prompt[..prompt.len() - 1], block_size);
-                    (0..engines.len()).min_by_key(|&e| hashes.len() - engines[e].sched.kv.cached_prefix_len(&hashes) + engines[e].sched.active_blocks()).unwrap()
+                    *live.iter().min_by_key(|&&e| hashes.len() - engines[e].sched.kv.cached_prefix_len(&hashes) + engines[e].sched.active_blocks()).unwrap()
                 }
             };
             let eng = &mut engines[e];
@@ -401,6 +436,9 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             "engines": engines.len(),
             "router": format!("{:?}", a.router),
             "store_scope": format!("{:?}", a.store_scope),
+            "fail_at": a.fail_at,
+            "spill_ratio": a.spill_ratio,
+            "sessions_moved": moved,
             "concurrency": a.concurrency,
             "kv_tokens": a.kv_tokens,
             "store_tokens": a.store_tokens,
