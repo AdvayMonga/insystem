@@ -74,3 +74,13 @@ llama.cpp completed every request without errors; its inter-token time grows to 
 | 16 | 840K | 4M | 45.2% | 12,951 | 11.1K | 101 / 191 s |
 
 KV capacity moves hit rate and latency most; past capacity, preemption by recompute discards 100K-token contexts and throughput halves; the store adds ~10 points of hit rate when the cache is tight but not overloaded.
+
+### Footprint admission (512-token decode reserve), same sweep
+
+Rows: `replay_sweep_admission.jsonl`. Preemptions fall to near zero everywhere. Without a store, hit rate drops (waiting sessions lose their context to running ones) and throughput is unchanged; with the store, waiting sessions' blocks survive in host memory:
+
+| sessions | KV tokens | store | hit rate | tok/s of GPU time | TTFT p50 / p90 |
+|---|---|---|---|---|---|
+| 4 | 420K | 4M | 91.9% → 95.7% | 14.4K → 15.8K | 0.2 / 8.5 s → 0.2 / 7.0 s |
+| 8 | 420K | 4M | 56.0% → 95.7% | 10.1K → 18.8K | 33 / 130 s → 3.8 / 42 s |
+| 8 | 840K | 4M | 87.7% → 95.8% | 18.8K → 23.3K | 0.3 / 23 s → 0.2 / 3.0 s |
