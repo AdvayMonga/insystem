@@ -275,3 +275,21 @@ and llm-d cut time to first token 20x and more with cache-aware routing on produ
   behind; `GET /kv/info` gives the hash root and block size a router needs to hash requests
   itself; `/metrics` gives load. Events cover the primary group (the first full-attention
   group), which decides how far a prefix reaches.
+
+**D32. A model is built as a graph of unfused operations; passes fuse it; it lowers to the
+flat program the executor runs** (`graph.rs`; replaces fusions written by hand in `compile`).
+vLLM, TensorRT-LLM and Modular MAX all moved fusion out of model code into rewrite passes,
+because hand-fused model code is what makes each new model expensive. SGLang dropped
+torch.compile for CUDA-graph capture and got faster with a quarter of the code, so the graph
+stays small and specific to us, not a general tensor compiler, and the executor keeps
+interpreting a flat instruction list, which is what CUDA graphs capture.
+- Builders write ops at the meaning level: norm, residual add, projection, q/k norm + RoPE,
+  KV write, attention, SwiGLU, MoE, gather of sampled rows, sample. Projections that every
+  model computes together (QKV, gate/up) are one op, as vLLM's merged linear layers are.
+- Passes today: move the gather of sampled rows above the final norm (non-sampled rows skip
+  it), fuse each residual add into the next norm, fuse the last add into the gather. Each finds
+  one pattern; lowering refuses ops the executor has no instruction for, so a missing fusion
+  fails at load, not silently.
+- Not yet: sharding annotations on values (with tensor parallelism), per-shape kernel choice
+  from a tuned table, and the GPU fusions (activation into the matmul epilogue). Each is a new
+  pass or a new lowering of the same graph.

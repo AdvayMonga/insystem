@@ -1,14 +1,8 @@
-//! The forward pass as a list of ops.
-//!
-//! `compile` reads the spec and emits, per layer: attention norm, fused QKV projection, q/k norm,
-//! RoPE, KV write, attention, output projection, residual add fused into the FFN norm, then the
-//! FFN (fused gate/up projection, SiLU-mul, down projection, or a routed MoE). The residual add of
-//! each layer's output is fused into the next layer's first norm. After the last layer only the
-//! rows that are sampled are gathered, normed and projected to logits.
+//! The forward pass as the executor runs it: a flat list of instructions over named scratch
+//! buffers, produced by [`crate::graph::compile`].
 
 use std::fmt;
 
-use insystem_model::{FfnSpec, ModelSpec};
 
 /// Scratch buffers, each sized for the step's token count (or sampled-row count).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,36 +67,6 @@ impl Instr {
 
 pub struct Program {
     pub instrs: Vec<Instr>,
-}
-
-pub fn compile(spec: &ModelSpec) -> Program {
-    let mut v = vec![Instr::Embed];
-    for (i, l) in spec.layers.iter().enumerate() {
-        if i == 0 {
-            v.push(Instr::RmsNorm { layer: 0 });
-        } else {
-            v.push(Instr::AddRmsNorm { layer: i, ffn: false });
-        }
-        v.push(Instr::Linear { layer: i, lin: Lin::Qkv, src: Buf::Normed, dst: Buf::Qkv });
-        v.push(Instr::QkNormRope { layer: i });
-        v.push(Instr::KvWrite { layer: i });
-        v.push(Instr::Attention { layer: i });
-        v.push(Instr::Linear { layer: i, lin: Lin::O, src: Buf::Attn, dst: Buf::Delta });
-        v.push(Instr::AddRmsNorm { layer: i, ffn: true });
-        match l.ffn {
-            FfnSpec::Dense { intermediate } => {
-                v.push(Instr::Linear { layer: i, lin: Lin::GateUp, src: Buf::Normed, dst: Buf::GateUp });
-                v.push(Instr::SiluMul { inter: intermediate });
-                v.push(Instr::Linear { layer: i, lin: Lin::Down, src: Buf::Act, dst: Buf::Delta });
-            }
-            FfnSpec::Moe { .. } => v.push(Instr::Moe { layer: i }),
-        }
-    }
-    v.push(Instr::GatherLast);
-    v.push(Instr::FinalNorm);
-    v.push(Instr::Linear { layer: 0, lin: Lin::LmHead, src: Buf::Last, dst: Buf::Logits });
-    v.push(Instr::Sample);
-    Program { instrs: v }
 }
 
 impl fmt::Display for Program {

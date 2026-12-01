@@ -2,11 +2,15 @@
 
 An LLM inference engine, written from scratch in Rust.
 
-- **Core/executor split:** a model-independent core (continuous batching, one token budget for chunked prefill and decode, paged KV with prefix caching, preemption by recompute) hands the executor one read-only batch plan per step and gets sampled tokens back.
-- **Forward pass generated from a model spec:** Hugging Face configs (Llama, Mistral, Qwen2, Qwen3, Qwen3-MoE) or a hand-written `insystem.json` compile into an inspectable, per-op-profiled program.
+- **Core/executor split:** a model-independent core (continuous batching, one token budget for chunked prefill and decode, preemption by recompute) sends the executor only what changed each step; steps can be pipelined so scheduling overlaps the forward pass.
+- **KV cache for mixed layer kinds:** full-attention and sliding-window layers get their own block pools; prefix caching keys every pool by one stable 128-bit block hash (`crates/kvkey`) that routers and stores can compute too.
+- **Block store tier:** `--kv-store-gb` keeps blocks the cache evicts and loads them back on later prefix hits.
+- **Router interface:** `GET /kv/events` (vLLM-shaped prefix events), `GET /kv/info` (hash root, block size), `/metrics` (load).
+- **Forward pass generated from a model spec:** Hugging Face configs (Llama, Mistral, Qwen2, Qwen3, Qwen3-MoE) or a hand-written `insystem.json` build a graph of unfused ops; fusion passes rewrite it and it lowers to an inspectable, per-op-profiled program.
 - **Kernel registry with live swapping:** kernels are named variants. `POST /admin/kernels` repacks the weights, checks the new kernels against the current ones on a probe batch, and keeps them only if they match.
 - **OpenAI-compatible server:** completions and chat, streaming, token-id prompts, `ignore_eos`, `/metrics`.
-- **Measurement built in:** `insystem bench` (offline throughput), `bench/serve_bench.py` (InferenceX fixed-length sweep and an AgentX-like multi-turn load against any OpenAI server), `insystem check` (greedy equivalence against transformers fp32).
+- **N-gram speculative decoding:** `--num-speculative-tokens K`, greedy requests, output unchanged.
+- **Measurement built in:** `insystem bench` (offline throughput), `bench/serve_bench.py` (InferenceX fixed-length sweep and an AgentX-like multi-turn load against any OpenAI server), `insystem check` (greedy equivalence against transformers fp32, `--repeat` to rerun through the prefix cache and store).
 - **Autoresearch loop:** `tools/autoresearch.py` runs one experiment, `autoresearch/LOG.md` has one line per hypothesis and outcome, and `autoresearch/progress.png` charts the results.
 
 ```

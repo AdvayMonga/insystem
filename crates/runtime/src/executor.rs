@@ -13,7 +13,8 @@ use insystem_kernels::{KernelSet, PackedWeight};
 use insystem_model::{FfnSpec, ModelSpec, WeightStore};
 
 use crate::profile::Profile;
-use crate::program::{compile, Buf, Instr, Lin, Program};
+use crate::graph::compile;
+use crate::program::{Buf, Instr, Lin, Program};
 use crate::sampler::sample;
 use crate::weights::{FfnW, ModelWeights};
 
@@ -138,7 +139,7 @@ impl CpuExecutor {
         }
         let d = spec.layers[0].attn.head_dim;
         let rope = RopeTable::new(spec.rope.rotary_dim.unwrap_or(d), spec.rope.theta, cfg.max_model_len.min(spec.max_position).max(PROBE_TOKENS), spec.rope.llama3_scaling);
-        let program = compile(&spec);
+        let program = compile(&spec)?;
         let profile = cfg.profile.then(Profile::default);
         let rows = Rows::new(cfg.block_size, groups.len());
         let entry_bytes: usize = spec.layers.iter().map(|l| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim * cfg.block_size).sum();
