@@ -24,12 +24,6 @@ pub struct EngineConfig {
     pub decode_reserve_tokens: usize,
 }
 
-impl Default for EngineConfig {
-    fn default() -> Self {
-        Self { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, enable_prefix_caching: true, eos_token_ids: vec![], num_speculative_tokens: 0, pipeline_depth: 2, publish_kv_events: false, decode_reserve_tokens: 512 }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct EngineStats {
     pub steps: u64,
