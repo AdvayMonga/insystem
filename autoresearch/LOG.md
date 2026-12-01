@@ -104,3 +104,17 @@ Rows: `replay_sweep_admission.jsonl`. Preemptions fall to near zero everywhere. 
 | session-sticky | 16M shared | 95.5% | 21.9K | 1.17 | 0.2 / 1.8 s |
 
 Session-sticky routing reaches the corpus's hit-rate ceiling (~96%) and the most throughput per GPU; with it, per-engine and shared stores perform the same. A shared store recovers most of the loss when routing ignores sessions.
+
+### Failures and moving sessions
+
+Session routing, 4 engines, 32 sessions of 200. Rows: `replay_sweep_elastic.jsonl`.
+
+| scenario | store | hit rate | tok/s per GPU | busiest vs mean | TTFT p50 / p90 |
+|---|---|---|---|---|---|
+| engine 0 fails at 30,000 s | 4M per engine | 95.5% | 22.0K | 1.24 | 0.20 / 2.2 s |
+| engine 0 fails at 30,000 s | 16M shared | 95.5% | 21.9K | 1.34 | 0.19 / 1.8 s |
+| move sessions above 1.5x lightest load | 4M per engine | 87.9% | 19.3K | 1.05 | 0.30 / 5.9 s |
+| move sessions above 1.5x lightest load | 16M shared | 93.0% | 20.4K | 1.08 | 0.26 / 2.3 s |
+| move sessions above 2x lightest load | 16M shared | 93.7% | 20.8K | 1.13 | 0.22 / 2.1 s |
+
+One failure loses a handful of live contexts, recomputed once: invisible against 3.6B prompt tokens. Moving sessions evens the load but costs more hit rate than it gains; a shared store halves that cost.

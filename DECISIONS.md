@@ -328,3 +328,11 @@ lives with each engine or in a cluster-wide store is now a deployment choice, no
 With session routing the two perform the same, since affinity keeps state local; with routing
 that ignores sessions a shared store recovers most of the loss (round-robin 32% to 92%). The
 shared store's remaining case is when affinity breaks: failures, scaling, moving hot sessions.
+
+**D37. Sessions stay where they started, and each engine's block store is its own; the shared
+store waits for a measured need.** With session routing, one engine failing in a 28-hour replay
+changed nothing measurable (a few live contexts recomputed once), and moving sessions off busy
+engines to even the load cost more hit rate than it bought (95.5% to 88–94%, throughput per GPU
+down 5–12%, p90 time to first token no better). A shared store halved the cost of moving but did
+not make it worth doing. The shared store stays possible (D36) for when failures, scale-in or
+long-lived imbalance are frequent enough to measure.
