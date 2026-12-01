@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 insystem-core.workspace = true
+insystem-kvkey.workspace = true
 insystem-model.workspace = true
 insystem-kernels.workspace = true
 insystem-runtime.workspace = true

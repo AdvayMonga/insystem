@@ -27,7 +27,7 @@ use insystem_kvkey::BlockHash;
 use crate::kvcache::{KvCache, Tables};
 use crate::request::{FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 use crate::step::{Load, NewSeq, Sampling, SeqStep, StepDelta, StepResult};
-use crate::store::{BlockCopy, KvEvent, Medium, StoreIndex};
+use crate::store::{BlockCopy, KvEvent, Medium, StoreHandle};
 
 #[derive(Clone, Debug)]
 pub struct SchedulerConfig {
@@ -109,7 +109,7 @@ pub struct Scheduler {
     loading: Vec<Seq>,
     /// Submitted steps whose results have not returned, oldest first.
     inflight: VecDeque<Submitted>,
-    pub store: StoreIndex,
+    pub store: StoreHandle,
     /// Store traffic for the next step.
     evicts: Vec<BlockHash>,
     saves: Vec<BlockCopy>,
@@ -130,8 +130,8 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// `store_blocks` is the block store's capacity in entries (0: no store).
-    pub fn new(cfg: SchedulerConfig, kv: KvCache, store_blocks: usize) -> Self {
+    /// `store` is the block store's index, this engine's own or shared with others.
+    pub fn new(cfg: SchedulerConfig, kv: KvCache, store: StoreHandle) -> Self {
         Self {
             cfg,
             kv,
@@ -139,7 +139,7 @@ impl Scheduler {
             running: Vec::new(),
             loading: Vec::new(),
             inflight: VecDeque::new(),
-            store: StoreIndex::new(store_blocks),
+            store,
             evicts: Vec::new(),
             saves: Vec::new(),
             loads: Vec::new(),
@@ -217,6 +217,10 @@ impl Scheduler {
     pub fn num_running(&self) -> usize {
         self.running.len()
     }
+    /// Blocks held by running sequences: the work an engine is carrying.
+    pub fn active_blocks(&self) -> usize {
+        self.running.iter().map(|s| s.blocks[0].len()).sum()
+    }
     pub fn num_inflight(&self) -> usize {
         self.inflight.len()
     }
@@ -235,16 +239,18 @@ impl Scheduler {
     /// drop to hold them. The executor copies them before the step that reuses them runs.
     fn save_evicted(&mut self) {
         let evicted = self.kv.take_evicted();
-        if !self.store.is_enabled() {
+        let store = self.store.clone();
+        let mut store = store.lock().expect("store index lock");
+        if !store.is_enabled() {
             return;
         }
         for (c, parent) in evicted {
-            if self.store.contains(&c.hash, c.group as usize) {
-                self.store.touch(c.hash);
+            if store.contains(&c.hash, c.group as usize) {
+                store.touch(c.hash);
                 continue;
             }
-            let new = !self.store.has_hash(&c.hash);
-            for gone in self.store.insert(c.hash, 1 << c.group) {
+            let new = !store.has_hash(&c.hash);
+            for gone in store.insert(c.hash, 1 << c.group) {
                 // An entry saved in this same step is dropped from the saves instead.
                 let before = self.saves.len();
                 self.saves.retain(|s| s.hash != gone);
@@ -408,9 +414,10 @@ impl Scheduler {
                 s.prefix_hashes = insystem_kvkey::block_hashes(s.hash_start, &s.tokens[..s.tokens.len() - 1], self.kv.block_size);
             }
             let mut hashes = s.prefix_hashes.clone();
-            let store = &self.store;
+            let store = self.store.lock().expect("store index lock");
             let use_store = s.use_store && store.is_enabled();
             let hit = self.kv.acquire_prefix(&hashes, |g, k| use_store && store.contains(&hashes[k], g));
+            drop(store);
             hashes.truncate(hit.num_blocks());
             let cached = hit.num_blocks() * self.kv.block_size;
             let footprint = (s.tokens.len() + self.cfg.decode_reserve_tokens).div_ceil(self.kv.block_size) - hit.num_blocks();
@@ -425,8 +432,9 @@ impl Scheduler {
             if !hit.loads.is_empty() {
                 // The store extends the prefix: load it this step, compute from the next.
                 let mut s = self.waiting.pop_front().unwrap();
+                let mut store = self.store.lock().expect("store index lock");
                 for c in &hit.loads {
-                    self.store.touch(c.hash);
+                    store.touch(c.hash);
                     self.loads.push(Load { seq: s.id, copy: *c });
                 }
                 if !s.reported_cached {
@@ -497,9 +505,11 @@ impl Scheduler {
             let mut s = self.loading.remove(i);
             if res.failed_loads.contains(&id) {
                 // Forget what the store claimed to hold for this prefix and start over without it.
+                let store = self.store.clone();
+                let mut store = store.lock().expect("store index lock");
                 for h in &s.hashes {
-                    if self.store.has_hash(h) {
-                        self.store.remove(h);
+                    if store.has_hash(h) {
+                        store.remove(h);
                         self.evicts.push(*h);
                         if self.kv.publish_events {
                             self.events.push(KvEvent::BlockRemoved { block_hashes: vec![*h], medium: Medium::Store });
@@ -587,12 +597,13 @@ mod tests {
     use crate::kvcache::{GroupSpec, KvKind};
     use crate::plan::Sampled;
     use crate::rows::Rows;
+    use crate::store::StoreIndex;
 
     fn sched(blocks: usize, budget: usize, k: usize) -> Scheduler {
         Scheduler::new(
             SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: budget, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: k, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0 },
             KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: blocks }], true),
-            0,
+            StoreIndex::handle(0),
         )
     }
 
@@ -806,7 +817,7 @@ mod tests {
             let mut s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 3, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 2, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0 },
                 KvCache::new(4, &groups(window_blocks), true),
-                0,
+                StoreIndex::handle(0),
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full, KvKind::Window(8)]);
             for id in 1..=3 {
@@ -835,7 +846,7 @@ mod tests {
             let mut s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 32, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 2, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0 },
                 KvCache::new(4, &groups, true),
-                64,
+                StoreIndex::handle(64),
             );
             let mut x = FakeExec::new(&s, &kinds);
             x.fail_loads = fail;
@@ -869,7 +880,7 @@ mod tests {
             let mut s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0 },
                 KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 40 }], true),
-                0,
+                StoreIndex::handle(0),
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             s.add(req(1, 60, 60)).unwrap();
@@ -888,7 +899,7 @@ mod tests {
             let mut s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: reserve },
                 KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 34 }], true),
-                0,
+                StoreIndex::handle(0),
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             for id in 1..=3 {

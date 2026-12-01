@@ -8,6 +8,7 @@
 //! and `evicts` say.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use insystem_kvkey::BlockHash;
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,10 @@ pub enum Medium {
     Store,
 }
 
+/// A store index that one engine or several share. Engines sharing one see each other's
+/// saves, so any of them can load a context another computed.
+pub type StoreHandle = Arc<Mutex<StoreIndex>>;
+
 pub struct StoreIndex {
     capacity: usize,
     /// Groups held for each hash.
@@ -50,6 +55,10 @@ pub struct StoreIndex {
 }
 
 impl StoreIndex {
+    pub fn handle(capacity: usize) -> StoreHandle {
+        Arc::new(Mutex::new(Self::new(capacity)))
+    }
+
     pub fn new(capacity: usize) -> Self {
         Self { capacity, entries: HashMap::new(), lru: VecDeque::new(), tick: 0, last_use: HashMap::new() }
     }

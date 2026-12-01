@@ -575,6 +575,7 @@ dependencies = [
  "clap",
  "insystem-core",
  "insystem-kernels",
+ "insystem-kvkey",
  "insystem-model",
  "insystem-runtime",
  "minijinja",

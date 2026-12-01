@@ -4,6 +4,12 @@
 //! configuration serves from memory, how many it recomputes, and what that does to time to
 //! first token and throughput.
 //!
+//! With `--engines N` a router places each request on one of N engines (each its own GPU): by
+//! turn (`round-robin`), by load (`least-loaded`), by session (`session`: a session stays where
+//! it started) or by cached prefix (`prefix`: the fewest uncached blocks plus the engine's active
+//! blocks, as Dynamo's KV router scores). The block store is either one per engine or one index
+//! shared by all (`--store-scope`).
+//!
 //! Each trace is one session: main-agent requests and sub-agent chains, each with its start
 //! time, original latency, output length and the 64-token hash blocks of its prompt (equal ids
 //! within a session mean equal tokens). A request is issued when the latest request of its
@@ -18,8 +24,8 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::BufRead;
 use std::path::PathBuf;
 
-use clap::Args;
-use insystem_core::{CacheSpec, Engine, EngineConfig, Executor, GroupSpec, KvKind, Request, Rows, Sampled, SamplingParams, StepDelta, StepResult};
+use clap::{Args, ValueEnum};
+use insystem_core::{CacheSpec, Engine, EngineConfig, Executor, GroupSpec, KvKind, Request, Rows, Sampled, SamplingParams, StepDelta, StepResult, StoreIndex};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -51,8 +57,31 @@ pub struct ReplayArgs {
     /// Output tokens each request is promised KV room for when admitted.
     #[arg(long, default_value_t = 512)]
     pub decode_reserve_tokens: usize,
+    /// Engines (GPUs) behind the router; `--concurrency` counts sessions across all of them.
+    #[arg(long, default_value_t = 1)]
+    pub engines: usize,
+    #[arg(long, value_enum, default_value_t = Router::Session)]
+    pub router: Router,
+    #[arg(long, value_enum, default_value_t = StoreScope::Engine)]
+    pub store_scope: StoreScope,
     #[command(flatten)]
     pub cost: CostModel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+pub enum Router {
+    RoundRobin,
+    LeastLoaded,
+    Session,
+    Prefix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+pub enum StoreScope {
+    /// Each engine has its own store (host memory beside its GPU), `--store-tokens` each.
+    Engine,
+    /// One store index for all engines, `--store-tokens` in total.
+    Shared,
 }
 
 /// Modelled time of one step. Defaults are rough numbers for gpt-oss-120b on one H100:
@@ -225,7 +254,6 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         store_blocks: a.store_tokens / block_size,
         fingerprint: "replay".into(),
     };
-    let exec = SimExecutor { rows: Rows::new(block_size, 1), spec, cost: a.cost.clone(), clock: 0.0, busy: 0.0, results: VecDeque::new() };
     let cfg = EngineConfig {
         max_num_seqs: a.max_num_seqs,
         max_num_batched_tokens: a.max_num_batched_tokens,
@@ -237,7 +265,17 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         publish_kv_events: false,
         decode_reserve_tokens: a.decode_reserve_tokens,
     };
-    let mut eng = Engine::new(cfg, exec)?;
+    let shared = StoreIndex::handle(spec.store_blocks);
+    let mut engines = Vec::with_capacity(a.engines);
+    for _ in 0..a.engines.max(1) {
+        let exec = SimExecutor { rows: Rows::new(block_size, 1), spec: spec.clone(), cost: a.cost.clone(), clock: 0.0, busy: 0.0, results: VecDeque::new() };
+        let store = match a.store_scope {
+            StoreScope::Engine => StoreIndex::handle(spec.store_blocks),
+            StoreScope::Shared => shared.clone(),
+        };
+        engines.push(Engine::with_store(cfg.clone(), exec, store)?);
+    }
+    let root = engines[0].sched.cfg.kv_root;
 
     // Pending issues: (time, session, request). Per session: remaining requests and, per
     // request, the ones that follow it.
@@ -268,32 +306,43 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         next_session += 1;
     }
 
-    let mut inflight: HashMap<u64, (usize, usize, f64, bool)> = HashMap::new();
+    // Request id → (session, request, issue time, first token seen, engine).
+    let mut inflight: HashMap<u64, (usize, usize, f64, bool, usize)> = HashMap::new();
+    let mut sticky: HashMap<usize, usize> = HashMap::new();
     let mut next_id = 0u64;
+    let mut turn = 0usize;
     let (mut prompt_tokens, mut cached_tokens, mut output_tokens, mut skipped) = (0u64, 0u64, 0u64, 0usize);
     let mut ttft = Vec::new();
     let mut e2e = Vec::new();
     let mut done = 0usize;
     let mut stalled = 0usize;
     let total: usize = sessions.iter().map(Vec::len).sum();
+    let load = |e: &Engine<SimExecutor>| e.sched.num_running() + e.sched.num_waiting();
     while done + skipped < total {
-        // Issue everything due by now; when idle, jump to the next issue time.
-        if !eng.has_work() {
-            match heap.peek() {
-                Some(Reverse((t, _, _))) => eng.exec.clock = eng.exec.clock.max(*t as f64 / 1e9),
-                None => break,
-            }
-        }
-        while let Some(&Reverse((t, si, ri))) = heap.peek() {
-            if t as f64 / 1e9 > eng.exec.clock {
-                break;
-            }
-            heap.pop();
+        // The busy engine furthest behind steps next, unless a request is due before its clock.
+        let next_engine = (0..engines.len()).filter(|&e| engines[e].has_work()).min_by(|&x, &y| engines[x].exec.clock.total_cmp(&engines[y].exec.clock));
+        let due = heap.peek().map(|Reverse((t, _, _))| *t as f64 / 1e9);
+        if let Some(t) = due.filter(|&t| next_engine.is_none_or(|e| t <= engines[e].exec.clock)) {
+            let Reverse((_, si, ri)) = heap.pop().unwrap();
             let r = &sessions[si][ri];
             let mut prompt = Vec::with_capacity(r.hash_ids.len() * trace_block);
             for &h in &r.hash_ids {
                 block_tokens(si, h, trace_block, &mut prompt);
             }
+            let e = match a.router {
+                Router::RoundRobin => {
+                    turn += 1;
+                    turn % engines.len()
+                }
+                Router::LeastLoaded => (0..engines.len()).min_by_key(|&e| load(&engines[e])).unwrap(),
+                Router::Session => *sticky.entry(si).or_insert_with(|| (0..engines.len()).min_by_key(|&e| load(&engines[e])).unwrap()),
+                Router::Prefix => {
+                    let hashes = insystem_kvkey::block_hashes(root, &prompt[..prompt.len() - 1], block_size);
+                    (0..engines.len()).min_by_key(|&e| hashes.len() - engines[e].sched.kv.cached_prefix_len(&hashes) + engines[e].sched.active_blocks()).unwrap()
+                }
+            };
+            let eng = &mut engines[e];
+            eng.exec.clock = eng.exec.clock.max(t);
             let id = next_id;
             next_id += 1;
             let n = prompt.len();
@@ -301,28 +350,28 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             match eng.add_request(req) {
                 Ok(()) => {
                     prompt_tokens += n as u64;
-                    inflight.insert(id, (si, ri, eng.exec.clock, false));
+                    inflight.insert(id, (si, ri, t, false, e));
                 }
                 Err(_) => {
                     // Too long for this configuration: counted, and its followers go on.
                     skipped += 1;
-                    finish(si, ri, eng.exec.clock, &sessions, &followers, &mut remaining, &mut heap, &mut next_session, &start_session);
+                    finish(si, ri, t, &sessions, &followers, &mut remaining, &mut heap, &mut next_session, &start_session);
                 }
             }
-        }
-        if !eng.has_work() {
             continue;
         }
+        let Some(e) = next_engine else { break };
+        let eng = &mut engines[e];
         let before = eng.stats.steps;
         let outs = eng.step()?;
         if eng.stats.steps == before {
             stalled += 1;
-            anyhow::ensure!(stalled < 1000, "engine stalled: {} running, {} waiting, free blocks {:?}, clock {:.1}s", eng.sched.num_running(), eng.sched.num_waiting(), eng.sched.kv.num_free(), eng.exec.clock);
+            anyhow::ensure!(stalled < 1000, "engine {e} stalled: {} running, {} waiting, free blocks {:?}, clock {:.1}s", eng.sched.num_running(), eng.sched.num_waiting(), eng.sched.kv.num_free(), eng.exec.clock);
         } else {
             stalled = 0;
         }
+        let now = eng.exec.clock;
         for o in outs {
-            let now = eng.exec.clock;
             let Some(entry) = inflight.get_mut(&o.id) else { continue };
             if !entry.3 && !o.new_tokens.is_empty() {
                 entry.3 = true;
@@ -331,21 +380,27 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             }
             output_tokens += o.new_tokens.len() as u64;
             if o.finished.is_some() {
-                let (si, ri, t_issue, _) = inflight.remove(&o.id).unwrap();
+                let (si, ri, t_issue, _, _) = inflight.remove(&o.id).unwrap();
                 e2e.push(now - t_issue);
                 done += 1;
                 finish(si, ri, now, &sessions, &followers, &mut remaining, &mut heap, &mut next_session, &start_session);
             }
         }
     }
-    let st = &eng.stats;
-    let elapsed = eng.exec.clock;
+    let busy: Vec<f64> = engines.iter().map(|e| e.exec.busy).collect();
+    let busy_total: f64 = busy.iter().sum();
+    let busy_max = busy.iter().cloned().fold(0.0, f64::max);
+    let elapsed = engines.iter().map(|e| e.exec.clock).fold(0.0, f64::max);
+    let tokens = (prompt_tokens + output_tokens) as f64;
     println!(
         "{}",
         json!({
             "sessions": sessions.len(),
             "requests": done,
             "skipped_too_long": skipped,
+            "engines": engines.len(),
+            "router": format!("{:?}", a.router),
+            "store_scope": format!("{:?}", a.store_scope),
             "concurrency": a.concurrency,
             "kv_tokens": a.kv_tokens,
             "store_tokens": a.store_tokens,
@@ -354,19 +409,19 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             "prompt_tokens": prompt_tokens,
             "cached_prompt_tokens": cached_tokens,
             "hit_rate": cached_tokens as f64 / prompt_tokens.max(1) as f64,
-            "prefill_tokens_computed": st.prefill_tokens,
-            "store_entries": eng.sched.store.len(),
+            "prefill_tokens_computed": engines.iter().map(|e| e.stats.prefill_tokens).sum::<u64>(),
             "output_tokens": output_tokens,
-            "preemptions": eng.sched.num_preemptions,
+            "preemptions": engines.iter().map(|e| e.sched.num_preemptions).sum::<u64>(),
             "sim_seconds": elapsed,
-            "busy_seconds": eng.exec.busy,
-            // Tokens per second of GPU time spent: the throughput this load would get if it kept
-            // the GPU busy.
-            "busy_tok_s": (prompt_tokens + output_tokens) as f64 / eng.exec.busy.max(1e-9),
+            "busy_seconds": busy_total,
+            // Tokens per second of GPU time spent, and the busiest engine's share against an even
+            // split (1.0 is perfectly balanced).
+            "busy_tok_s": tokens / busy_total.max(1e-9),
+            "imbalance": busy_max * engines.len() as f64 / busy_total.max(1e-9),
             "ttft_p50_s": pct(&mut ttft, 0.5),
             "ttft_p90_s": pct(&mut ttft, 0.9),
             "e2e_p50_s": pct(&mut e2e, 0.5),
-            "steps": st.steps,
+            "steps": engines.iter().map(|e| e.stats.steps).sum::<u64>(),
         })
     );
     Ok(())

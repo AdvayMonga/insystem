@@ -4,6 +4,7 @@ use crate::kvcache::{KvCache, KvKind};
 use crate::request::{Request, RequestId, RequestOutput};
 use crate::scheduler::{Scheduler, SchedulerConfig};
 use crate::step::Executor;
+use crate::store::{StoreHandle, StoreIndex};
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -50,7 +51,14 @@ pub struct Engine<E: Executor> {
 }
 
 impl<E: Executor> Engine<E> {
+    /// An engine with its own block store index, sized by the executor.
     pub fn new(cfg: EngineConfig, exec: E) -> anyhow::Result<Self> {
+        let store = StoreIndex::handle(exec.cache_spec().store_blocks);
+        Self::with_store(cfg, exec, store)
+    }
+
+    /// An engine using `store` as its block store index, which other engines may share.
+    pub fn with_store(cfg: EngineConfig, exec: E, store: StoreHandle) -> anyhow::Result<Self> {
         anyhow::ensure!(cfg.pipeline_depth >= 1, "pipeline_depth must be at least 1");
         let spec = exec.cache_spec();
         let mut kv = KvCache::new(spec.block_size, &spec.groups, cfg.enable_prefix_caching);
@@ -74,7 +82,7 @@ impl<E: Executor> Engine<E> {
                 decode_reserve_tokens: cfg.decode_reserve_tokens,
             },
             kv,
-            spec.store_blocks,
+            store,
         );
         Ok(Self { sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth })
     }

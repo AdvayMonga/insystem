@@ -114,7 +114,7 @@ pub fn spawn(mut engine: Engine<CpuExecutor>) -> mpsc::Sender<Cmd> {
                                 "preemptions": engine.sched.num_preemptions,
                                 "kv_free_blocks": engine.sched.kv.num_free(),
                                 "kv_cached_blocks": engine.sched.kv.num_cached(),
-                                "kv_store_entries": engine.sched.store.len(),
+                                "kv_store_entries": engine.sched.store.lock().map(|s| s.len()).unwrap_or(0),
                                 "inflight_steps": engine.sched.num_inflight(),
                                 "kernels": {"matmul": engine.exec.kernels.matmul.name, "attention": engine.exec.kernels.attention.name},
                                 "profile": engine.exec.profile.as_ref().map(|p| p.to_json()),

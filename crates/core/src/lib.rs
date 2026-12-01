@@ -22,4 +22,4 @@ pub use plan::{BatchPlan, Sampled, SamplerSpec, SeqSlice};
 pub use request::{FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 pub use rows::Rows;
 pub use step::{CacheSpec, Executor, Load, NewSeq, Sampling, SeqResult, SeqStep, StepDelta, StepResult};
-pub use store::{BlockCopy, KvEvent, Medium};
+pub use store::{BlockCopy, KvEvent, Medium, StoreHandle, StoreIndex};

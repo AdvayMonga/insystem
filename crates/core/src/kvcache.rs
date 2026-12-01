@@ -221,6 +221,12 @@ impl KvCache {
         hit
     }
 
+    /// Leading entries of `hashes` the primary group holds, without taking them.
+    pub fn cached_prefix_len(&self, hashes: &[BlockHash]) -> usize {
+        let p = &self.pools[self.primary];
+        hashes.iter().take_while(|h| p.lookup(h).is_some()).count()
+    }
+
     pub fn can_allocate(&self, n: usize) -> bool {
         self.pools.iter().all(|p| p.can_allocate(n))
     }
