@@ -132,3 +132,5 @@ One failure loses a handful of live contexts, recomputed once: invisible against
 | 32 | 9.7K, 20, 312 s | 22.6K, 49, 81 s |
 
 Without a store the curve collapses past 8 sessions (hit rate 69% → 12%); with it, throughput keeps rising to ~29K at 16 sessions. Past 24 sessions the 4M-token store is full and hit rate falls.
+
+With a 16M-token store the hit rate holds at 96% at 24 and 32 sessions (27.8K and 26.9K tok/s, 50 tok/s per user): past ~16 sessions the GPU is saturated, so the next limit is step time (decode reading long contexts), not memory.
