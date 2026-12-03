@@ -8,5 +8,6 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 insystem-core.workspace = true
+insystem-kvkey.workspace = true
 insystem-model.workspace = true
 insystem-gpu = { path = "../gpu" }

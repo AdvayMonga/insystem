@@ -5,16 +5,20 @@
 //! inputs are bf16. Supported today: decoder layers with GQA attention (optional q/k/v/o biases,
 //! sinks, sliding windows, YaRN or plain RoPE) and MXFP4 experts with top-k-then-softmax routing
 //! and the clamped SwiGLU (gpt-oss). Other specs are refused at load.
+//!
+//! The block store is host memory: blocks the scheduler saves are copied out of the GPU's KV
+//! cache and loaded back into it on later prefix hits.
 
 mod weights;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context};
 use insystem_core::kvcache::{plan_groups, KvBudget};
-use insystem_core::{BatchPlan, CacheSpec, Executor, GroupSpec, KvKind, Rows, Sampled, StepDelta, StepResult};
+use insystem_core::{BatchPlan, BlockCopy, CacheSpec, Executor, GroupSpec, KvKind, Rows, Sampled, StepDelta, StepResult};
+use insystem_kvkey::BlockHash;
 use insystem_gpu::cudarc::driver::{CudaContext, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use insystem_gpu::{Gemm, KernelPackage};
 use insystem_model::{compile, Buf, Instr, Lin, ModelSpec, Program, WeightStore};
@@ -25,6 +29,8 @@ use weights::{Ffn, GpuWeights};
 pub struct CudaConfig {
     pub kernels: PathBuf,
     pub kv_cache_bytes: usize,
+    /// Host memory for the block store (0: no store).
+    pub kv_store_bytes: usize,
     pub block_size: usize,
     pub max_num_batched_tokens: usize,
     pub max_num_seqs: usize,
@@ -79,6 +85,9 @@ pub struct CudaExecutor {
     fingerprint: String,
     cfg: CudaConfig,
     rows: Rows,
+    /// The block store: a block's K and V for every layer of its group.
+    block_store: HashMap<(BlockHash, u32), Vec<u16>>,
+    store_blocks: usize,
     results: VecDeque<StepResult>,
 }
 
@@ -177,7 +186,41 @@ impl CudaExecutor {
         let program = compile(&spec)?;
         let fingerprint = format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", spec.name, store.content_id(), cfg.block_size);
         let rows = Rows::new(cfg.block_size, groups.len());
-        Ok(Self { spec, program, stream, gemm, pkg, w, k_cache, v_cache, groups, layer_group, inv_freq, rope_scale, s, max_tokens: t, max_sampled, fingerprint, cfg, rows, results: VecDeque::new() })
+        let entry_bytes: usize = layers.iter().map(|l| l.1 * cfg.block_size).sum();
+        let store_blocks = cfg.kv_store_bytes / entry_bytes;
+        Ok(Self { spec, program, stream, gemm, pkg, w, k_cache, v_cache, groups, layer_group, inv_freq, rope_scale, s, max_tokens: t, max_sampled, fingerprint, cfg, rows, block_store: HashMap::new(), store_blocks, results: VecDeque::new() })
+    }
+
+    /// Each layer of `c`'s group and the span of `c`'s block in that layer's cache.
+    fn block_spans(&self, c: &BlockCopy) -> Vec<(usize, std::ops::Range<usize>)> {
+        let bs = self.cfg.block_size;
+        (0..self.spec.layers.len())
+            .filter(|&l| self.layer_group[l] == c.group as usize)
+            .map(|l| {
+                let n = bs * self.spec.layers[l].attn.n_kv_heads * self.spec.layers[l].attn.head_dim;
+                (l, c.block as usize * n..(c.block as usize + 1) * n)
+            })
+            .collect()
+    }
+
+    fn read_block(&self, c: &BlockCopy) -> anyhow::Result<Vec<u16>> {
+        let mut out = Vec::new();
+        for (l, r) in self.block_spans(c) {
+            out.extend(self.stream.clone_dtoh(&self.k_cache[l].slice(r.clone()))?);
+            out.extend(self.stream.clone_dtoh(&self.v_cache[l].slice(r))?);
+        }
+        Ok(out)
+    }
+
+    fn write_block(&mut self, c: &BlockCopy, data: &[u16]) -> anyhow::Result<()> {
+        let mut at = 0;
+        for (l, r) in self.block_spans(c) {
+            let n = r.len();
+            self.stream.memcpy_htod(&data[at..at + n], &mut self.k_cache[l].slice_mut(r.clone()))?;
+            self.stream.memcpy_htod(&data[at + n..at + 2 * n], &mut self.v_cache[l].slice_mut(r))?;
+            at += 2 * n;
+        }
+        Ok(())
     }
 
     /// Copies the step's inputs to the GPU.
@@ -390,15 +433,30 @@ impl CudaExecutor {
 
 impl Executor for CudaExecutor {
     fn cache_spec(&self) -> CacheSpec {
-        CacheSpec { block_size: self.cfg.block_size, groups: self.groups.clone(), store_blocks: 0, fingerprint: self.fingerprint.clone() }
+        CacheSpec { block_size: self.cfg.block_size, groups: self.groups.clone(), store_blocks: self.store_blocks, fingerprint: self.fingerprint.clone() }
     }
 
     /// Runs the step and waits for it; `wait` then returns its result.
     fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()> {
-        ensure!(delta.loads.is_empty() && delta.saves.is_empty() && delta.evicts.is_empty(), "the CUDA executor has no block store yet");
+        for h in &delta.evicts {
+            self.block_store.retain(|(k, _), _| k != h);
+        }
+        for c in &delta.saves {
+            let data = self.read_block(c)?;
+            self.block_store.insert((c.hash, c.group), data);
+        }
+        let mut failed_loads = Vec::new();
+        for l in &delta.loads {
+            match self.block_store.get(&(l.copy.hash, l.copy.group)).cloned() {
+                Some(data) => self.write_block(&l.copy, &data)?,
+                None => failed_loads.push(l.seq),
+            }
+        }
+        failed_loads.dedup();
         let plan = self.rows.apply(&delta)?;
         let sampled = if plan.num_tokens() > 0 { self.forward(&plan)? } else { Vec::new() };
-        let res = self.rows.finish(&plan, &sampled)?;
+        let mut res = self.rows.finish(&plan, &sampled)?;
+        res.failed_loads = failed_loads;
         self.results.push_back(res);
         Ok(())
     }

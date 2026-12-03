@@ -868,6 +868,7 @@ dependencies = [
  "anyhow",
  "insystem-core",
  "insystem-gpu",
+ "insystem-kvkey",
  "insystem-model",
 ]
 

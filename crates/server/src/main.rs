@@ -147,7 +147,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
             let kernels = a.kernels.clone().ok_or_else(|| anyhow::anyhow!("--device cuda needs --kernels DIR"))?;
             Device::Cuda(CudaExecutor::load(
                 &a.model,
-                CudaConfig { kernels, kv_cache_bytes, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs, max_model_len: a.max_model_len },
+                CudaConfig { kernels, kv_cache_bytes, kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs, max_model_len: a.max_model_len },
             )?)
         }
     };
