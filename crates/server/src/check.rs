@@ -1,7 +1,8 @@
 //! Equivalence against a reference (Hugging Face transformers, fp32) written by
 //! `tools/reference.py`: greedy tokens must match, except after a step where the reference's top
-//! two log-probabilities are within `tie_margin` (a near-tie either side may take); log-probs of
-//! matched tokens must be within `logprob_tol`. All prompts run in one batch; with `--repeat`,
+//! two log-probabilities are within the tolerance (a near-tie either side may take); log-probs of
+//! matched tokens must be within the tolerance: `logprob_tol`, or the reference's `bf16_floor`
+//! (how far transformers itself drifts in bf16, from `tools/precision_floor.py`) if larger. All prompts run in one batch; with `--repeat`,
 //! the batch runs again after each pass, so later passes are served from what earlier ones
 //! left in the prefix cache and the block store.
 
@@ -22,10 +23,6 @@ pub struct CheckArgs {
     pub reference: PathBuf,
     #[arg(long, default_value_t = 0.05)]
     pub logprob_tol: f32,
-    /// Divergences where the reference's top-2 margin is below this are near-ties. It matches
-    /// `logprob_tol`: logits off by that much can swap two candidates that close.
-    #[arg(long, default_value_t = 0.05)]
-    pub tie_margin: f32,
     /// Passes over the prompts.
     #[arg(long, default_value_t = 1)]
     pub repeat: usize,
@@ -42,10 +39,15 @@ struct RefOut {
 struct Reference {
     prompts: Vec<Vec<u32>>,
     outputs: Vec<RefOut>,
+    #[serde(default)]
+    bf16_floor: f32,
 }
 
 pub fn run(a: CheckArgs) -> anyhow::Result<()> {
     let r: Reference = serde_json::from_str(&std::fs::read_to_string(&a.reference)?)?;
+    // Divergences where the reference's top-2 margin is below the tolerance are near-ties:
+    // logits off by that much can swap two candidates that close.
+    let tol = a.logprob_tol.max(r.bf16_floor);
     let mut eng = build_engine(&a.engine)?;
     let n = r.prompts.len();
     let mut got: Vec<(Vec<u32>, Vec<f32>)> = vec![(vec![], vec![]); n * a.repeat];
@@ -55,7 +57,12 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
                 id: (pass * n + i) as u64,
                 prompt: p.clone(),
                 cache_salt: None,
-                params: SamplingParams { max_tokens: o.tokens.len() as u32, ignore_eos: true, temperature: 0.0, ..Default::default() },
+                params: SamplingParams {
+                    max_tokens: o.tokens.len() as u32,
+                    ignore_eos: true,
+                    temperature: 0.0,
+                    ..Default::default()
+                },
             })?;
         }
         while eng.has_work() {
@@ -73,11 +80,14 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
     for (i, (o, g)) in r.outputs.iter().cycle().zip(&got).enumerate() {
         for j in 0..o.tokens.len() {
             if g.0[j] != o.tokens[j] {
-                if o.margins[j] < a.tie_margin {
+                if o.margins[j] < tol {
                     ties += 1;
                 } else {
                     ok = false;
-                    eprintln!("prompt {i}: token {j} is {} but reference is {} (reference margin {:.3})", g.0[j], o.tokens[j], o.margins[j]);
+                    eprintln!(
+                        "prompt {i}: token {j} is {} but reference is {} (reference margin {:.3})",
+                        g.0[j], o.tokens[j], o.margins[j]
+                    );
                 }
                 break;
             }
@@ -85,11 +95,14 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
             max_lp = max_lp.max((g.1[j] - o.logprobs[j]).abs());
         }
     }
-    if max_lp > a.logprob_tol {
+    if max_lp > tol {
         ok = false;
-        eprintln!("max log-prob difference {max_lp:.4} exceeds {}", a.logprob_tol);
+        eprintln!("max log-prob difference {max_lp:.4} exceeds {tol}");
     }
-    println!("{}", json!({"pass": ok, "prompts": got.len(), "tokens_compared": compared, "near_tie_divergences": ties, "max_logprob_diff": max_lp, "cached_prompt_tokens": eng.stats.cached_prompt_tokens}));
+    println!(
+        "{}",
+        json!({"pass": ok, "prompts": got.len(), "tokens_compared": compared, "near_tie_divergences": ties, "max_logprob_diff": max_lp, "tolerance": tol, "cached_prompt_tokens": eng.stats.cached_prompt_tokens})
+    );
     if !ok {
         std::process::exit(1);
     }

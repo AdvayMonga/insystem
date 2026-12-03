@@ -2,7 +2,8 @@
 
 Feeds each reference prompt plus its reference tokens through transformers in bf16 and reports
 the largest difference from the reference's own log-probabilities: the drift bf16 alone causes,
-which an engine running in bf16 cannot be expected to beat.
+which an engine running in bf16 cannot be expected to beat. Writes it into the reference as
+`bf16_floor`, which `insystem check` takes as its tolerance when larger than the default.
 
     python tools/precision_floor.py --model DIR --reference ref.json [--device cuda]
 """
@@ -35,7 +36,9 @@ def main():
             lp = torch.log_softmax(model(ids).logits[0].float(), dim=-1)
             for j, (t, want) in enumerate(zip(o["tokens"], o["logprobs"])):
                 worst = max(worst, abs(float(lp[len(p) - 1 + j, t]) - want))
-    print(json.dumps({"bf16_max_logprob_diff": worst}))
+    ref["bf16_floor"] = worst
+    json.dump(ref, open(a.reference, "w"))
+    print(json.dumps({"bf16_floor": worst}))
 
 
 if __name__ == "__main__":
