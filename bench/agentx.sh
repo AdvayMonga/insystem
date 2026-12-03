@@ -14,6 +14,8 @@ MAX_CTX=131072          # gpt-oss's native context; AIPerf drops traces that can
 OUT=$HOME/results/agentx
 mkdir -p "$OUT"
 
+# Engines compile some kernels at startup with tools from their own environment (ninja).
+export PATH="$HOME/venvs/$ENGINE/bin:$PATH"
 case $ENGINE in
   vllm) "$HOME/venvs/vllm/bin/vllm" serve "$MODEL_DIR" --served-model-name "$MODEL" --port $PORT > "$OUT/$ENGINE.server.log" 2>&1 & ;;
   sglang) "$HOME/venvs/sglang/bin/python" -m sglang.launch_server --model-path "$MODEL_DIR" --served-model-name "$MODEL" --port $PORT > "$OUT/$ENGINE.server.log" 2>&1 & ;;
