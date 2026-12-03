@@ -1,5 +1,6 @@
-//! The forward pass as the executor runs it: a flat list of instructions over named scratch
-//! buffers, produced by [`crate::graph::compile`].
+//! The forward pass as an executor runs it: a flat list of instructions over named scratch
+//! buffers, produced by [`crate::graph::compile`]. Each executor interprets it with its own
+//! kernels.
 
 use std::fmt;
 

@@ -10,7 +10,7 @@
 use std::fmt;
 
 use anyhow::{bail, ensure};
-use insystem_model::{FfnSpec, ModelSpec};
+use crate::spec::{FfnSpec, ModelSpec};
 
 use crate::program::{Buf, Instr, Lin, Program};
 
@@ -257,7 +257,7 @@ impl fmt::Display for Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use insystem_model::{AttnSpec, LayerSpec, RopeSpec};
+    use crate::spec::{AttnSpec, LayerSpec, RopeSpec};
 
     fn spec(ffns: &[FfnSpec]) -> ModelSpec {
         let attn = AttnSpec { n_heads: 4, n_kv_heads: 2, head_dim: 8, qkv_bias: false, o_bias: false, qk_norm: true, sliding_window: None };

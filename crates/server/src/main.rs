@@ -184,11 +184,11 @@ fn main() -> anyhow::Result<()> {
             let spec = insystem_model::hf::load_spec(&model)?;
             println!("{}", serde_json::to_string_pretty(&spec)?);
             println!("params: {}", spec.num_params());
-            let mut g = insystem_runtime::graph::build(&spec);
+            let mut g = insystem_model::graph::build(&spec);
             println!("graph:\n{g}");
-            insystem_runtime::graph::optimize(&mut g);
+            insystem_model::graph::optimize(&mut g);
             println!("after passes:\n{g}");
-            print!("program:\n{}", insystem_runtime::graph::lower(&g)?);
+            print!("program:\n{}", insystem_model::graph::lower(&g)?);
             Ok(())
         }
         Cmd::Kbench(a) => kbench::run(a),

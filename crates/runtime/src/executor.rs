@@ -4,6 +4,7 @@ use std::time::Instant;
 use anyhow::Context;
 use std::collections::{HashMap, VecDeque};
 
+use insystem_core::kvcache::KvBudget;
 use insystem_core::{BatchPlan, BlockCopy, CacheSpec, Executor, GroupSpec, KvKind, Rows, Sampled, SamplerSpec, SeqSlice, StepDelta, StepResult};
 use insystem_kvkey::BlockHash;
 use insystem_kernels::attention::{AttnArgs, AttnSeq};
@@ -13,8 +14,7 @@ use insystem_kernels::{KernelSet, PackedWeight};
 use insystem_model::{FfnSpec, ModelSpec, WeightStore};
 
 use crate::profile::Profile;
-use crate::graph::compile;
-use crate::program::{Buf, Instr, Lin, Program};
+use insystem_model::{compile, Buf, Instr, Lin, Program};
 use crate::sampler::sample;
 use crate::weights::{FfnW, ModelWeights};
 
@@ -511,46 +511,13 @@ impl Executor for CpuExecutor {
     }
 }
 
-/// Groups the layers by the kind of KV state they keep and splits `cfg.kv_cache_bytes` between
-/// the groups, keeping `probe_blocks` more per group. Returns the groups and each layer's group.
-///
-/// Every sequence holds the same number of table entries in every group, so full-attention
-/// groups get equal block counts. A window group needs at most its window plus a step's new
-/// tokens per sequence; it gets twice that for all sequences, so blocks behind the window stay
-/// cached a while for prefix hits, and the rest goes to the full-attention groups.
+/// The KV groups of `spec`'s layers and each layer's group, with `cfg.kv_cache_bytes` split
+/// between the groups (see [`insystem_core::kvcache::plan_groups`]).
 pub fn kv_groups(spec: &ModelSpec, cfg: &ExecutorConfig, probe_blocks: usize) -> anyhow::Result<(Vec<GroupSpec>, Vec<usize>)> {
-    let bs = cfg.block_size;
-    let mut kinds: Vec<KvKind> = Vec::new();
-    let mut layer_group = Vec::with_capacity(spec.layers.len());
-    for l in &spec.layers {
-        let kind = match l.attn.sliding_window {
-            Some(w) => KvKind::Window(w),
-            None => KvKind::Full,
-        };
-        let g = kinds.iter().position(|&k| k == kind).unwrap_or_else(|| {
-            kinds.push(kind);
-            kinds.len() - 1
-        });
-        layer_group.push(g);
-    }
-    // Bytes of one block in each group: K and V in bf16 for each of its layers.
-    let block_bytes: Vec<usize> = (0..kinds.len())
-        .map(|g| spec.layers.iter().zip(&layer_group).filter(|(_, &lg)| lg == g).map(|(l, _)| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim * bs).sum())
+    let layers: Vec<(KvKind, usize)> = spec
+        .layers
+        .iter()
+        .map(|l| (l.attn.sliding_window.map_or(KvKind::Full, KvKind::Window), 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim))
         .collect();
-    let has_full = kinds.contains(&KvKind::Full);
-    let mut counts = vec![0usize; kinds.len()];
-    let mut left = cfg.kv_cache_bytes;
-    for (g, kind) in kinds.iter().enumerate() {
-        if let (KvKind::Window(w), true) = (kind, has_full) {
-            counts[g] = 2 * (cfg.max_num_seqs * (w.div_ceil(bs) + 2) + cfg.max_num_batched_tokens.div_ceil(bs));
-            left = left.saturating_sub((counts[g] + probe_blocks) * block_bytes[g]);
-        }
-    }
-    let rest: usize = (0..kinds.len()).filter(|&g| counts[g] == 0).map(|g| block_bytes[g]).sum();
-    let n = (left / rest).saturating_sub(probe_blocks);
-    anyhow::ensure!(n > 0, "KV cache of {} bytes is too small for this model", cfg.kv_cache_bytes);
-    for c in counts.iter_mut().filter(|c| **c == 0) {
-        *c = n;
-    }
-    Ok((kinds.into_iter().zip(counts).map(|(kind, num_blocks)| GroupSpec { kind, num_blocks }).collect(), layer_group))
+    insystem_core::kvcache::plan_groups(&layers, &KvBudget { bytes: cfg.kv_cache_bytes, block_size: cfg.block_size, max_num_seqs: cfg.max_num_seqs, max_num_batched_tokens: cfg.max_num_batched_tokens, probe_blocks })
 }
