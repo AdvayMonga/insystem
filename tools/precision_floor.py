@@ -2,8 +2,8 @@
 
 Feeds each reference prompt plus its reference tokens through transformers in bf16 and reports
 the largest difference from the reference's own log-probabilities: the drift bf16 alone causes,
-which an engine running in bf16 cannot be expected to beat. Writes it into the reference as
-`bf16_floor`, which `insystem check` takes as its tolerance when larger than the default.
+which an engine running in bf16 cannot be expected to beat. Writes the largest and the mean
+into the reference as `bf16_floor` and `bf16_mean`, which `insystem check` holds an engine to.
 
     python tools/precision_floor.py --model DIR --reference ref.json [--device cuda]
 """
@@ -37,9 +37,10 @@ def main():
             for j, (t, want) in enumerate(zip(o["tokens"], o["logprobs"])):
                 diffs.append((abs(float(lp[len(p) - 1 + j, t]) - want), i, j))
     worst, i, j = max(diffs)
-    ref["bf16_floor"] = worst
+    mean = sum(d for d, _, _ in diffs) / len(diffs)
+    ref["bf16_floor"], ref["bf16_mean"] = worst, mean
     json.dump(ref, open(a.reference, "w"))
-    print(json.dumps({"bf16_floor": worst, "prompt": i, "token": j, "bf16_mean": sum(d for d, _, _ in diffs) / len(diffs)}))
+    print(json.dumps({"bf16_floor": worst, "prompt": i, "token": j, "bf16_mean": mean}))
 
 
 if __name__ == "__main__":

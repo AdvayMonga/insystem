@@ -370,3 +370,12 @@ the start, since it is already near the hardware's peak. The residual stream, pr
 routing and softmax stay f32 at a negligible cost in memory, so differences from the fp32
 reference come from bf16 weights and KV alone. The block store is host memory behind the GPU's
 KV cache, with the same saves, loads and evictions as the CPU executor's.
+
+**D40. A bf16 engine is held to transformers' own bf16 drift: its mean log-prob difference from
+the fp32 reference must not exceed transformers-in-bf16's, and no token may exceed twice
+transformers' largest.** On gpt-oss-20b, transformers in bf16 drifts 0.017 on average and 0.132
+at most from its fp32 run. The CUDA executor drifts 0.010 to 0.013 on average in every batching,
+chunking and prefix-cache layout tried, but its largest single difference ranges 0.08 to 0.20,
+landing on a different token in each layout: the largest of one sample is a noisy tail statistic,
+so it cannot be a tight gate, while the mean is stable and measures precision. A fixed 0.05
+remains the tolerance for references without a bf16 measurement (the f32 CPU executor).

@@ -1,8 +1,11 @@
 //! Equivalence against a reference (Hugging Face transformers, fp32) written by
 //! `tools/reference.py`: greedy tokens must match, except after a step where the reference's top
 //! two log-probabilities are within the tolerance (a near-tie either side may take); log-probs of
-//! matched tokens must be within the tolerance: `logprob_tol`, or the reference's `bf16_floor`
-//! (how far transformers itself drifts in bf16, from `tools/precision_floor.py`) if larger. All prompts run in one batch; with `--repeat`,
+//! matched tokens must be within the tolerance. The tolerance is `logprob_tol`. When the
+//! reference records how far transformers itself drifts in bf16 (`tools/precision_floor.py`),
+//! the mean difference must also be within that run's mean, and the tolerance on single tokens
+//! widens to twice that run's largest, which one bf16 sample measures only roughly. All
+//! prompts run in one batch; with `--repeat`,
 //! the batch runs again after each pass, so later passes are served from what earlier ones
 //! left in the prefix cache and the block store.
 
@@ -41,13 +44,15 @@ struct Reference {
     outputs: Vec<RefOut>,
     #[serde(default)]
     bf16_floor: f32,
+    #[serde(default)]
+    bf16_mean: Option<f64>,
 }
 
 pub fn run(a: CheckArgs) -> anyhow::Result<()> {
     let r: Reference = serde_json::from_str(&std::fs::read_to_string(&a.reference)?)?;
     // Divergences where the reference's top-2 margin is below the tolerance are near-ties:
     // logits off by that much can swap two candidates that close.
-    let tol = a.logprob_tol.max(r.bf16_floor);
+    let tol = a.logprob_tol.max(2.0 * r.bf16_floor);
     let mut eng = build_engine(&a.engine)?;
     let n = r.prompts.len();
     let mut got: Vec<(Vec<u32>, Vec<f32>)> = vec![(vec![], vec![]); n * a.repeat];
@@ -106,9 +111,14 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
         ok = false;
         eprintln!("max log-prob difference {max_lp:.4} (prompt {}, token {}) exceeds {tol}", worst.0, worst.1);
     }
+    let mean = sum_lp / compared.max(1) as f64;
+    if let Some(m) = r.bf16_mean.filter(|&m| mean > m) {
+        ok = false;
+        eprintln!("mean log-prob difference {mean:.4} exceeds transformers' bf16 mean {m:.4}");
+    }
     println!(
         "{}",
-        json!({"pass": ok, "prompts": got.len(), "tokens_compared": compared, "near_tie_divergences": ties, "max_logprob_diff": max_lp, "mean_logprob_diff": sum_lp / compared.max(1) as f64, "tolerance": tol, "cached_prompt_tokens": eng.stats.cached_prompt_tokens})
+        json!({"pass": ok, "prompts": got.len(), "tokens_compared": compared, "near_tie_divergences": ties, "max_logprob_diff": max_lp, "mean_logprob_diff": mean, "tolerance": tol, "cached_prompt_tokens": eng.stats.cached_prompt_tokens})
     );
     if !ok {
         std::process::exit(1);
