@@ -169,13 +169,30 @@ async fn completions(State(app): State<Shared>, Json(body): Json<Value>) -> Resp
     run(app, body, prompt, false).await
 }
 
+/// A message's text: a string, or the concatenation of a list of `{"type": "text"}` parts.
+fn message_text(content: Option<&Value>) -> Result<String, String> {
+    match content {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .map(|p| match (p.get("type").and_then(Value::as_str), p.get("text").and_then(Value::as_str)) {
+                (Some("text"), Some(t)) => Ok(t),
+                (kind, _) => Err(format!("unsupported content part {kind:?}; only text is accepted")),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(|t| t.concat()),
+        Some(other) => Err(format!("unsupported message content {other}")),
+    }
+}
+
 async fn chat(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
     let Some(codec) = &app.codec else { return err(StatusCode::BAD_REQUEST, "no tokenizer loaded") };
     let Some(msgs) = body.get("messages").and_then(Value::as_array) else { return err(StatusCode::BAD_REQUEST, "missing messages") };
-    let msgs: Vec<(String, String)> = msgs
-        .iter()
-        .map(|m| (m.get("role").and_then(Value::as_str).unwrap_or("user").to_string(), m.get("content").and_then(Value::as_str).unwrap_or("").to_string()))
-        .collect();
+    let msgs: Vec<(String, String)> = match msgs.iter().map(|m| Ok((m.get("role").and_then(Value::as_str).unwrap_or("user").to_string(), message_text(m.get("content"))?))).collect::<Result<_, String>>() {
+        Ok(m) => m,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
     let prompt = match codec.chat_prompt(&msgs).and_then(|p| codec.encode(&p)) {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
