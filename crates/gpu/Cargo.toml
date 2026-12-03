@@ -1,0 +1,12 @@
+[package]
+name = "insystem-gpu"
+description = "GPU runtime for the executor: device, memory, kernel packages, launches, CUDA graphs."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "cublaslt", "dynamic-loading", "cuda-13000"] }

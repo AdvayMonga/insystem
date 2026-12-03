@@ -2,3 +2,4 @@ target/
 *.log
 /local/
 __pycache__/
+/kernels/build/
