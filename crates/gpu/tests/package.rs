@@ -1,4 +1,5 @@
-//! Runs on a GPU machine with a built package: INSYSTEM_KERNELS=kernels/build/sm_90a cargo test -p insystem-gpu.
+//! Runs on a GPU machine with a built package (an absolute path, since tests run from the crate
+//! directory): INSYSTEM_KERNELS=$PWD/kernels/build/sm_90a cargo test -p insystem-gpu.
 
 use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
 use insystem_gpu::KernelPackage;
