@@ -407,3 +407,33 @@ impl Executor for CudaExecutor {
         self.results.pop_front().ok_or_else(|| anyhow::anyhow!("wait with no step submitted"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use insystem_model::{AttnSpec, FfnSpec, LayerSpec, RopeSpec, Yarn};
+
+    /// gpt-oss's YaRN frequencies and attention factor, as transformers computes them.
+    #[test]
+    fn yarn_matches_transformers() {
+        let attn = AttnSpec { n_heads: 64, n_kv_heads: 8, head_dim: 64, qkv_bias: true, o_bias: true, qk_norm: false, sliding_window: None, sinks: true };
+        let spec = ModelSpec {
+            name: "gpt-oss".into(),
+            vocab_size: 1,
+            hidden: 2880,
+            norm_eps: 1e-5,
+            tie_embeddings: false,
+            rope: RopeSpec { theta: 150000.0, llama3_scaling: None, yarn: Some(Yarn { factor: 32.0, beta_fast: 32.0, beta_slow: 1.0, original_max_position: 4096.0, truncate: false }), rotary_dim: None },
+            max_position: 131072,
+            layers: vec![LayerSpec { attn, ffn: FfnSpec::Dense { intermediate: 1 } }],
+            eos_token_ids: vec![],
+            weight_prefix: "model.".into(),
+        };
+        let (inv, scale) = rope_frequencies(&spec, 64);
+        assert!((scale - 1.346_573_6).abs() < 1e-6, "{scale}");
+        let want = [(0, 1.0), (1, 0.689_044_3), (2, 0.474_782_05), (3, 0.327_145_87), (14, 0.002_093_792_7), (15, 0.001_052_602_2), (16, 0.000_456_483_92), (17, 0.000_129_318_69), (29, 6.368_209e-7), (30, 4.387_978_5e-7), (31, 3.023_511_4e-7)];
+        for (i, w) in want {
+            assert!((inv[i] - w as f32).abs() <= 1e-5 * w as f32, "inv_freq[{i}] = {} vs {w}", inv[i]);
+        }
+    }
+}
