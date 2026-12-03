@@ -10,6 +10,7 @@ them so the engine's prefix cache is exercised.
 
 import argparse
 import json
+import os
 import random
 
 import torch
@@ -23,11 +24,18 @@ def main():
     ap.add_argument("--prompts", type=int, default=8)
     ap.add_argument("--max-tokens", type=int, default=24)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--device", default="cpu", help="cpu, or cuda for models too large for the CPU in fp32")
     a = ap.parse_args()
 
     torch.manual_seed(a.seed)
     rng = random.Random(a.seed)
-    model = AutoModelForCausalLM.from_pretrained(a.model, torch_dtype=torch.float32)
+    cfg = json.load(open(os.path.join(a.model, "config.json")))
+    kw = {}
+    if cfg.get("quantization_config", {}).get("quant_method") == "mxfp4":
+        # Unpack MXFP4 experts to full precision: the reference runs every weight in fp32.
+        from transformers import Mxfp4Config
+        kw["quantization_config"] = Mxfp4Config(dequantize=True)
+    model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float32, attn_implementation="eager", device_map=a.device, **kw)
     model.eval()
     vocab = min(model.config.vocab_size, 150000)
     shared = [rng.randrange(vocab) for _ in range(40)]
@@ -40,7 +48,7 @@ def main():
     outputs = []
     with torch.no_grad():
         for p in prompts:
-            ids = torch.tensor([p])
+            ids = torch.tensor([p], device=a.device)
             toks, lps, margins = [], [], []
             past = None
             cur = ids
@@ -53,7 +61,7 @@ def main():
                 toks.append(t)
                 lps.append(float(top.values[0]))
                 margins.append(float(top.values[0] - top.values[1]))
-                cur = torch.tensor([[t]])
+                cur = torch.tensor([[t]], device=a.device)
             outputs.append({"tokens": toks, "logprobs": lps, "margins": margins})
     json.dump({"model": a.model, "prompts": prompts, "outputs": outputs}, open(a.out, "w"))
     print(f"wrote {len(prompts)} prompts x {a.max_tokens} tokens to {a.out}")
