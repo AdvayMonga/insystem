@@ -76,6 +76,7 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
     let mut ok = true;
     let mut max_lp = 0f32;
     let mut worst = (0usize, 0usize);
+    let mut sum_lp = 0f64;
     let mut compared = 0usize;
     let mut ties = 0usize;
     for (i, (o, g)) in r.outputs.iter().cycle().zip(&got).enumerate() {
@@ -94,6 +95,7 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
             }
             compared += 1;
             let d = (g.1[j] - o.logprobs[j]).abs();
+            sum_lp += d as f64;
             if d > max_lp {
                 max_lp = d;
                 worst = (i, j);
@@ -106,7 +108,7 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
     }
     println!(
         "{}",
-        json!({"pass": ok, "prompts": got.len(), "tokens_compared": compared, "near_tie_divergences": ties, "max_logprob_diff": max_lp, "tolerance": tol, "cached_prompt_tokens": eng.stats.cached_prompt_tokens})
+        json!({"pass": ok, "prompts": got.len(), "tokens_compared": compared, "near_tie_divergences": ties, "max_logprob_diff": max_lp, "mean_logprob_diff": sum_lp / compared.max(1) as f64, "tolerance": tol, "cached_prompt_tokens": eng.stats.cached_prompt_tokens})
     );
     if !ok {
         std::process::exit(1);
