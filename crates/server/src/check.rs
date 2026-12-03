@@ -75,6 +75,7 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
     }
     let mut ok = true;
     let mut max_lp = 0f32;
+    let mut worst = (0usize, 0usize);
     let mut compared = 0usize;
     let mut ties = 0usize;
     for (i, (o, g)) in r.outputs.iter().cycle().zip(&got).enumerate() {
@@ -92,12 +93,16 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
                 break;
             }
             compared += 1;
-            max_lp = max_lp.max((g.1[j] - o.logprobs[j]).abs());
+            let d = (g.1[j] - o.logprobs[j]).abs();
+            if d > max_lp {
+                max_lp = d;
+                worst = (i, j);
+            }
         }
     }
     if max_lp > tol {
         ok = false;
-        eprintln!("max log-prob difference {max_lp:.4} exceeds {tol}");
+        eprintln!("max log-prob difference {max_lp:.4} (prompt {}, token {}) exceeds {tol}", worst.0, worst.1);
     }
     println!(
         "{}",
