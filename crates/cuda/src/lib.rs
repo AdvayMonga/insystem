@@ -51,8 +51,14 @@ struct Scratch {
     topk_idx: CudaSlice<i32>,
     topk_w: CudaSlice<f32>,
     gate_up: CudaSlice<f32>,
-    act: CudaSlice<f32>,
+    act: CudaSlice<u16>,
     expert_out: CudaSlice<f32>,
+    // Pairs grouped by expert and cut into tiles (moe_align).
+    sorted: CudaSlice<i32>,
+    tile_expert: CudaSlice<i32>,
+    tile_start: CudaSlice<i32>,
+    tile_len: CudaSlice<i32>,
+    num_tiles: CudaSlice<i32>,
     // The step's inputs.
     token_ids: CudaSlice<i32>,
     positions: CudaSlice<i32>,
@@ -89,6 +95,15 @@ pub struct CudaExecutor {
     block_store: HashMap<(BlockHash, u32), Vec<u16>>,
     store_blocks: usize,
     results: VecDeque<StepResult>,
+}
+
+/// Pairs per tile of moe_gemm_mxfp4, and the columns and inputs each of its blocks covers.
+const MOE_BM: usize = 32;
+const MOE_TILE: usize = 64;
+
+/// Most tiles `pairs` pairs over `n_experts` experts can make.
+fn max_tiles(pairs: usize, n_experts: usize) -> usize {
+    pairs.div_ceil(MOE_BM) + n_experts
 }
 
 fn launch(n: u32, block: u32) -> LaunchConfig {
@@ -156,6 +171,7 @@ impl CudaExecutor {
             Some(x) => x,
             None => bail!("no MoE layer"),
         };
+        anyhow::ensure!(h % MOE_TILE == 0 && inter % MOE_TILE == 0, "moe_gemm_mxfp4 needs hidden and expert sizes in multiples of {MOE_TILE}");
         let max_blocks_per_seq = cfg.max_model_len.div_ceil(cfg.block_size) + 1;
         let s = Scratch {
             resid: stream.alloc_zeros(t * h)?,
@@ -172,6 +188,11 @@ impl CudaExecutor {
             gate_up: stream.alloc_zeros(t * top_k * 2 * inter)?,
             act: stream.alloc_zeros(t * top_k * inter)?,
             expert_out: stream.alloc_zeros(t * top_k * h)?,
+            sorted: stream.alloc_zeros(t * top_k)?,
+            tile_expert: stream.alloc_zeros(max_tiles(t * top_k, n_experts))?,
+            tile_start: stream.alloc_zeros(max_tiles(t * top_k, n_experts))?,
+            tile_len: stream.alloc_zeros(max_tiles(t * top_k, n_experts))?,
+            num_tiles: stream.alloc_zeros(1)?,
             token_ids: stream.alloc_zeros(t)?,
             positions: stream.alloc_zeros(t)?,
             slots: (0..groups.len()).map(|_| stream.alloc_zeros(t)).collect::<Result<_, _>>()?,
@@ -414,16 +435,26 @@ impl CudaExecutor {
         let mut b = st.launch_builder(self.pkg.get("topk_softmax")?);
         b.arg(&self.s.router).arg(&mut self.s.topk_idx).arg(&mut self.s.topk_w).arg(&e).arg(&k);
         unsafe { b.launch(launch(t as u32, 32)) }?;
-        let pairs = (t * *top_k) as u32;
-        let mut b = st.launch_builder(self.pkg.get("moe_gate_up_mxfp4")?);
-        b.arg(&self.s.normed).arg(&self.s.topk_idx).arg(gu_blocks).arg(gu_scales).arg(gu_bias).arg(&mut self.s.gate_up).arg(&h).arg(&i).arg(&k);
-        unsafe { b.launch(LaunchConfig { grid_dim: (pairs, (2 * *inter as u32).div_ceil(256), 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
+        let pairs = t * *top_k;
+        let tiles = max_tiles(pairs, *n_experts) as u32;
+        let (p, bm) = (pairs as i32, MOE_BM as i32);
+        let mut b = st.launch_builder(self.pkg.get("moe_align")?);
+        b.arg(&self.s.topk_idx).arg(&p).arg(&e).arg(&bm).arg(&mut self.s.sorted).arg(&mut self.s.tile_expert).arg(&mut self.s.tile_start).arg(&mut self.s.tile_len).arg(&mut self.s.num_tiles);
+        unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1024, 1, 1), shared_mem_bytes: 8 * *n_experts as u32 }) }?;
+        let gemm = |n: usize| LaunchConfig { grid_dim: (tiles, (n / MOE_TILE) as u32, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let gu_n = 2 * i;
+        let mut b = st.launch_builder(self.pkg.get("moe_gemm_mxfp4")?);
+        b.arg(&self.s.normed).arg(&k).arg(&self.s.sorted).arg(&self.s.tile_expert).arg(&self.s.tile_start).arg(&self.s.tile_len).arg(&self.s.num_tiles);
+        b.arg(gu_blocks).arg(gu_scales).arg(gu_bias).arg(&mut self.s.gate_up).arg(&gu_n).arg(&h);
+        unsafe { b.launch(gemm(2 * *inter)) }?;
         let mut b = st.launch_builder(self.pkg.get("clamped_swiglu")?);
         b.arg(&self.s.gate_up).arg(&mut self.s.act).arg(&i).arg(alpha).arg(limit);
-        unsafe { b.launch(launch(pairs, 256)) }?;
-        let mut b = st.launch_builder(self.pkg.get("moe_down_mxfp4")?);
-        b.arg(&self.s.act).arg(&self.s.topk_idx).arg(down_blocks).arg(down_scales).arg(down_bias).arg(&mut self.s.expert_out).arg(&h).arg(&i);
-        unsafe { b.launch(LaunchConfig { grid_dim: (pairs, (h as u32).div_ceil(256), 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }?;
+        unsafe { b.launch(launch(pairs as u32, 256)) }?;
+        let one = 1i32;
+        let mut b = st.launch_builder(self.pkg.get("moe_gemm_mxfp4")?);
+        b.arg(&self.s.act).arg(&one).arg(&self.s.sorted).arg(&self.s.tile_expert).arg(&self.s.tile_start).arg(&self.s.tile_len).arg(&self.s.num_tiles);
+        b.arg(down_blocks).arg(down_scales).arg(down_bias).arg(&mut self.s.expert_out).arg(&h).arg(&i);
+        unsafe { b.launch(gemm(h as usize)) }?;
         let mut b = st.launch_builder(self.pkg.get("moe_combine")?);
         b.arg(&self.s.expert_out).arg(&self.s.topk_w).arg(&mut self.s.delta).arg(&h).arg(&k);
         unsafe { b.launch(launch(t as u32, 256)) }?;
