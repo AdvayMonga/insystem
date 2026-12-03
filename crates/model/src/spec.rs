@@ -6,9 +6,25 @@ pub struct RopeSpec {
     /// Llama-3 style frequency scaling: (factor, low_freq_factor, high_freq_factor, original_max_pos).
     #[serde(default)]
     pub llama3_scaling: Option<(f32, f32, f32, f32)>,
+    /// YaRN frequency scaling (gpt-oss).
+    #[serde(default)]
+    pub yarn: Option<Yarn>,
     /// Rotary dimensions per head; `None` means the whole head.
     #[serde(default)]
     pub rotary_dim: Option<usize>,
+}
+
+/// YaRN: low frequencies are interpolated by `factor`, high ones kept, with a linear ramp between
+/// the dimensions that turn `beta_fast` and `beta_slow` times over `original_max_position`; cos
+/// and sin are scaled by `0.1 ln(factor) + 1`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Yarn {
+    pub factor: f32,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    pub original_max_position: f32,
+    /// Round the ramp's ends to whole dimensions.
+    pub truncate: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -25,6 +41,9 @@ pub struct AttnSpec {
     pub qk_norm: bool,
     #[serde(default)]
     pub sliding_window: Option<usize>,
+    /// A learned logit per head that joins every softmax's denominator (gpt-oss).
+    #[serde(default)]
+    pub sinks: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -32,8 +51,29 @@ pub struct AttnSpec {
 pub enum FfnSpec {
     /// SwiGLU: down(silu(gate(x)) * up(x)).
     Dense { intermediate: usize },
-    /// Top-k routed SwiGLU experts.
-    Moe { n_experts: usize, top_k: usize, intermediate: usize, norm_topk_prob: bool },
+    /// Top-k routed experts.
+    Moe { n_experts: usize, top_k: usize, intermediate: usize, routing: Routing, activation: Activation, router_bias: bool, expert_bias: bool },
+}
+
+/// How router logits become expert weights.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Routing {
+    /// Softmax over all experts, keep the top k, rescale those to sum to 1 if `normalize` (Qwen).
+    SoftmaxTopK { normalize: bool },
+    /// Keep the top k logits, softmax over them (gpt-oss).
+    TopKSoftmax,
+}
+
+/// An expert's gated activation of its fused gate/up projection.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Activation {
+    /// `silu(gate) * up`, gate in the first half of the projection, up in the second.
+    SiluMul,
+    /// `(clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g)` with `g = min(gate, limit)`;
+    /// gate and up alternate in the projection's outputs (gpt-oss).
+    ClampedSwiGlu { alpha: f32, limit: f32 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

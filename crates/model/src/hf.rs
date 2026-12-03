@@ -3,7 +3,7 @@
 use anyhow::{bail, Context};
 use serde_json::Value;
 
-use crate::spec::{AttnSpec, FfnSpec, LayerSpec, ModelSpec, RopeSpec};
+use crate::spec::{Activation, AttnSpec, FfnSpec, LayerSpec, ModelSpec, RopeSpec, Routing, Yarn};
 
 fn u(v: &Value, k: &str) -> anyhow::Result<usize> {
     v.get(k).and_then(Value::as_u64).map(|x| x as usize).with_context(|| format!("config.json: missing integer `{k}`"))
@@ -25,7 +25,8 @@ fn eos_ids(v: &Value) -> Vec<u32> {
     }
 }
 
-/// Builds a spec from a parsed `config.json`. Supported: Llama, Mistral, Qwen2, Qwen3, Qwen3-MoE.
+/// Builds a spec from a parsed `config.json`. Supported: Llama, Mistral, Qwen2, Qwen3, Qwen3-MoE,
+/// gpt-oss.
 pub fn spec_from_config(cfg: &Value) -> anyhow::Result<ModelSpec> {
     let arch = cfg
         .get("architectures")
@@ -44,6 +45,7 @@ pub fn spec_from_config(cfg: &Value) -> anyhow::Result<ModelSpec> {
         "LlamaForCausalLM" | "MistralForCausalLM" => (b(cfg, "attention_bias", false), false),
         "Qwen2ForCausalLM" => (true, false),
         "Qwen3ForCausalLM" | "Qwen3MoeForCausalLM" => (b(cfg, "attention_bias", false), true),
+        "GptOssForCausalLM" => (b(cfg, "attention_bias", false), false),
         other => bail!("unsupported architecture `{other}`; write a ModelSpec JSON for it"),
     };
 
@@ -77,11 +79,19 @@ pub fn spec_from_config(cfg: &Value) -> anyhow::Result<ModelSpec> {
     let llama3 = scaling.filter(|r| r.get("rope_type").and_then(Value::as_str) == Some("llama3")).map(|r| {
         (f(r, "factor", 8.0), f(r, "low_freq_factor", 1.0), f(r, "high_freq_factor", 4.0), f(r, "original_max_position_embeddings", 8192.0))
     });
+    let yarn = scaling.filter(|r| r.get("rope_type").and_then(Value::as_str) == Some("yarn")).map(|r| Yarn {
+        factor: f(r, "factor", 1.0),
+        beta_fast: f(r, "beta_fast", 32.0),
+        beta_slow: f(r, "beta_slow", 1.0),
+        original_max_position: f(r, "original_max_position_embeddings", 4096.0),
+        truncate: b(r, "truncate", true),
+    });
     if let Some(r) = scaling {
-        if !r.is_null() && llama3.is_none() {
+        if !r.is_null() && llama3.is_none() && yarn.is_none() {
             bail!("unsupported rope_scaling {r}");
         }
     }
+    let gpt_oss = arch == "GptOssForCausalLM";
 
     let mut layers = Vec::with_capacity(n_layers);
     for i in 0..n_layers {
@@ -97,10 +107,23 @@ pub fn spec_from_config(cfg: &Value) -> anyhow::Result<ModelSpec> {
                     n_experts: u(cfg, "num_experts").or_else(|_| u(cfg, "num_local_experts"))?,
                     top_k: u(cfg, "num_experts_per_tok")?,
                     intermediate: u(cfg, "moe_intermediate_size")?,
-                    norm_topk_prob: b(cfg, "norm_topk_prob", true),
+                    routing: Routing::SoftmaxTopK { normalize: b(cfg, "norm_topk_prob", true) },
+                    activation: Activation::SiluMul,
+                    router_bias: false,
+                    expert_bias: false,
                 }
             } else {
                 FfnSpec::Dense { intermediate: inter }
+            }
+        } else if gpt_oss {
+            FfnSpec::Moe {
+                n_experts: u(cfg, "num_local_experts")?,
+                top_k: u(cfg, "num_experts_per_tok")?,
+                intermediate: inter,
+                routing: Routing::TopKSoftmax,
+                activation: Activation::ClampedSwiGlu { alpha: f(cfg, "swiglu_alpha", 1.702), limit: f(cfg, "swiglu_limit", 7.0) },
+                router_bias: true,
+                expert_bias: true,
             }
         } else {
             FfnSpec::Dense { intermediate: inter }
@@ -111,9 +134,10 @@ pub fn spec_from_config(cfg: &Value) -> anyhow::Result<ModelSpec> {
                 n_kv_heads,
                 head_dim,
                 qkv_bias,
-                o_bias: false,
+                o_bias: gpt_oss && qkv_bias,
                 qk_norm,
                 sliding_window: if windowed[i] { sw } else { None },
+                sinks: gpt_oss,
             },
             ffn,
         });
@@ -125,7 +149,7 @@ pub fn spec_from_config(cfg: &Value) -> anyhow::Result<ModelSpec> {
         hidden,
         norm_eps: f(cfg, "rms_norm_eps", 1e-6),
         tie_embeddings: b(cfg, "tie_word_embeddings", false),
-        rope: RopeSpec { theta: rope_theta, llama3_scaling: llama3, rotary_dim: None },
+        rope: RopeSpec { theta: rope_theta, llama3_scaling: llama3, yarn, rotary_dim: None },
         max_position: cfg.get("max_position_embeddings").and_then(Value::as_u64).unwrap_or(4096) as usize,
         layers,
         eos_token_ids: eos_ids(cfg),
@@ -172,5 +196,32 @@ mod tests {
         assert!(s.layers[0].attn.qk_norm);
         let p = s.num_params();
         assert!(p > 1_700_000_000 && p < 1_750_000_000, "{p}");
+    }
+
+    #[test]
+    fn gpt_oss_config() {
+        let cfg: Value = serde_json::from_str(
+            r#"{"architectures":["GptOssForCausalLM"],"attention_bias":true,"head_dim":64,"hidden_size":2880,
+            "intermediate_size":2880,"layer_types":["sliding_attention","full_attention"],"num_attention_heads":64,
+            "num_experts_per_tok":4,"num_hidden_layers":2,"num_key_value_heads":8,"num_local_experts":128,
+            "rms_norm_eps":1e-05,"rope_scaling":{"beta_fast":32.0,"beta_slow":1.0,"factor":32.0,
+            "original_max_position_embeddings":4096,"rope_type":"yarn","truncate":false},"rope_theta":150000,
+            "sliding_window":128,"swiglu_limit":7.0,"tie_word_embeddings":false,"vocab_size":201088,"eos_token_id":200002}"#,
+        )
+        .unwrap();
+        let s = spec_from_config(&cfg).unwrap();
+        let (a0, a1) = (&s.layers[0].attn, &s.layers[1].attn);
+        assert_eq!((a0.sliding_window, a1.sliding_window), (Some(128), None));
+        assert!(a0.sinks && a0.qkv_bias && a0.o_bias && !a0.qk_norm);
+        assert_eq!(s.rope.yarn.unwrap().factor, 32.0);
+        assert!(!s.rope.yarn.unwrap().truncate);
+        match s.layers[0].ffn {
+            FfnSpec::Moe { n_experts, top_k, routing, activation, router_bias, expert_bias, .. } => {
+                assert_eq!((n_experts, top_k, routing), (128, 4, Routing::TopKSoftmax));
+                assert_eq!(activation, Activation::ClampedSwiGlu { alpha: 1.702, limit: 7.0 });
+                assert!(router_bias && expert_bias);
+            }
+            _ => panic!("expected MoE"),
+        }
     }
 }

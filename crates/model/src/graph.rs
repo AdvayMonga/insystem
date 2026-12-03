@@ -257,17 +257,17 @@ impl fmt::Display for Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{AttnSpec, LayerSpec, RopeSpec};
+    use crate::spec::{Activation, AttnSpec, LayerSpec, RopeSpec, Routing};
 
     fn spec(ffns: &[FfnSpec]) -> ModelSpec {
-        let attn = AttnSpec { n_heads: 4, n_kv_heads: 2, head_dim: 8, qkv_bias: false, o_bias: false, qk_norm: true, sliding_window: None };
+        let attn = AttnSpec { n_heads: 4, n_kv_heads: 2, head_dim: 8, qkv_bias: false, o_bias: false, qk_norm: true, sliding_window: None, sinks: false };
         ModelSpec {
             name: "t".into(),
             vocab_size: 32,
             hidden: 32,
             norm_eps: 1e-6,
             tie_embeddings: true,
-            rope: RopeSpec { theta: 1e4, llama3_scaling: None, rotary_dim: None },
+            rope: RopeSpec { theta: 1e4, llama3_scaling: None, yarn: None, rotary_dim: None },
             max_position: 64,
             layers: ffns.iter().map(|f| LayerSpec { attn: attn.clone(), ffn: f.clone() }).collect(),
             eos_token_ids: vec![],
@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn passes_reach_the_fused_program() {
         let dense = FfnSpec::Dense { intermediate: 64 };
-        let moe = FfnSpec::Moe { n_experts: 4, top_k: 2, intermediate: 16, norm_topk_prob: true };
+        let moe = FfnSpec::Moe { n_experts: 4, top_k: 2, intermediate: 16, routing: Routing::SoftmaxTopK { normalize: true }, activation: Activation::SiluMul, router_bias: false, expert_bias: false };
         let p = compile(&spec(&[dense, moe])).unwrap();
         let lin = |layer, lin, src, dst| Instr::Linear { layer, lin, src, dst };
         let attn = |layer| {

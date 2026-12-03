@@ -11,10 +11,9 @@ use insystem_kernels::attention::{AttnArgs, AttnSeq};
 use insystem_kernels::ops::{self, RopeTable};
 use insystem_kernels::par::{par_for, SendPtr};
 use insystem_kernels::{KernelSet, PackedWeight};
-use insystem_model::{FfnSpec, ModelSpec, WeightStore};
 
 use crate::profile::Profile;
-use insystem_model::{compile, Buf, Instr, Lin, Program};
+use insystem_model::{compile, Activation, Buf, FfnSpec, Instr, Lin, ModelSpec, Program, Routing, WeightStore};
 use crate::sampler::sample;
 use crate::weights::{FfnW, ModelWeights};
 
@@ -125,6 +124,7 @@ impl CpuExecutor {
     }
 
     pub fn from_parts(spec: ModelSpec, store: WeightStore, cfg: ExecutorConfig) -> anyhow::Result<Self> {
+        supported_on_cpu(&spec)?;
         let kernels = KernelSet::by_names(&cfg.matmul, &cfg.attention).map_err(anyhow::Error::msg)?;
         let weights = ModelWeights::load(&store, &spec, kernels.matmul).context("loading weights")?;
         let probe_blocks = PROBE_TOKENS.div_ceil(cfg.block_size);
@@ -293,7 +293,7 @@ impl CpuExecutor {
 
     fn moe(&mut self, layer: usize, t: usize) {
         let h = self.spec.hidden;
-        let FfnSpec::Moe { n_experts, top_k, intermediate, norm_topk_prob } = self.spec.layers[layer].ffn else { unreachable!() };
+        let FfnSpec::Moe { n_experts, top_k, intermediate, routing: Routing::SoftmaxTopK { normalize: norm_topk_prob }, .. } = self.spec.layers[layer].ffn else { unreachable!() };
         let FfnW::Moe { router, experts } = &self.weights.layers[layer].ffn else { unreachable!() };
         let mm = self.kernels.matmul.run;
         let normed = &self.bufs.normed[..t * h];
@@ -520,4 +520,21 @@ pub fn kv_groups(spec: &ModelSpec, cfg: &ExecutorConfig, probe_blocks: usize) ->
         .map(|l| (l.attn.sliding_window.map_or(KvKind::Full, KvKind::Window), 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim))
         .collect();
     insystem_core::kvcache::plan_groups(&layers, &KvBudget { bytes: cfg.kv_cache_bytes, block_size: cfg.block_size, max_num_seqs: cfg.max_num_seqs, max_num_batched_tokens: cfg.max_num_batched_tokens, probe_blocks })
+}
+
+/// The CPU executor implements Llama-family attention and SwiGLU experts with softmax-then-top-k
+/// routing; it refuses specs that need more.
+fn supported_on_cpu(spec: &ModelSpec) -> anyhow::Result<()> {
+    anyhow::ensure!(spec.rope.yarn.is_none(), "{}: YaRN RoPE is not implemented on the CPU executor", spec.name);
+    for (i, l) in spec.layers.iter().enumerate() {
+        anyhow::ensure!(!l.attn.sinks && !l.attn.o_bias, "{} layer {i}: attention sinks and output bias are not implemented on the CPU executor", spec.name);
+        if let FfnSpec::Moe { routing, activation, router_bias, expert_bias, .. } = l.ffn {
+            anyhow::ensure!(
+                matches!(routing, Routing::SoftmaxTopK { .. }) && activation == Activation::SiluMul && !router_bias && !expert_bias,
+                "{} layer {i}: this MoE variant is not implemented on the CPU executor",
+                spec.name
+            );
+        }
+    }
+    Ok(())
 }
