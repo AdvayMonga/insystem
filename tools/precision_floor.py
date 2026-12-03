@@ -29,7 +29,7 @@ def main():
         from transformers import Mxfp4Config
         kw["quantization_config"] = Mxfp4Config(dequantize=True)
     model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16, attn_implementation="eager", device_map=a.device, **kw).eval()
-    worst, diffs = 0.0, []
+    diffs = []
     with torch.no_grad():
         for p, o in zip(ref["prompts"], ref["outputs"]):
             ids = torch.tensor([p + o["tokens"]], device=a.device)
