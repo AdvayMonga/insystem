@@ -134,3 +134,13 @@ One failure loses a handful of live contexts, recomputed once: invisible against
 Without a store the curve collapses past 8 sessions (hit rate 69% → 12%); with it, throughput keeps rising to ~29K at 16 sessions. Past 24 sessions the 4M-token store is full and hit rate falls.
 
 With a 16M-token store the hit rate holds at 96% at 24 and 32 sessions (27.8K and 26.9K tok/s, 50 tok/s per user): past ~16 sessions the GPU is saturated, so the next limit is step time (decode reading long contexts), not memory.
+
+## AgentX on one H200 (real runs)
+
+AIPerf's AgentX MVP scenario (`bench/agentx.sh`): gpt-oss-120b, the `semianalysis_cc_traces_weka_062126` corpus filtered to 131,072-token contexts, 900 s per point, seed 20260707, Nebius H200. All runs stamped valid by AIPerf.
+
+| engine | concurrency | total tok/s | output tok/s per user (p50) | TTFT p50 / p90 | requests in flight (mean) |
+|---|---|---|---|---|---|
+| vLLM 0.34.0 | 8 | 13.6K | 193 | 0.31 / 1.76 s | 0.85 |
+| vLLM 0.34.0 | 16 | 19.2K | 136 | 0.35 / 2.46 s | 2.2 |
+| vLLM 0.34.0 | 32 | 37.0K | 35 | 0.39 / 2.56 s | 12.5 |
