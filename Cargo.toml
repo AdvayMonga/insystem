@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kvkey", "crates/core", "crates/model", "crates/kernels", "crates/gpu", "crates/runtime", "crates/server"]
+members = ["crates/kvkey", "crates/core", "crates/model", "crates/kernels", "crates/gpu", "crates/cuda", "crates/runtime", "crates/server"]
 
 [workspace.package]
 edition = "2021"

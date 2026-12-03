@@ -1,0 +1,70 @@
+//! The executor a command runs on: the CPU or one CUDA GPU.
+
+use insystem_core::{CacheSpec, Executor, StepDelta, StepResult};
+use insystem_cuda::CudaExecutor;
+use insystem_kernels::KernelSet;
+use insystem_model::ModelSpec;
+use insystem_runtime::profile::Profile;
+use insystem_runtime::CpuExecutor;
+use serde_json::{json, Value};
+
+pub enum Device {
+    Cpu(CpuExecutor),
+    Cuda(CudaExecutor),
+}
+
+impl Device {
+    pub fn spec(&self) -> &ModelSpec {
+        match self {
+            Device::Cpu(e) => &e.spec,
+            Device::Cuda(e) => &e.spec,
+        }
+    }
+
+    /// The kernels in use, for reports.
+    pub fn kernels(&self) -> Value {
+        match self {
+            Device::Cpu(e) => json!({"matmul": e.kernels.matmul.name, "attention": e.kernels.attention.name}),
+            Device::Cuda(_) => json!("cuda: cuBLAS and the kernel package"),
+        }
+    }
+
+    /// Per-op timings, kept by the CPU executor when asked.
+    pub fn profile(&mut self) -> Option<&mut Profile> {
+        match self {
+            Device::Cpu(e) => e.profile.as_mut(),
+            Device::Cuda(_) => None,
+        }
+    }
+
+    /// Switches kernels on the live engine, checked on a probe batch (CPU executor).
+    pub fn swap_kernels(&mut self, ks: KernelSet, tol: f32) -> anyhow::Result<f32> {
+        match self {
+            Device::Cpu(e) => e.swap_kernels(ks, tol),
+            Device::Cuda(_) => anyhow::bail!("live kernel swaps are not implemented on the CUDA executor"),
+        }
+    }
+}
+
+impl Executor for Device {
+    fn cache_spec(&self) -> CacheSpec {
+        match self {
+            Device::Cpu(e) => e.cache_spec(),
+            Device::Cuda(e) => e.cache_spec(),
+        }
+    }
+
+    fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()> {
+        match self {
+            Device::Cpu(e) => e.submit(delta),
+            Device::Cuda(e) => e.submit(delta),
+        }
+    }
+
+    fn wait(&mut self) -> anyhow::Result<StepResult> {
+        match self {
+            Device::Cpu(e) => e.wait(),
+            Device::Cuda(e) => e.wait(),
+        }
+    }
+}

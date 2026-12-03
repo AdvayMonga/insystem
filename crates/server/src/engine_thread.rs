@@ -5,7 +5,7 @@ use std::sync::mpsc;
 
 use insystem_core::{Engine, KvEvent, Request, RequestId, RequestOutput};
 use insystem_kernels::KernelSet;
-use insystem_runtime::CpuExecutor;
+use crate::device::Device;
 use tokio::sync::{mpsc as amp, oneshot};
 
 pub enum Cmd {
@@ -46,7 +46,7 @@ impl EventLog {
     }
 }
 
-pub fn spawn(mut engine: Engine<CpuExecutor>) -> mpsc::Sender<Cmd> {
+pub fn spawn(mut engine: Engine<Device>) -> mpsc::Sender<Cmd> {
     let (tx, rx) = mpsc::channel::<Cmd>();
     std::thread::Builder::new()
         .name("engine".into())
@@ -116,8 +116,8 @@ pub fn spawn(mut engine: Engine<CpuExecutor>) -> mpsc::Sender<Cmd> {
                                 "kv_cached_blocks": engine.sched.kv.num_cached(),
                                 "kv_store_entries": engine.sched.store.lock().map(|s| s.len()).unwrap_or(0),
                                 "inflight_steps": engine.sched.num_inflight(),
-                                "kernels": {"matmul": engine.exec.kernels.matmul.name, "attention": engine.exec.kernels.attention.name},
-                                "profile": engine.exec.profile.as_ref().map(|p| p.to_json()),
+                                "kernels": engine.exec.kernels(),
+                                "profile": engine.exec.profile().map(|p| p.to_json()),
                             }));
                         }
                     }

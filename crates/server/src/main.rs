@@ -1,5 +1,6 @@
 mod bench;
 mod check;
+mod device;
 mod engine_thread;
 mod http;
 mod kbench;
@@ -11,6 +12,8 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use insystem_core::{Engine, EngineConfig};
+use device::Device;
+use insystem_cuda::{CudaConfig, CudaExecutor};
 use insystem_runtime::{CpuExecutor, ExecutorConfig};
 
 #[derive(Parser)]
@@ -104,40 +107,62 @@ pub struct EngineArgs {
     /// Output tokens each request is promised KV room for when admitted.
     #[arg(long, default_value_t = 512)]
     pub decode_reserve_tokens: usize,
+    /// Run on the CPU, or on CUDA device 0 with the kernel package at `--kernels`.
+    #[arg(long, value_enum, default_value_t = DeviceKind::Cpu)]
+    pub device: DeviceKind,
+    /// Kernel package directory (built by tools/build-kernels.sh) for `--device cuda`.
+    #[arg(long)]
+    pub kernels: Option<PathBuf>,
 }
 
-pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<CpuExecutor>> {
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum DeviceKind {
+    Cpu,
+    Cuda,
+}
+
+pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
     if a.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global();
         insystem_kernels::par::set_threads(a.threads);
     }
     let t0 = std::time::Instant::now();
-    let exec = CpuExecutor::load(
-        &a.model,
-        ExecutorConfig {
-            kv_cache_bytes: (a.kv_cache_gb * (1u64 << 30) as f64) as usize,
-            kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
-            block_size: a.block_size,
-            max_num_batched_tokens: a.max_num_batched_tokens,
-            max_num_seqs: a.max_num_seqs,
-            max_model_len: a.max_model_len,
-            matmul: a.matmul.clone(),
-            attention: a.attention.clone(),
-            profile: a.profile,
-        },
-    )?;
+    let kv_cache_bytes = (a.kv_cache_gb * (1u64 << 30) as f64) as usize;
+    let exec = match a.device {
+        DeviceKind::Cpu => Device::Cpu(CpuExecutor::load(
+            &a.model,
+            ExecutorConfig {
+                kv_cache_bytes,
+                kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
+                block_size: a.block_size,
+                max_num_batched_tokens: a.max_num_batched_tokens,
+                max_num_seqs: a.max_num_seqs,
+                max_model_len: a.max_model_len,
+                matmul: a.matmul.clone(),
+                attention: a.attention.clone(),
+                profile: a.profile,
+            },
+        )?),
+        DeviceKind::Cuda => {
+            let kernels = a.kernels.clone().ok_or_else(|| anyhow::anyhow!("--device cuda needs --kernels DIR"))?;
+            Device::Cuda(CudaExecutor::load(
+                &a.model,
+                CudaConfig { kernels, kv_cache_bytes, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs, max_model_len: a.max_model_len },
+            )?)
+        }
+    };
+    let spec = exec.spec();
     eprintln!(
-        "loaded {} ({:.2}B params, {} layers) in {:.1}s; kernels matmul={} attention={}; KV groups {:?}, {} tokens per block",
-        exec.spec.name,
-        exec.spec.num_params() as f64 / 1e9,
-        exec.spec.layers.len(),
+        "loaded {} ({:.2}B params, {} layers) in {:.1}s; kernels {}; KV groups {:?}, {} tokens per block",
+        spec.name,
+        spec.num_params() as f64 / 1e9,
+        spec.layers.len(),
         t0.elapsed().as_secs_f64(),
-        exec.kernels.matmul.name,
-        exec.kernels.attention.name,
+        exec.kernels(),
         insystem_core::Executor::cache_spec(&exec).groups.iter().map(|g| (g.kind, g.num_blocks)).collect::<Vec<_>>(),
         a.block_size
     );
-    let eos = exec.spec.eos_token_ids.clone();
+    let eos = exec.spec().eos_token_ids.clone();
     Engine::new(
         EngineConfig {
             max_num_seqs: a.max_num_seqs,

@@ -15,6 +15,7 @@ insystem-kvkey.workspace = true
 insystem-model.workspace = true
 insystem-kernels.workspace = true
 insystem-runtime.workspace = true
+insystem-cuda = { path = "../cuda" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -46,7 +46,7 @@ impl Lcg {
 
 pub fn run(a: BenchArgs) -> anyhow::Result<()> {
     let mut eng = build_engine(&a.engine)?;
-    let vocab = eng.exec.spec.vocab_size.min(150_000) as u64;
+    let vocab = eng.exec.spec().vocab_size.min(150_000) as u64;
     let mut rng = Lcg(a.seed + 1);
     let lo = |n: usize| ((n as f64 * a.range_ratio).round() as usize).max(1).min(n);
     let prefix: Vec<u32> = (0..a.prefix_len).map(|_| (rng.next() % vocab) as u32).collect();
@@ -66,7 +66,7 @@ pub fn run(a: BenchArgs) -> anyhow::Result<()> {
         eng.step()?;
     }
     eng.stats = Default::default();
-    if let Some(p) = eng.exec.profile.as_mut() {
+    if let Some(p) = eng.exec.profile() {
         *p = Default::default();
     }
     eng.sched.kv.reset_prefix_cache();
@@ -89,12 +89,12 @@ pub fn run(a: BenchArgs) -> anyhow::Result<()> {
     let el = t0.elapsed().as_secs_f64();
     let st = &eng.stats;
     let res = json!({
-        "model": eng.exec.spec.name,
+        "model": eng.exec.spec().name,
         "num_prompts": a.num_prompts,
         "input_len": a.input_len, "output_len": a.output_len, "range_ratio": a.range_ratio, "prefix_len": a.prefix_len,
         "max_num_seqs": a.engine.max_num_seqs, "max_num_batched_tokens": a.engine.max_num_batched_tokens,
         "threads": insystem_kernels::par::num_threads(),
-        "kernels": {"matmul": eng.exec.kernels.matmul.name, "attention": eng.exec.kernels.attention.name},
+        "kernels": eng.exec.kernels(),
         "elapsed_s": el,
         "input_tokens": n_in, "output_tokens": n_out,
         "total_tok_s": (n_in + n_out) as f64 / el,
@@ -108,13 +108,13 @@ pub fn run(a: BenchArgs) -> anyhow::Result<()> {
         "exec_s": st.exec_time.as_secs_f64(), "sched_s": st.sched_time.as_secs_f64(),
         "preemptions": eng.sched.num_preemptions,
         "spec_proposed": eng.sched.spec_proposed, "spec_accepted": eng.sched.spec_accepted,
-        "profile": eng.exec.profile.as_ref().map(|p| p.to_json()),
+        "profile": eng.exec.profile().map(|p| p.to_json()),
     });
     eprintln!(
         "{} prompts: {:.1}s, total {:.1} tok/s, output {:.1} tok/s, {:.1} tokens/step, {} preemptions",
         a.num_prompts, el, res["total_tok_s"].as_f64().unwrap(), res["output_tok_s"].as_f64().unwrap(), res["mean_tokens_per_step"].as_f64().unwrap(), eng.sched.num_preemptions
     );
-    if let Some(p) = &eng.exec.profile {
+    if let Some(p) = eng.exec.profile() {
         eprint!("{}", p.report());
     }
     println!("{res}");

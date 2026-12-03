@@ -1,0 +1,12 @@
+[package]
+name = "insystem-cuda"
+description = "The CUDA executor: the model program on one GPU, with kernels from a kernel package."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+insystem-core.workspace = true
+insystem-model.workspace = true
+insystem-gpu = { path = "../gpu" }

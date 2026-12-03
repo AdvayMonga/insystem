@@ -806,6 +806,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "insystem-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "insystem-core",
+ "insystem-gpu",
+ "insystem-model",
+]
+
+[[package]]
 name = "insystem-gpu"
 version = "0.1.0"
 dependencies = [
@@ -864,6 +874,7 @@ dependencies = [
  "clap",
  "futures-util",
  "insystem-core",
+ "insystem-cuda",
  "insystem-kernels",
  "insystem-kvkey",
  "insystem-model",
