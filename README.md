@@ -9,7 +9,8 @@ An LLM inference engine, written from scratch in Rust.
 - **Router interface on each engine:** `GET /kv/events` (vLLM-shaped prefix events), `GET /kv/info` (hash root, block size), `/metrics` (load).
 - **Trace replay:** `insystem replay` runs AgentX traces through the real scheduler and KV cache on simulated GPUs, one or many behind a simulated router.
 - **Forward pass generated from a model spec:** Hugging Face configs (Llama, Mistral, Qwen2, Qwen3, Qwen3-MoE) or a hand-written `insystem.json` build a graph of unfused ops; fusion passes rewrite it and it lowers to an inspectable, per-op-profiled program.
-- **Kernel registry with live swapping:** kernels are named variants. `POST /admin/kernels` repacks the weights, checks the new kernels against the current ones on a probe batch, and keeps them only if they match.
+- **GPU executor:** `--device cuda --kernels DIR` runs gpt-oss-style models (sinks, sliding windows, YaRN, MXFP4 experts) on one NVIDIA GPU with cuBLAS and a kernel package built offline by `tools/build-kernels.sh` (`kernels/cuda`).
+- **Kernel registry with live swapping (CPU):** kernels are named variants. `POST /admin/kernels` repacks the weights, checks the new kernels against the current ones on a probe batch, and keeps them only if they match.
 - **OpenAI-compatible server:** completions and chat, streaming, token-id prompts, `ignore_eos`, `/metrics`.
 - **N-gram speculative decoding:** `--num-speculative-tokens K`, greedy requests, output unchanged.
 - **Measurement built in:** `insystem bench` (offline throughput), `bench/serve_bench.py` (InferenceX fixed-length sweep and an AgentX-like multi-turn load against any OpenAI server), `insystem check` (greedy equivalence against transformers fp32, `--repeat` to rerun through the prefix cache and store).

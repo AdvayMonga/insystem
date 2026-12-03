@@ -358,3 +358,15 @@ The cost is writing the host-side preparation each kernel family needs (what PyT
 libraries ship in Python) and keeping it current; most of the industry runs PyTorch executors
 for that reason. With the same kernels the speed difference is the CPU time per step that
 async scheduling and CUDA graphs do not hide: a modest edge, not the reason for the choice.
+
+**D39. The CUDA executor interprets the same Program as the CPU executor; it starts from plain
+reference kernels and cuBLAS, and keeps f32 everywhere but weights, the KV cache and matmul
+inputs.** One program for every executor keeps a new model a new graph builder (D32), not a new
+forward pass per device. Each op gets a deliberately simple kernel first (one block per token
+and head for attention, one thread per output for MXFP4 experts): it is the correctness
+reference the equivalence check holds against transformers, and the baseline every tuned,
+adopted or generated kernel in a package must match and beat. Dense bf16 matmuls use cuBLAS from
+the start, since it is already near the hardware's peak. The residual stream, projection outputs,
+routing and softmax stay f32 at a negligible cost in memory, so differences from the fp32
+reference come from bf16 weights and KV alone. The block store is host memory behind the GPU's
+KV cache, with the same saves, loads and evictions as the CPU executor's.
