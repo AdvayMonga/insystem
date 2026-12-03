@@ -14,6 +14,8 @@ pub enum DType {
     BF16,
     F16,
     F32,
+    /// Raw bytes, such as packed MXFP4 blocks and their scales.
+    U8,
 }
 
 impl DType {
@@ -22,11 +24,13 @@ impl DType {
             "BF16" => DType::BF16,
             "F16" => DType::F16,
             "F32" => DType::F32,
+            "U8" => DType::U8,
             other => bail!("unsupported tensor dtype {other}"),
         })
     }
     pub fn size(&self) -> usize {
         match self {
+            DType::U8 => 1,
             DType::BF16 | DType::F16 => 2,
             DType::F32 => 4,
         }
@@ -161,6 +165,7 @@ impl WeightStore {
             DType::BF16 => t.bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(),
             DType::F16 => t.bytes.chunks_exact(2).map(|c| f32_to_bf16(f16_to_f32(u16::from_le_bytes([c[0], c[1]])))).collect(),
             DType::F32 => t.bytes.chunks_exact(4).map(|c| f32_to_bf16(f32::from_le_bytes(c.try_into().unwrap()))).collect(),
+            DType::U8 => bail!("weight `{name}` is raw bytes, not a float tensor"),
         };
         Ok((v, t.shape))
     }
@@ -172,6 +177,7 @@ impl WeightStore {
             DType::BF16 => t.bytes.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
             DType::F16 => t.bytes.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
             DType::F32 => t.bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+            DType::U8 => bail!("weight `{name}` is raw bytes, not a float tensor"),
         };
         Ok((v, t.shape))
     }
