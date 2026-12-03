@@ -31,15 +31,15 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16, attn_implementation="eager", device_map=a.device, **kw).eval()
     diffs = []
     with torch.no_grad():
-        for p, o in zip(ref["prompts"], ref["outputs"]):
+        for i, (p, o) in enumerate(zip(ref["prompts"], ref["outputs"])):
             ids = torch.tensor([p + o["tokens"]], device=a.device)
             lp = torch.log_softmax(model(ids).logits[0].float(), dim=-1)
             for j, (t, want) in enumerate(zip(o["tokens"], o["logprobs"])):
-                diffs.append(abs(float(lp[len(p) - 1 + j, t]) - want))
-    worst = max(diffs)
+                diffs.append((abs(float(lp[len(p) - 1 + j, t]) - want), i, j))
+    worst, i, j = max(diffs)
     ref["bf16_floor"] = worst
     json.dump(ref, open(a.reference, "w"))
-    print(json.dumps({"bf16_floor": worst, "bf16_mean": sum(diffs) / len(diffs)}))
+    print(json.dumps({"bf16_floor": worst, "prompt": i, "token": j, "bf16_mean": sum(d for d, _, _ in diffs) / len(diffs)}))
 
 
 if __name__ == "__main__":
