@@ -339,3 +339,22 @@ engines to even the load cost more hit rate than it bought (95.5% to 88–94%, t
 down 5–12%, p90 time to first token no better). A shared store halved the cost of moving but did
 not make it worth doing. The shared store stays possible (D36) for when failures, scale-in or
 long-lived imbalance are frequent enough to measure.
+
+## GPU execution
+
+**D38. The GPU executor is native Rust and runs kernels from kernel packages; Python is only in
+the offline toolchain.** A kernel package holds compiled kernels (cubin) and a manifest (op,
+GPU architecture, shape range, arguments); kernels are written, generated, adopted (FlashInfer
+through its C ABI, Triton compiled ahead of time, cuBLAS) and tuned offline, then loaded by name.
+Chosen over a PyTorch executor process behind the Rust core:
+- Per-customer kernel packages: generated and tuned kernels ship as artifacts, with no Python
+  stack in production.
+- One language across core, executor and router: no process hop or serialization in between.
+- Full control of memory, graphs and step preparation, so the optimization loop can tune
+  anything, not just what a library exposes.
+- Lean, reproducible deployments: no PyTorch/CUDA version juggling per customer, and no
+  compiling kernels at startup.
+The cost is writing the host-side preparation each kernel family needs (what PyTorch-based
+libraries ship in Python) and keeping it current; most of the industry runs PyTorch executors
+for that reason. With the same kernels the speed difference is the CPU time per step that
+async scheduling and CUDA graphs do not hide: a modest edge, not the reason for the choice.
