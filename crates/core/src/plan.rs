@@ -32,6 +32,8 @@ pub struct SeqSlice {
     /// draft tokens are being verified).
     pub sample: Option<SamplerSpec>,
     pub n_sample: u32,
+    /// Tokens the sample may take, when a grammar limits them (see [`crate::Grammar::allowed`]).
+    pub mask: Option<Vec<u32>>,
 }
 
 #[derive(Clone, Debug, Default)]

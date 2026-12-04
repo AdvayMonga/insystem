@@ -62,6 +62,9 @@ struct Scratch {
     sample_rows: CudaSlice<i32>,
     temperature: CudaSlice<f32>,
     seeds: CudaSlice<u64>,
+    /// Per sampled row: whether `allow` limits it, and its bitmask of allowed tokens.
+    masked: CudaSlice<i32>,
+    allow: CudaSlice<u32>,
     tokens_out: CudaSlice<i32>,
     logprobs_out: CudaSlice<f32>,
 }
@@ -176,6 +179,8 @@ impl CudaExecutor {
             sample_rows: stream.alloc_zeros(max_sampled)?,
             temperature: stream.alloc_zeros(max_sampled)?,
             seeds: stream.alloc_zeros(max_sampled)?,
+            masked: stream.alloc_zeros(max_sampled)?,
+            allow: stream.alloc_zeros(max_sampled * spec.vocab_size.div_ceil(32))?,
             tokens_out: stream.alloc_zeros(max_sampled)?,
             logprobs_out: stream.alloc_zeros(max_sampled)?,
         };
@@ -240,7 +245,7 @@ impl CudaExecutor {
             if let Some(sp) = q.sample {
                 ensure!(sp.top_k == 0 && sp.top_p >= 1.0, "top-k and top-p sampling are not implemented on the CUDA executor");
                 for r in 0..q.n_sample {
-                    sampled.push(((q.q_start + q.q_len - q.n_sample + r) as usize, sp.temperature, sp.rng_seed));
+                    sampled.push(((q.q_start + q.q_len - q.n_sample + r) as usize, sp.temperature, sp.rng_seed, q.mask.as_deref()));
                 }
             }
         }
@@ -251,8 +256,19 @@ impl CudaExecutor {
             st.memcpy_htod(&sampled.iter().map(|s| s.0 as i32).collect::<Vec<_>>(), &mut self.s.sample_rows.slice_mut(0..m))?;
             st.memcpy_htod(&sampled.iter().map(|s| s.1).collect::<Vec<_>>(), &mut self.s.temperature.slice_mut(0..m))?;
             st.memcpy_htod(&sampled.iter().map(|s| s.2).collect::<Vec<_>>(), &mut self.s.seeds.slice_mut(0..m))?;
+            st.memcpy_htod(&sampled.iter().map(|s| s.3.is_some() as i32).collect::<Vec<_>>(), &mut self.s.masked.slice_mut(0..m))?;
+            if sampled.iter().any(|s| s.3.is_some()) {
+                let words = self.spec.vocab_size.div_ceil(32);
+                let mut bits = vec![0u32; m * words];
+                for (r, s) in sampled.iter().enumerate() {
+                    let a = s.3.unwrap_or_default();
+                    let n = a.len().min(words);
+                    bits[r * words..r * words + n].copy_from_slice(&a[..n]);
+                }
+                st.memcpy_htod(&bits, &mut self.s.allow.slice_mut(0..m * words))?;
+            }
         }
-        Ok(sampled)
+        Ok(sampled.into_iter().map(|s| (s.0, s.1, s.2)).collect())
     }
 
     fn forward(&mut self, plan: &BatchPlan) -> anyhow::Result<Vec<Sampled>> {
@@ -389,8 +405,9 @@ impl CudaExecutor {
                     return Ok(());
                 }
                 let v = self.spec.vocab_size as i32;
+                let words = self.spec.vocab_size.div_ceil(32) as i32;
                 let mut b = st.launch_builder(self.pkg.get("sample_rows")?);
-                b.arg(&self.s.logits).arg(&self.s.temperature).arg(&self.s.seeds).arg(&mut self.s.tokens_out).arg(&mut self.s.logprobs_out).arg(&v);
+                b.arg(&self.s.logits).arg(&self.s.temperature).arg(&self.s.seeds).arg(&self.s.masked).arg(&self.s.allow).arg(&words).arg(&mut self.s.tokens_out).arg(&mut self.s.logprobs_out).arg(&v);
                 unsafe { b.launch(launch(ns as u32, 1024)) }?;
             }
         }

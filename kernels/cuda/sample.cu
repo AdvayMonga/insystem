@@ -10,19 +10,22 @@ __device__ __forceinline__ float uniform01(unsigned long long seed, unsigned lon
 }
 
 // Greedy when temperature <= 0; otherwise an exact draw at that temperature (Gumbel-max with a
-// stream fixed by the row's seed). Grid: rows; block: 1024.
-extern "C" __global__ void sample_rows(const float* logits, const float* temperature, const unsigned long long* seeds, int* tokens, float* logprobs, int vocab) {
+// stream fixed by the row's seed). A row with masked[row] set draws only tokens whose bit is set
+// in its `words`-word row of `allow`. Grid: rows; block: 1024.
+extern "C" __global__ void sample_rows(const float* logits, const float* temperature, const unsigned long long* seeds, const int* masked, const unsigned* allow, int words, int* tokens, float* logprobs, int vocab) {
     __shared__ float s32[32];
     __shared__ float best_v[1024];
     __shared__ int best_i[1024];
     const float* l = logits + (size_t)blockIdx.x * vocab;
     float t = temperature[blockIdx.x];
     unsigned long long seed = seeds[blockIdx.x];
+    const unsigned* a = masked[blockIdx.x] ? allow + (size_t)blockIdx.x * words : nullptr;
     float m = -INFINITY, bv = -INFINITY;
     int bi = 0;
     for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
         m = fmaxf(m, l[i]);
         float score = t > 0.f ? l[i] / t - __logf(-__logf(uniform01(seed, i))) : l[i];
+        if (a && !((a[i >> 5] >> (i & 31)) & 1u)) score = -INFINITY;
         if (score > bv) { bv = score; bi = i; }
     }
     m = block_max(m, s32);

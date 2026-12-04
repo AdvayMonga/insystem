@@ -53,6 +53,9 @@ pub struct SeqStep {
     pub max_drafts: u32,
     /// Blocks appended to each of the sequence's block tables before this step runs.
     pub new_blocks: Tables,
+    /// For a step that samples under a grammar: the tokens it may sample (see
+    /// [`crate::Grammar::allowed`]).
+    pub mask: Option<Vec<u32>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -30,6 +30,43 @@ pub struct Request {
     pub params: SamplingParams,
     /// Prefix-cache namespace: requests share cached blocks only with requests of the same salt.
     pub cache_salt: Option<String>,
+    /// A grammar the output must follow.
+    pub constraint: Option<Constraint>,
+}
+
+/// A grammar over a request's output tokens, such as a JSON schema, kept by whatever engine
+/// checks it.
+pub trait Grammar: Send {
+    /// The tokens the next sample may take, as a bitset over the vocabulary (token `t` is bit
+    /// `t % 32` of word `t / 32`). A grammar that has failed allows only end-of-sequence tokens.
+    fn allowed(&mut self) -> Vec<u32>;
+    /// Records a sampled token; true once the output is complete.
+    fn accept(&mut self, token: u32) -> bool;
+}
+
+/// A request's grammar. The scheduler asks it for each sample's allowed tokens and feeds it
+/// each sampled token.
+#[derive(Clone)]
+pub struct Constraint(pub std::sync::Arc<std::sync::Mutex<dyn Grammar>>);
+
+impl Constraint {
+    pub fn new(g: impl Grammar + 'static) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(g)))
+    }
+
+    pub fn allowed(&self) -> Vec<u32> {
+        self.0.lock().expect("grammar lock").allowed()
+    }
+
+    pub fn accept(&self, token: u32) -> bool {
+        self.0.lock().expect("grammar lock").accept(token)
+    }
+}
+
+impl std::fmt::Debug for Constraint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Constraint")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

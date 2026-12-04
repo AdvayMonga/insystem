@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 use insystem_kvkey::BlockHash;
 
 use crate::kvcache::{KvCache, Tables};
-use crate::request::{FinishReason, Request, RequestId, RequestOutput, SamplingParams};
+use crate::request::{Constraint, FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 use crate::step::{Load, NewSeq, Sampling, SeqStep, StepDelta, StepResult};
 use crate::store::{BlockCopy, KvEvent, Medium, StoreHandle};
 
@@ -68,6 +68,7 @@ struct Seq {
     reported_cached: bool,
     /// Prefix hits may load from the block store (cleared after a failed load).
     use_store: bool,
+    constraint: Option<Constraint>,
 }
 
 impl Seq {
@@ -182,6 +183,7 @@ impl Scheduler {
             hashes: Vec::new(),
             prefix_hashes: Vec::new(),
             params: req.params,
+            constraint: req.constraint,
             sampling,
             known_to_executor: false,
             num_cached_tokens: 0,
@@ -350,12 +352,13 @@ impl Scheduler {
             // will sample.
             let (n, max_drafts) = if known_left > 1 {
                 (known_left.min(budget), 0)
-            } else if (known_left == 1 || s.num_scheduled < s.tokens.len() + s.inflight_samples)
+            } else if (known_left == 1 || (s.num_scheduled < s.tokens.len() + s.inflight_samples && s.constraint.is_none()))
                 && s.min_generated() < s.params.max_tokens as usize
                 && s.max_len() < self.cfg.max_model_len
             {
                 let room = (s.params.max_tokens as usize - s.min_generated() - 1).min(self.cfg.max_model_len - s.max_len() - 1);
-                let k = if s.params.temperature <= 0.0 { self.cfg.num_speculative_tokens.min(room).min(budget - 1) } else { 0 };
+                // A grammar's next mask needs the sampled token, so constrained sequences take no drafts.
+                let k = if s.params.temperature <= 0.0 && s.constraint.is_none() { self.cfg.num_speculative_tokens.min(room).min(budget - 1) } else { 0 };
                 (1, k)
             } else {
                 // Waiting for an in-flight step, or it finishes when its results return.
@@ -392,7 +395,8 @@ impl Scheduler {
             s.num_scheduled += n;
             s.inflight_samples += samples as usize;
             s.inflight_drafts += max_drafts;
-            steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: max_drafts as u32, new_blocks });
+            let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
+            steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: max_drafts as u32, new_blocks, mask });
             record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts, samples });
             budget -= n + max_drafts;
             i += 1;
@@ -472,7 +476,8 @@ impl Scheduler {
             let samples = s.num_scheduled == s.tokens.len();
             s.inflight_samples = samples as usize;
             s.known_to_executor = true;
-            steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: 0, new_blocks: self.kv.empty_tables() });
+            let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
+            steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: 0, new_blocks: self.kv.empty_tables(), mask });
             record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts: 0, samples });
             self.running.push(s);
             budget -= n;
@@ -556,7 +561,8 @@ impl Scheduler {
                 new_tokens.push(tok);
                 new_logprobs.push(lp);
                 let is_eos = self.cfg.eos_token_ids.contains(&tok);
-                if (is_eos && !s.params.ignore_eos) || s.params.stop_token_ids.contains(&tok) {
+                let complete = s.constraint.as_ref().is_some_and(|c| c.accept(tok));
+                if (is_eos && !s.params.ignore_eos) || s.params.stop_token_ids.contains(&tok) || complete {
                     finished = Some(FinishReason::Stop);
                 } else if s.tokens.len() - s.num_prompt >= s.params.max_tokens as usize || s.tokens.len() >= self.cfg.max_model_len {
                     finished = Some(FinishReason::Length);
@@ -608,7 +614,7 @@ mod tests {
     }
 
     fn req(id: u64, n: usize, max_tokens: u32) -> Request {
-        Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
+        Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
     }
 
     /// An executor whose model's next token is a fixed function of the current one. It keeps
@@ -807,6 +813,39 @@ mod tests {
         assert!(s.kv.all_free());
     }
 
+    /// A grammar's sequence takes no drafts and never runs ahead of its last sample: each
+    /// sample gets a mask computed after the previous token was accepted, and the grammar ends it.
+    #[test]
+    fn constrained_sequence_samples_one_token_at_a_time() {
+        use std::sync::{Arc, Mutex};
+        struct Fake(Arc<Mutex<(usize, Vec<u32>)>>);
+        impl crate::Grammar for Fake {
+            fn allowed(&mut self) -> Vec<u32> {
+                let mut g = self.0.lock().unwrap();
+                assert_eq!(g.0, g.1.len(), "a mask was asked for before the last token was accepted");
+                g.0 += 1;
+                vec![u32::MAX; 1]
+            }
+            fn accept(&mut self, token: u32) -> bool {
+                let mut g = self.0.lock().unwrap();
+                g.1.push(token);
+                g.1.len() == 3
+            }
+        }
+        let seen = Arc::new(Mutex::new((0, vec![])));
+        let mut s = sched(64, 64, 4);
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        let mut r = req(1, 1, 50);
+        r.constraint = Some(crate::Constraint::new(Fake(seen.clone())));
+        s.add(r).unwrap();
+        let outs = run(&mut s, &mut x, 2);
+        assert_eq!(tokens_of(&outs, 1), vec![12, 13, 14]);
+        assert_eq!(seen.lock().unwrap().1, vec![12, 13, 14]);
+        assert_eq!(outs.last().unwrap().finished, Some(FinishReason::Stop));
+        assert_eq!(s.spec_proposed, 0);
+        assert!(s.kv.all_free());
+    }
+
     /// A window group sized for its window alone serves long sequences, because blocks behind
     /// the window are given back as decoding moves on, and prefix hits still resume.
     #[test]
@@ -854,13 +893,13 @@ mod tests {
             let turn1 = tokens_of(&run(&mut s, &mut x, depth), 1);
             // Unrelated requests take over the cache.
             for id in 2..6 {
-                s.add(Request { id, prompt: (100..140).map(|t| t + id as u32 * 50).collect(), cache_salt: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
+                s.add(Request { id, prompt: (100..140).map(|t| t + id as u32 * 50).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
             }
             run(&mut s, &mut x, depth);
             let mut prompt: Vec<u32> = (1..=40).collect();
             prompt.extend(&turn1);
             prompt.extend(200..210);
-            s.add(Request { id: 9, prompt, cache_salt: None, params: SamplingParams { max_tokens: 4, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 9, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 4, ignore_eos: true, ..Default::default() } }).unwrap();
             let outs = run(&mut s, &mut x, depth);
             assert_eq!(tokens_of(&outs, 9).len(), 4);
             // Turn 1 left 47 tokens with computed KV: 11 full blocks.
@@ -884,7 +923,7 @@ mod tests {
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             s.add(req(1, 60, 60)).unwrap();
-            s.add(Request { id: 2, prompt: (500..600).collect(), cache_salt: None, params: SamplingParams { max_tokens: 10, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 2, prompt: (500..600).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 10, ignore_eos: true, ..Default::default() } }).unwrap();
             let outs = run(&mut s, &mut x, depth);
             assert_eq!((tokens_of(&outs, 1).len(), tokens_of(&outs, 2).len()), (60, 10), "depth {depth}");
             assert!(s.kv.all_free());
@@ -903,7 +942,7 @@ mod tests {
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             for id in 1..=3 {
-                s.add(Request { id, prompt: (id as u32 * 100..id as u32 * 100 + 60).collect(), cache_salt: None, params: SamplingParams { max_tokens: 20, ignore_eos: true, ..Default::default() } }).unwrap();
+                s.add(Request { id, prompt: (id as u32 * 100..id as u32 * 100 + 60).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 20, ignore_eos: true, ..Default::default() } }).unwrap();
             }
             let outs = run(&mut s, &mut x, 1);
             assert!((1..=3).all(|id| tokens_of(&outs, id).len() == 20));

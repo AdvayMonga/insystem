@@ -19,7 +19,7 @@ pub mod store;
 pub use engine::{Engine, EngineConfig, EngineStats};
 pub use kvcache::{GroupSpec, KvCache, KvKind, Tables, NULL_BLOCK};
 pub use plan::{BatchPlan, Sampled, SamplerSpec, SeqSlice};
-pub use request::{FinishReason, Request, RequestId, RequestOutput, SamplingParams};
+pub use request::{Constraint, FinishReason, Grammar, Request, RequestId, RequestOutput, SamplingParams};
 pub use rows::Rows;
 pub use step::{CacheSpec, Executor, Load, NewSeq, Sampling, SeqResult, SeqStep, StepDelta, StepResult};
 pub use store::{BlockCopy, KvEvent, Medium, StoreHandle, StoreIndex};

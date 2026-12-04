@@ -15,8 +15,25 @@ impl Rng {
     }
 }
 
-/// Samples one token. The returned log-probability is under the unmodified model distribution.
-pub fn sample(logits: &[f32], spec: &SamplerSpec) -> Sampled {
+/// Samples one token, from the tokens set in the `allowed` bitset only when given (see
+/// [`insystem_core::Grammar::allowed`]). The returned log-probability is under the unmodified
+/// model distribution.
+pub fn sample(logits: &[f32], spec: &SamplerSpec, allowed: Option<&[u32]>) -> Sampled {
+    let mx0 = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let lse = mx0 + logits.iter().map(|&v| insystem_kernels::ops::exp_fast(v - mx0)).sum::<f32>().ln();
+    let masked;
+    let pick_from = match allowed {
+        Some(a) if a.iter().any(|&w| w != 0) => {
+            masked = logits.iter().enumerate().map(|(t, &v)| if a.get(t / 32).is_some_and(|w| w >> (t % 32) & 1 == 1) { v } else { f32::NEG_INFINITY }).collect::<Vec<_>>();
+            &masked[..]
+        }
+        _ => logits,
+    };
+    let sampled = pick(pick_from, spec);
+    Sampled { token: sampled, logprob: logits[sampled as usize] - lse }
+}
+
+fn pick(logits: &[f32], spec: &SamplerSpec) -> u32 {
     let mut mx = f32::NEG_INFINITY;
     let mut arg = 0;
     for (i, &v) in logits.iter().enumerate() {
@@ -25,9 +42,8 @@ pub fn sample(logits: &[f32], spec: &SamplerSpec) -> Sampled {
             arg = i;
         }
     }
-    let lse = mx + logits.iter().map(|&v| insystem_kernels::ops::exp_fast(v - mx)).sum::<f32>().ln();
     if spec.temperature <= 0.0 {
-        return Sampled { token: arg as u32, logprob: logits[arg] - lse };
+        return arg as u32;
     }
     let inv_t = 1.0 / spec.temperature;
     let mut cand: Vec<(f32, u32)> = logits.iter().enumerate().map(|(i, &v)| ((v - mx) * inv_t, i as u32)).collect();
@@ -56,15 +72,15 @@ pub fn sample(logits: &[f32], spec: &SamplerSpec) -> Sampled {
         sum = probs.iter().sum();
     }
     let mut r = Rng(spec.rng_seed).next_f32() * sum;
-    let mut pick = cand[cand.len() - 1].1;
+    let mut chosen = arg as u32;
     for (c, p) in cand.iter().zip(&probs) {
         if r < *p {
-            pick = c.1;
+            chosen = c.1;
             break;
         }
         r -= p;
     }
-    Sampled { token: pick, logprob: logits[pick as usize] - lse }
+    chosen
 }
 
 #[cfg(test)]
@@ -74,11 +90,16 @@ mod tests {
     #[test]
     fn greedy_and_seeded() {
         let logits = vec![0.1, 3.0, 0.2, 2.9];
-        let g = sample(&logits, &SamplerSpec { temperature: 0.0, top_k: 0, top_p: 1.0, rng_seed: 1 });
+        let g = sample(&logits, &SamplerSpec { temperature: 0.0, top_k: 0, top_p: 1.0, rng_seed: 1 }, None);
         assert_eq!(g.token, 1);
         let s = SamplerSpec { temperature: 1.0, top_k: 2, top_p: 1.0, rng_seed: 42 };
-        let a = sample(&logits, &s);
-        assert_eq!(a, sample(&logits, &s));
+        let a = sample(&logits, &s, None);
+        assert_eq!(a, sample(&logits, &s, None));
+        for seed in 0..20 {
+            let m = sample(&logits, &SamplerSpec { rng_seed: seed, ..s }, Some(&[0b0101]));
+            assert!(m.token == 0 || m.token == 2);
+        }
+        assert_eq!(sample(&logits, &SamplerSpec { temperature: 0.0, ..s }, Some(&[0b1000])).token, 3);
         assert!(a.token == 1 || a.token == 3);
     }
 }

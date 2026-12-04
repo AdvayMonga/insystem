@@ -379,3 +379,27 @@ chunking and prefix-cache layout tried, but its largest single difference ranges
 landing on a different token in each layout: the largest of one sample is a noisy tail statistic,
 so it cannot be a tight gate, while the mean is stable and measures precision. A fixed 0.05
 remains the tolerance for references without a bf16 measurement (the f32 CPU executor).
+
+## Serving as a product
+
+**D41. Chat replies are parsed in the model's own format, and structured output is a grammar
+over that whole reply.** Reasoning and tool calls come back as `reasoning_content` and
+`tool_calls`, read token by token by a parser chosen from the chat template (Harmony for
+gpt-oss, Hermes `<think>`/`<tool_call>` for Qwen3 and others). `response_format` and a forced
+`tool_choice` become one llguidance Lark grammar for the full reply, with the reasoning left
+free text and only the answer or the calls held to the schema; constraining only the answer
+would need the engine to know where reasoning ends, which the grammar already does. The mask is
+a bitset over the vocabulary, applied in the sampler (CPU and CUDA) while log-probabilities
+stay those of the unmodified model. A constrained sequence takes no draft tokens and is not
+scheduled ahead of its last sample, since its next mask depends on that token; unconstrained
+sequences in the same batch keep both.
+
+**D42. Builds are portable and kernels are chosen at run time.** Binaries and images target
+x86-64-v3; AVX-512 and AMX kernels are registered with a support check and `auto` picks the
+best one the CPU has. A build for the build machine's CPU crashed on CI runners without
+AVX-512, and an image must run on any node it is scheduled to.
+
+**D43. An engine drains before it exits.** On SIGTERM it answers `/ready` and new requests
+with 503, finishes what it holds, then closes; the router treats a 503 as an engine that is
+down and retries the request on another. A panic on any thread ends the process, so the
+supervisor restarts an engine rather than leaving a server without a working engine thread.

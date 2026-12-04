@@ -16,20 +16,22 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use insystem_core::{Request, RequestOutput, SamplingParams};
+use insystem_core::{Constraint, Request, RequestOutput, SamplingParams};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc as amp, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::engine_thread::{self, Cmd};
-use crate::reply::{Delta, Detok, Parser};
+use crate::grammar::{self, Grammars};
+use crate::reply::{Delta, Detok, Format, Parser};
 use crate::text::TextCodec;
 use crate::EngineArgs;
 
 struct App {
     tx: mpsc::Sender<Cmd>,
     codec: Option<TextCodec>,
+    grammars: Option<Grammars>,
     next_id: AtomicU64,
     model: String,
     draining: AtomicBool,
@@ -51,10 +53,19 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     };
     let model = args.model.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
     let mut engine = crate::build_engine(&args)?;
+    let spec = engine.exec.spec();
+    let grammars = match codec.as_ref().map(|_| Grammars::new(&args.model.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids)) {
+        Some(Ok(g)) => Some(g),
+        Some(Err(e)) => {
+            eprintln!("no structured output ({e})");
+            None
+        }
+        None => None,
+    };
     // The server publishes prefix changes at /kv/events.
     engine.sched.kv.publish_events = true;
     let tx = engine_thread::spawn(engine);
-    let app = Arc::new(App { tx, codec, next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
+    let app = Arc::new(App { tx, codec, grammars, next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
         let router = Router::new()
@@ -199,7 +210,11 @@ async fn completions(State(app): State<Shared>, Json(body): Json<Value>) -> Resp
         },
         _ => return err(StatusCode::BAD_REQUEST, "missing prompt"),
     };
-    run(app, body, prompt, None).await
+    let constraint = match constraint(&app, &body, Format::Plain, false) {
+        Ok(c) => c,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    run(app, body, prompt, None, constraint).await
 }
 
 /// A message's text: a string, or the concatenation of a list of `{"type": "text"}` parts.
@@ -246,10 +261,8 @@ pub fn render_chat(codec: &TextCodec, body: &Value) -> Result<String, String> {
     let msgs = body.get("messages").and_then(Value::as_array).ok_or("missing messages")?;
     let msgs: Vec<Value> = msgs.iter().map(template_message).collect::<Result<_, String>>()?;
     let tools = match body.get("tool_choice") {
-        None | Some(Value::Null) => body.get("tools"),
-        Some(Value::String(c)) if c == "auto" => body.get("tools"),
         Some(Value::String(c)) if c == "none" => None,
-        Some(other) => return Err(format!("tool_choice {other} is not supported; use auto or none")),
+        _ => body.get("tools"),
     };
     let mut kwargs = body.get("chat_template_kwargs").and_then(Value::as_object).cloned().unwrap_or_default();
     if let Some(e) = body.get("reasoning_effort") {
@@ -271,8 +284,22 @@ async fn chat(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let parser = Parser::new(codec.reply_format(), &text, codec.harmony_tokens());
-    run(app, body, prompt, Some(parser)).await
+    let format = codec.reply_format();
+    let constraint = match constraint(&app, &body, format, text.trim_end().ends_with("<think>")) {
+        Ok(c) => c,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    let parser = Parser::new(format, &text, codec.harmony_tokens());
+    run(app, body, prompt, Some(parser), constraint).await
+}
+
+/// The grammar a request's `response_format` or `tool_choice` holds its reply to, for a reply
+/// in `format`.
+fn constraint(app: &App, body: &Value, format: Format, in_think: bool) -> Result<Option<Constraint>, String> {
+    let Some(t) = grammar::target(body)? else { return Ok(None) };
+    let g = app.grammars.as_ref().ok_or("structured output needs the model's tokenizer")?;
+    let lark = grammar::lark(format, in_think, &t)?;
+    g.constraint(&lark).map(Some).map_err(|e| format!("grammar: {e}"))
 }
 
 /// A chat message (`message` or a stream's `delta`) for some of a reply.
@@ -301,19 +328,16 @@ fn chat_delta(deltas: &[Delta], calls: &mut usize, rid: &str) -> Value {
     Value::Object(m)
 }
 
-/// Runs a request and answers it: as a completion, or with `parser` as a chat completion.
-async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Parser>) -> Response {
+/// Runs a request and answers it: as a completion, or with `parser` as a chat completion; its
+/// output held to `constraint` when given.
+async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Parser>, constraint: Option<Constraint>) -> Response {
     let is_chat = parser.is_some();
-    match body.pointer("/response_format/type").and_then(Value::as_str) {
-        None | Some("text") => {}
-        Some(t) => return err(StatusCode::BAD_REQUEST, format!("response_format {t} is not supported")),
-    }
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let params = sampling_params(&body);
     let n_prompt = prompt.len();
     let cache_salt = body.get("cache_salt").and_then(Value::as_str).map(String::from);
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
-    if app.tx.send(Cmd::Add { req: Request { id, prompt, params, cache_salt }, tx }).is_err() {
+    if app.tx.send(Cmd::Add { req: Request { id, prompt, params, cache_salt, constraint }, tx }).is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);

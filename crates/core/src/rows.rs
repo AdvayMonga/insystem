@@ -135,6 +135,7 @@ impl Rows {
                 bt_len: n_blocks as u32,
                 sample,
                 n_sample: if reaches_end { 1 + row.drafts.len() as u32 } else { 0 },
+                mask: if reaches_end { s.mask.clone() } else { None },
             });
         }
         Ok(plan)
@@ -186,7 +187,7 @@ mod tests {
         let d = StepDelta {
             step: 0,
             new_seqs: vec![NewSeq { id: 1, tokens: tokens.clone(), num_prompt: 8, num_computed: 0, blocks: vec![vec![3]], sampling: greedy() }],
-            seqs: vec![SeqStep { id: 1, num_tokens: 4, max_drafts: 0, new_blocks: vec![vec![]] }],
+            seqs: vec![SeqStep { id: 1, num_tokens: 4, max_drafts: 0, new_blocks: vec![vec![]], mask: None }],
             ..Default::default()
         };
         let p = rows.apply(&d).unwrap();
@@ -195,7 +196,7 @@ mod tests {
 
         // The last chunk reaches the end of the input and is sampled; the last 3 tokens "7 5 6"
         // occurred before, followed by "7 5", which become the drafts.
-        let d = StepDelta { step: 1, seqs: vec![SeqStep { id: 1, num_tokens: 4, max_drafts: 2, new_blocks: vec![vec![9, 2]] }], ..Default::default() };
+        let d = StepDelta { step: 1, seqs: vec![SeqStep { id: 1, num_tokens: 4, max_drafts: 2, new_blocks: vec![vec![9, 2]], mask: None }], ..Default::default() };
         let p = rows.apply(&d).unwrap();
         assert_eq!(p.token_ids, vec![6, 7, 5, 6, 7, 5]);
         assert_eq!(p.seqs[0].n_sample, 3);
@@ -204,7 +205,7 @@ mod tests {
         assert_eq!(r.seqs[0].tokens, vec![7, 9]);
         assert_eq!(r.seqs[0].num_drafts, 2);
         // One draft accepted: 9 positions computed, 10 tokens known.
-        let d = StepDelta { step: 2, seqs: vec![SeqStep { id: 1, num_tokens: 1, max_drafts: 0, new_blocks: vec![vec![]] }], ..Default::default() };
+        let d = StepDelta { step: 2, seqs: vec![SeqStep { id: 1, num_tokens: 1, max_drafts: 0, new_blocks: vec![vec![]], mask: None }], ..Default::default() };
         let p = rows.apply(&d).unwrap();
         assert_eq!((p.token_ids.clone(), p.positions.clone()), (vec![9], vec![9]));
     }
@@ -212,12 +213,12 @@ mod tests {
     #[test]
     fn rejects_unknown_and_overrun() {
         let mut rows = Rows::new(4, 1);
-        let d = StepDelta { step: 0, seqs: vec![SeqStep { id: 7, num_tokens: 1, max_drafts: 0, new_blocks: vec![vec![]] }], ..Default::default() };
+        let d = StepDelta { step: 0, seqs: vec![SeqStep { id: 7, num_tokens: 1, max_drafts: 0, new_blocks: vec![vec![]], mask: None }], ..Default::default() };
         assert!(rows.apply(&d).is_err());
         let d = StepDelta {
             step: 0,
             new_seqs: vec![NewSeq { id: 1, tokens: vec![1, 2], num_prompt: 2, num_computed: 0, blocks: vec![vec![0]], sampling: greedy() }],
-            seqs: vec![SeqStep { id: 1, num_tokens: 3, max_drafts: 0, new_blocks: vec![vec![]] }],
+            seqs: vec![SeqStep { id: 1, num_tokens: 3, max_drafts: 0, new_blocks: vec![vec![]], mask: None }],
             ..Default::default()
         };
         assert!(rows.apply(&d).is_err());

@@ -166,7 +166,7 @@ impl CpuExecutor {
         }
     }
 
-    fn run_instr(&mut self, ins: &Instr, plan: &BatchPlan, attn_seqs: &[Vec<AttnSeq>], sampled: &[(usize, SamplerSpec)], out: &mut Vec<Sampled>) {
+    fn run_instr(&mut self, ins: &Instr, plan: &BatchPlan, attn_seqs: &[Vec<AttnSeq>], sampled: &[(usize, SamplerSpec, Option<&[u32]>)], out: &mut Vec<Sampled>) {
         let t = plan.num_tokens();
         let s = sampled.len();
         let h = self.spec.hidden;
@@ -262,7 +262,7 @@ impl CpuExecutor {
             Instr::Moe { layer } => self.moe(layer, t),
             Instr::GatherLast => {
                 ensure_len(&mut self.bufs.last, s * h);
-                for (i, &(row, _)) in sampled.iter().enumerate() {
+                for (i, &(row, ..)) in sampled.iter().enumerate() {
                     let dst = &mut self.bufs.last[i * h..(i + 1) * h];
                     for ((o, &a), &b) in dst.iter_mut().zip(&self.bufs.resid[row * h..(row + 1) * h]).zip(&self.bufs.delta[row * h..(row + 1) * h]) {
                         *o = a + b;
@@ -282,7 +282,7 @@ impl CpuExecutor {
                 let rp = SendPtr(res.as_mut_ptr());
                 let logits = &self.bufs.logits;
                 par_for(s, |i| {
-                    let r = sample(&logits[i * v..(i + 1) * v], &sampled[i].1);
+                    let r = sample(&logits[i * v..(i + 1) * v], &sampled[i].1, sampled[i].2);
                     // SAFETY: each index is written by one task.
                     unsafe { *rp.add(i) = r };
                 });
@@ -348,11 +348,11 @@ impl CpuExecutor {
                     .collect()
             })
             .collect();
-        let sampled: Vec<(usize, SamplerSpec)> = plan
+        let sampled: Vec<(usize, SamplerSpec, Option<&[u32]>)> = plan
             .seqs
             .iter()
             .filter_map(|s| s.sample.map(|sp| (s, sp)))
-            .flat_map(|(s, sp)| (0..s.n_sample).map(move |r| ((s.q_start + s.q_len - s.n_sample + r) as usize, sp)))
+            .flat_map(|(s, sp)| (0..s.n_sample).map(move |r| ((s.q_start + s.q_len - s.n_sample + r) as usize, sp, s.mask.as_deref())))
             .collect();
         let mut out = Vec::new();
         let instrs = std::mem::take(&mut self.program.instrs);
@@ -426,6 +426,7 @@ impl CpuExecutor {
                 bt_len: self.probe_blocks as u32,
                 sample: Some(SamplerSpec { temperature: 0.0, top_k: 0, top_p: 1.0, rng_seed: 0 }),
                 n_sample: 1,
+                mask: None,
             }],
             block_tables: tables,
             num_prefill_tokens: n as u32,
