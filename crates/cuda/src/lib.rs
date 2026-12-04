@@ -150,12 +150,8 @@ impl CudaExecutor {
         let max_sampled = cfg.max_num_seqs.min(t);
         let h = spec.hidden;
         let qkv_n = (a0.n_heads + 2 * a0.n_kv_heads) * a0.head_dim;
-        let (n_experts, top_k, inter) = match w.layers.iter().find_map(|l| match &l.ffn {
-            Ffn::Moe { n_experts, top_k, inter, .. } => Some((*n_experts, *top_k, *inter)),
-        }) {
-            Some(x) => x,
-            None => bail!("no MoE layer"),
-        };
+        let Some(Ffn::Moe { n_experts, top_k, inter, .. }) = w.layers.first().map(|l| &l.ffn) else { bail!("no MoE layer") };
+        let (n_experts, top_k, inter) = (*n_experts, *top_k, *inter);
         let max_blocks_per_seq = cfg.max_model_len.div_ceil(cfg.block_size) + 1;
         let s = Scratch {
             resid: stream.alloc_zeros(t * h)?,

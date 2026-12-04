@@ -29,3 +29,6 @@ minijinja = { version = "2", features = ["loader"] }
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 futures-util = "0.3"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+
+[lints]
+workspace = true

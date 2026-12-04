@@ -27,3 +27,9 @@ panic = "unwind"
 
 [profile.dev]
 opt-level = 1
+
+# Kernels index several arrays by one loop variable and take many plain arguments.
+[workspace.lints.clippy]
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"

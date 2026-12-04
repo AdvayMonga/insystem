@@ -10,3 +10,6 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "cublas", "dynamic-loading", "cuda-13000"] }
+
+[lints]
+workspace = true

@@ -8,6 +8,8 @@ use insystem_runtime::profile::Profile;
 use insystem_runtime::CpuExecutor;
 use serde_json::{json, Value};
 
+// One per engine, so the size of its variants does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Device {
     Cpu(CpuExecutor),
     Cuda(CudaExecutor),

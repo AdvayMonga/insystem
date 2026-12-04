@@ -9,3 +9,6 @@ license.workspace = true
 serde.workspace = true
 anyhow.workspace = true
 insystem-kvkey.workspace = true
+
+[lints]
+workspace = true

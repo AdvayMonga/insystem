@@ -11,3 +11,6 @@ serde_json.workspace = true
 anyhow.workspace = true
 memmap2 = "0.9"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[lints]
+workspace = true

@@ -24,7 +24,7 @@ impl Profile {
     pub fn report(&self) -> String {
         let total = self.total().as_secs_f64().max(1e-9);
         let mut rows: Vec<_> = self.ops.iter().collect();
-        rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
         let mut s = format!("steps {}  tokens {}  op time {:.3}s\n", self.steps, self.tokens, total);
         for (k, (d, n)) in rows {
             s += &format!("  {:<18} {:>9.3}s {:>6.1}%  calls {}\n", k, d.as_secs_f64(), 100.0 * d.as_secs_f64() / total, n);

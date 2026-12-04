@@ -458,7 +458,7 @@ impl CpuExecutor {
         let after = self.probe_logits();
         let scale = before.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
         let err = before.iter().zip(&after).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale;
-        if !(err <= tol) {
+        if err.is_nan() || err > tol {
             self.kernels = old;
             if let Some(w) = old_weights {
                 self.weights = w;
