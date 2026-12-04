@@ -37,6 +37,8 @@ jobs:
         run: |
           python -c "from huggingface_hub import snapshot_download as d; [d(r, local_dir='tok/' + r.split('/')[1], allow_patterns=['tokenizer*', 'chat_template.jinja', '*config.json', 'special_tokens_map.json']) for r in ['openai/gpt-oss-20b', 'Qwen/Qwen3-1.7B']]"
           for m in tok/*/; do python tools/template_parity.py --model "$m" --request tests/chat/tools.json; done
+      - name: server end to end (API, structured output, router, drain)
+        run: python tools/e2e.py --bin target/release/insystem --tokenizer tok/Qwen3-1.7B
       - run: python tools/make_tiny.py --out tiny
       - name: check
         run: |

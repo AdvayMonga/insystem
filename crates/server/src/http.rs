@@ -241,7 +241,7 @@ async fn completions(State(app): State<Shared>, Json(body): Json<Value>) -> Resp
         },
         _ => return err(StatusCode::BAD_REQUEST, "missing prompt"),
     };
-    let constraint = match constraint(&app, &body, Format::Plain, false) {
+    let constraint = match constraint(&app, &body, Format::Plain, grammar::Think::Allowed) {
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
@@ -316,7 +316,7 @@ async fn chat(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
     let format = codec.reply_format();
-    let constraint = match constraint(&app, &body, format, text.trim_end().ends_with("<think>")) {
+    let constraint = match constraint(&app, &body, format, grammar::Think::of_prompt(&text)) {
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
@@ -326,10 +326,10 @@ async fn chat(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
 
 /// The grammar a request's `response_format` or `tool_choice` holds its reply to, for a reply
 /// in `format`.
-fn constraint(app: &App, body: &Value, format: Format, in_think: bool) -> Result<Option<Constraint>, String> {
+fn constraint(app: &App, body: &Value, format: Format, think: grammar::Think) -> Result<Option<Constraint>, String> {
     let Some(t) = grammar::target(body)? else { return Ok(None) };
     let g = app.grammars.as_ref().ok_or("structured output needs the model's tokenizer")?;
-    let lark = grammar::lark(format, in_think, &t)?;
+    let lark = grammar::lark(format, think, &t)?;
     g.constraint(&lark).map(Some).map_err(|e| format!("grammar: {e}"))
 }
 

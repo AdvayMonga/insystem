@@ -18,8 +18,9 @@ use crate::reply::Format;
 pub enum Target {
     /// Answer text that is JSON meeting this schema.
     Json(Value),
-    /// One or more calls, each to one of these tools: (name, parameters schema).
-    Tools(Vec<(String, Value)>),
+    /// Calls, each to one of these tools: (name, parameters schema); several only when the
+    /// flag (`parallel_tool_calls`) allows.
+    Tools(Vec<(String, Value)>, bool),
 }
 
 /// The target a chat request sets with `response_format` or `tool_choice`, if any.
@@ -60,41 +61,83 @@ pub fn target(body: &Value) -> Result<Option<Target>, String> {
     match (json, forced) {
         (Some(_), Some(_)) => Err("response_format and a forced tool_choice cannot be combined".into()),
         (Some(s), None) => Ok(Some(Target::Json(s))),
-        (None, Some(t)) => Ok(Some(Target::Tools(t))),
+        (None, Some(t)) => Ok(Some(Target::Tools(t, body.get("parallel_tool_calls").and_then(Value::as_bool).unwrap_or(true)))),
         (None, None) => Ok(None),
     }
 }
 
-/// The Lark grammar for a reply in `format` that meets `t`. `in_think` when the prompt has
-/// already opened the reasoning.
-pub fn lark(format: Format, in_think: bool, t: &Target) -> Result<String, String> {
-    let schema = |v: &Value| serde_json::to_string(v).expect("a JSON value serializes");
+/// Where the prompt leaves a Hermes reply's reasoning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Think {
+    /// The reply may open a `<think>` block.
+    Allowed,
+    /// The prompt opened it: the reply starts inside it.
+    Open,
+    /// The prompt holds a closed one (thinking turned off): the reply has none.
+    Done,
+}
+
+impl Think {
+    pub fn of_prompt(prompt: &str) -> Self {
+        let p = prompt.trim_end();
+        if p.ends_with("<think>") {
+            Think::Open
+        } else if p.ends_with("</think>") {
+            Think::Done
+        } else {
+            Think::Allowed
+        }
+    }
+}
+
+/// Whitespace JSON may hold between tokens: a space, or a line break and indentation. Bounded,
+/// so a model cannot fill its output with whitespace.
+const JSON_WHITESPACE: &str = r"[ \t]|\r?\n[ \t]{0,24}";
+
+/// `s` as a `%json` grammar body, with whitespace bounded.
+fn json_body(s: &Value) -> String {
+    let mut s = s.clone();
+    if let Some(o) = s.as_object_mut() {
+        o.entry("x-guidance").or_insert_with(|| json!({"whitespace_pattern": JSON_WHITESPACE}));
+    }
+    serde_json::to_string(&s).expect("a JSON value serializes")
+}
+
+/// The Lark grammar for a reply in `format` that meets `t`, starting from `think`.
+pub fn lark(format: Format, think: Think, t: &Target) -> Result<String, String> {
+    let schema = json_body;
     match format {
         Format::Plain => match t {
             Target::Json(s) => Ok(format!("start: %json {}\n", schema(s))),
-            Target::Tools(_) => Err("this model's chat template has no tool-call format".into()),
+            Target::Tools(..) => Err("this model's chat template has no tool-call format".into()),
         },
         Format::Hermes => {
             // The markers are added tokens, which llguidance matches as special tokens.
-            let head = if in_think { "start: TEXT? </think> WS? body" } else { "start: (<think> TEXT? </think> WS?)? body" };
+            let head = match think {
+                Think::Allowed => "start: (<think> TEXT? </think> WS?)? body",
+                Think::Open => "start: TEXT? </think> WS? body",
+                Think::Done => "start: WS? body",
+            };
             let body = match t {
                 Target::Json(s) => format!("body: %json {}", schema(s)),
-                Target::Tools(ts) => {
+                Target::Tools(ts, parallel) => {
                     let call = json!({"anyOf": ts.iter().map(|(n, p)| json!({
                         "type": "object",
                         "properties": {"name": {"const": n}, "arguments": p},
                         "required": ["name", "arguments"],
                         "additionalProperties": false,
                     })).collect::<Vec<_>>()});
-                    format!("body: call (WS? call)*\ncall: <tool_call> WS? %json {} WS? </tool_call>", schema(&call))
+                    let more = if *parallel { " (WS? call)*" } else { "" };
+                    format!("body: call{more}\ncall: <tool_call> WS? %json {} WS? </tool_call>", schema(&call))
                 }
             };
-            Ok(format!("{head}\n{body}\nTEXT: /(?s:.+)/\nWS: /[ \\t\\r\\n]+/\n"))
+            Ok(format!("{head}\n{body}\nTEXT: /(?s:.+)/\nWS: /[ \\t\\r\\n]{{1,8}}/\n"))
         }
         Format::Harmony => {
             let answer = match t {
                 Target::Json(s) => format!("answer: <|channel|> \"final\" <|message|> %json {}", schema(s)),
-                Target::Tools(ts) => {
+                // A Harmony message holds one call.
+                Target::Tools(ts, _) => {
                     let calls = ts.iter().enumerate().map(|(i, (n, p))| {
                         let head = serde_json::to_string(&format!("commentary to=functions.{n}")).expect("a string serializes");
                         format!("call{i}: <|channel|> {head} \" \"? (<|constrain|> \"json\")? <|message|> %json {}", schema(p))
@@ -176,9 +219,9 @@ mod tests {
         assert_eq!(body(json!({"response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "integer"}}}})), Ok(Some(Target::Json(json!({"type": "integer"})))));
         assert!(body(json!({"response_format": {"type": "regex"}})).is_err());
         assert_eq!(body(json!({"tools": tools, "tool_choice": "auto"})), Ok(None));
-        let Ok(Some(Target::Tools(t))) = body(json!({"tools": tools, "tool_choice": "required"})) else { panic!() };
+        let Ok(Some(Target::Tools(t, true))) = body(json!({"tools": tools, "tool_choice": "required"})) else { panic!() };
         assert_eq!(t.len(), 2);
-        let Ok(Some(Target::Tools(t))) = body(json!({"tools": tools, "tool_choice": {"type": "function", "function": {"name": "g"}}})) else { panic!() };
+        let Ok(Some(Target::Tools(t, false))) = body(json!({"tools": tools, "parallel_tool_calls": false, "tool_choice": {"type": "function", "function": {"name": "g"}}})) else { panic!() };
         assert_eq!(t[0].0, "g");
         assert!(body(json!({"tools": tools, "tool_choice": {"type": "function", "function": {"name": "h"}}})).is_err());
         assert!(body(json!({"tool_choice": "required"})).is_err());
@@ -189,22 +232,26 @@ mod tests {
     #[test]
     fn grammars_accept_model_replies() {
         let Ok(root) = std::env::var("INSYSTEM_TEST_TOKENIZERS") else { return };
-        let tools = Target::Tools(vec![("get_weather".into(), json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}))]);
+        let tools = Target::Tools(vec![("get_weather".into(), json!({"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}))], true);
         let json_t = Target::Json(json!({"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}));
-        let cases: [(&str, Format, bool, &Target, &str, bool); 6] = [
-            ("qwen3", Format::Hermes, false, &json_t, "<think>\nhm\n</think>\n\n{\"a\": 3}", true),
-            ("qwen3", Format::Hermes, false, &json_t, "{\"a\": 3}", true),
-            ("qwen3", Format::Hermes, false, &json_t, "sure: {\"a\": 3}", false),
-            ("qwen3", Format::Hermes, true, &tools, "ok\n</think>\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>", true),
-            ("gpt-oss", Format::Harmony, false, &json_t, "<|channel|>analysis<|message|>think<|end|><|start|>assistant<|channel|>final<|message|>{\"a\": 3}", true),
-            ("gpt-oss", Format::Harmony, false, &tools, "<|channel|>analysis<|message|>x<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"city\": \"Paris\"}", true),
+        let ws = format!("{{{}\"a\": 3}}", " \n".repeat(30));
+        let cases: [(&str, Format, Think, &Target, &str, bool); 9] = [
+            ("qwen3", Format::Hermes, Think::Allowed, &json_t, "<think>\nhm\n</think>\n\n{\"a\": 3}", true),
+            ("qwen3", Format::Hermes, Think::Allowed, &json_t, "{\"a\": 3}", true),
+            ("qwen3", Format::Hermes, Think::Allowed, &json_t, "{\n  \"a\": 3\n}", true),
+            ("qwen3", Format::Hermes, Think::Allowed, &json_t, "sure: {\"a\": 3}", false),
+            ("qwen3", Format::Hermes, Think::Allowed, &json_t, &ws, false),
+            ("qwen3", Format::Hermes, Think::Done, &json_t, "<think>x</think>{\"a\": 3}", false),
+            ("qwen3", Format::Hermes, Think::Open, &tools, "ok\n</think>\n\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>", true),
+            ("gpt-oss", Format::Harmony, Think::Allowed, &json_t, "<|channel|>analysis<|message|>think<|end|><|start|>assistant<|channel|>final<|message|>{\"a\": 3}", true),
+            ("gpt-oss", Format::Harmony, Think::Allowed, &tools, "<|channel|>analysis<|message|>x<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"city\": \"Paris\"}", true),
         ];
-        for (model, format, in_think, t, reply, ok) in cases {
+        for (model, format, think, t, reply, ok) in cases {
             let path = std::path::PathBuf::from(format!("{root}/{model}/tokenizer.json"));
             let tok = tokenizers::Tokenizer::from_file(&path).unwrap();
             let ids = tok.encode(reply, false).unwrap().get_ids().to_vec();
             let g = Grammars::new(&path, tok.get_vocab_size(true), &[]).unwrap();
-            let l = lark(format, in_think, t).unwrap();
+            let l = lark(format, think, t).unwrap();
             let c = g.constraint(&l).unwrap_or_else(|e| panic!("{l}\n{e}"));
             let mut all = true;
             for &id in &ids {

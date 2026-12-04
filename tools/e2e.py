@@ -1,0 +1,266 @@
+"""End-to-end test of a running server: builds a small random Qwen3 with a real tokenizer, serves
+it behind the router, and checks every API the server offers, then a graceful drain.
+
+    python tools/e2e.py --bin target/release/insystem --tokenizer DIR
+
+DIR holds a Qwen3 tokenizer (tokenizer.json, tokenizer_config.json, config.json,
+generation_config.json). The weights are random, so replies are noise: any JSON or tool call
+in them is there because the grammar put it there.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import numpy as np
+
+
+def bf16(a):
+    """float32 array → bf16 bytes (round to nearest even)."""
+    u = a.astype(np.float32).view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16).tobytes()
+
+
+def write_safetensors(path, tensors):
+    header, offset, blobs = {}, 0, []
+    for name, arr in tensors.items():
+        b = bf16(arr)
+        header[name] = {"dtype": "BF16", "shape": list(arr.shape), "data_offsets": [offset, offset + len(b)]}
+        offset += len(b)
+        blobs.append(b)
+    h = json.dumps(header).encode()
+    h += b" " * (-len(h) % 8)
+    with open(path, "wb") as f:
+        f.write(len(h).to_bytes(8, "little") + h)
+        for b in blobs:
+            f.write(b)
+
+
+def make_model(tok_dir, out):
+    """A 2-layer Qwen3 with the vocabulary of the tokenizer in `tok_dir`."""
+    src = json.load(open(os.path.join(tok_dir, "config.json")))
+    h, inter, layers, heads, kv, hd = 64, 128, 2, 4, 2, 16
+    cfg = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "vocab_size": src["vocab_size"], "hidden_size": h,
+           "intermediate_size": inter, "num_hidden_layers": layers, "num_attention_heads": heads, "num_key_value_heads": kv,
+           "head_dim": hd, "max_position_embeddings": 4096, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+           "tie_word_embeddings": True, "torch_dtype": "bfloat16", "bos_token_id": src.get("bos_token_id"),
+           "eos_token_id": src.get("eos_token_id")}
+    os.makedirs(out, exist_ok=True)
+    json.dump(cfg, open(os.path.join(out, "config.json"), "w"))
+    for f in ["tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"]:
+        if os.path.exists(os.path.join(tok_dir, f)):
+            shutil.copy(os.path.join(tok_dir, f), out)
+    rng = np.random.default_rng(0)
+    w = lambda *s: rng.normal(0, 0.08, s).astype(np.float32)
+    ones = lambda n: np.ones(n, np.float32)
+    t = {"model.embed_tokens.weight": w(cfg["vocab_size"], h), "model.norm.weight": ones(h)}
+    for i in range(layers):
+        p = f"model.layers.{i}."
+        t.update({p + "input_layernorm.weight": ones(h), p + "post_attention_layernorm.weight": ones(h),
+                  p + "self_attn.q_proj.weight": w(heads * hd, h), p + "self_attn.k_proj.weight": w(kv * hd, h),
+                  p + "self_attn.v_proj.weight": w(kv * hd, h), p + "self_attn.o_proj.weight": w(h, heads * hd),
+                  p + "self_attn.q_norm.weight": ones(hd), p + "self_attn.k_norm.weight": ones(hd),
+                  p + "mlp.gate_proj.weight": w(inter, h), p + "mlp.up_proj.weight": w(inter, h),
+                  p + "mlp.down_proj.weight": w(h, inter)})
+    write_safetensors(os.path.join(out, "model.safetensors"), t)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def call(url, body=None, method=None, headers=None):
+    """(status, parsed JSON or text) for a request."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data, {"content-type": "application/json", **(headers or {})}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            status, raw = r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read().decode()
+    try:
+        return status, json.loads(raw)
+    except json.JSONDecodeError:
+        return status, raw
+
+
+def stream(url, body):
+    """The `data:` payloads of a streamed response, `[DONE]` included."""
+    req = urllib.request.Request(url, json.dumps({**body, "stream": True}).encode(), {"content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return [line[6:] for line in (l.decode().strip() for l in r) if line.startswith("data: ")]
+
+
+def wait_ready(url, proc, secs=120):
+    for _ in range(secs * 10):
+        if proc.poll() is not None:
+            sys.exit(f"{url}: server exited with {proc.returncode}")
+        try:
+            if call(url + "/ready")[0] == 200:
+                return
+        except OSError:
+            pass
+        time.sleep(0.1)
+    sys.exit(f"{url}: not ready after {secs}s")
+
+
+FAILED = []
+
+
+def check(name, ok, detail=""):
+    print(("ok   " if ok else "FAIL ") + name + ("" if ok else f": {detail}"))
+    if not ok:
+        FAILED.append(name)
+
+
+SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}, "color": {"enum": ["red", "green", "blue"]}},
+          "required": ["ok", "color"], "additionalProperties": False}
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "Weather in a city",
+          "parameters": {"type": "object", "properties": {"unit": {"enum": ["c", "f"]}}, "required": ["unit"], "additionalProperties": False}}},
+         {"type": "function", "function": {"name": "noop", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}]
+
+
+def run_checks(engine, router):
+    v1 = router + "/v1"
+    status, models = call(v1 + "/models")
+    check("models", status == 200 and models["data"], models)
+
+    # Completions: text and token-id prompts, length and usage.
+    status, r = call(v1 + "/completions", {"prompt": "Hello", "max_tokens": 5, "ignore_eos": True})
+    check("completion", status == 200 and r["usage"]["completion_tokens"] == 5 and r["choices"][0]["finish_reason"] == "length", r)
+    status, r = call(v1 + "/completions", {"prompt": [1, 2, 3], "max_tokens": 3, "ignore_eos": True})
+    check("completion token ids", status == 200 and r["usage"]["prompt_tokens"] == 3, r)
+    events = stream(v1 + "/completions", {"prompt": "Hi", "max_tokens": 4, "ignore_eos": True})
+    check("completion stream", events[-1] == "[DONE]" and len(events) >= 3, events)
+
+    # Chat: plain, streamed, seeded sampling repeatable.
+    msgs = [{"role": "user", "content": "Say hi"}]
+    status, r = call(v1 + "/chat/completions", {"messages": msgs, "max_tokens": 8})
+    check("chat", status == 200 and r["choices"][0]["message"]["role"] == "assistant", r)
+    events = stream(v1 + "/chat/completions", {"messages": msgs, "max_tokens": 8, "ignore_eos": True})
+    deltas = [json.loads(e) for e in events if e != "[DONE]"]
+    check("chat stream", events[-1] == "[DONE]" and deltas[-1]["choices"][0]["finish_reason"] == "length", events[-3:])
+    a = call(v1 + "/chat/completions", {"messages": msgs, "max_tokens": 8, "temperature": 1.0, "seed": 7})[1]
+    b = call(v1 + "/chat/completions", {"messages": msgs, "max_tokens": 8, "temperature": 1.0, "seed": 7})[1]
+    check("seeded sampling repeats", a["choices"][0]["message"] == b["choices"][0]["message"], (a, b))
+
+    # Structured output: the random model can only produce these through the grammar.
+    for rf in [{"type": "json_object"}, {"type": "json_schema", "json_schema": {"name": "s", "schema": SCHEMA}}]:
+        body = {"messages": msgs, "max_tokens": 200, "temperature": 0, "response_format": rf, "chat_template_kwargs": {"enable_thinking": False}}
+        status, r = call(v1 + "/chat/completions", body)
+        content = r["choices"][0]["message"].get("content") if status == 200 else None
+        try:
+            parsed = json.loads(content)
+        except (TypeError, json.JSONDecodeError):
+            parsed = None
+        if rf["type"] == "json_object":
+            # Any string may be endless here, so a cut-off reply only has to have started an object.
+            ok = isinstance(parsed, dict) or (r["choices"][0]["finish_reason"] == "length" and (content or "").lstrip().startswith("{"))
+        else:
+            ok = isinstance(parsed, dict) and set(parsed) == {"ok", "color"} and isinstance(parsed["ok"], bool) and parsed["color"] in ("red", "green", "blue")
+        check(f"response_format {rf['type']}", ok, r)
+        text = "".join((json.loads(e)["choices"][0]["delta"].get("content") or "") for e in stream(v1 + "/chat/completions", body) if e != "[DONE]")
+        check(f"response_format {rf['type']} stream", text == content, (text, content))
+
+    for tc, names in [("required", {"get_weather", "noop"}), ({"type": "function", "function": {"name": "get_weather"}}, {"get_weather"})]:
+        body = {"messages": msgs, "tools": TOOLS, "tool_choice": tc, "parallel_tool_calls": False, "max_tokens": 200, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+        status, r = call(v1 + "/chat/completions", body)
+        c = r["choices"][0] if status == 200 else {}
+        calls = c.get("message", {}).get("tool_calls") or []
+        ok = c.get("finish_reason") == "tool_calls" and len(calls) == 1 and all(x["function"]["name"] in names and isinstance(json.loads(x["function"]["arguments"]), dict) for x in calls)
+        check(f"tool_choice {tc if isinstance(tc, str) else 'named'}", bool(ok), r)
+
+    for name, body in [("unknown response_format", {"messages": msgs, "response_format": {"type": "xml"}}),
+                       ("unknown tool_choice", {"messages": msgs, "tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "nope"}}}),
+                       ("missing messages", {})]:
+        status, r = call(v1 + "/chat/completions", body)
+        check(f"400 on {name}", status == 400 and "error" in r, (status, r))
+
+    # Sessions stick to an engine through the router.
+    for _ in range(2):
+        call(v1 + "/completions", {"prompt": "x", "max_tokens": 1}, headers={"x-session-id": "s1"})
+    status, r = call(router + "/router/stats")
+    check("router sessions", status == 200 and r["sessions"] >= 1, r)
+
+    # Operations on the engine itself.
+    status, r = call(engine + "/admin/plan", {"num_speculative_tokens": 2}, method="POST")
+    check("set plan", status == 200 and r["num_speculative_tokens"] == 2 and r["version"] == 1, r)
+    status, r = call(engine + "/admin/plan")
+    check("get plan", status == 200 and r["plan"]["version"] == 1, r)
+    status, r = call(engine + "/metrics")
+    check("stats", status == 200 and r["steps"] > 0, str(r)[:200])
+    status, r = call(engine + "/kv/info")
+    check("kv info", status == 200 and r["block_size"] > 0, r)
+
+
+def drain(engine, proc):
+    """SIGTERM while a request runs: the request finishes, readiness drops, the process exits 0."""
+    out = {}
+    t = threading.Thread(target=lambda: out.update(r=call(engine + "/v1/completions", {"prompt": "x", "max_tokens": 1500, "ignore_eos": True})))
+    t.start()
+    time.sleep(1.0)
+    proc.send_signal(signal.SIGTERM)
+    time.sleep(0.5)
+    try:
+        ready = call(engine + "/ready")[0]
+    except OSError:
+        ready = None
+    check("not ready while draining", ready == 503, ready)
+    t.join(120)
+    status, r = out.get("r", (None, None))
+    check("in-flight request finishes", status == 200 and r["usage"]["completion_tokens"] == 1500, (status, str(r)[:200]))
+    try:
+        code = proc.wait(60)
+    except subprocess.TimeoutExpired:
+        code = "timeout"
+    check("exits 0 after drain", code == 0, code)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", default="target/release/insystem")
+    ap.add_argument("--tokenizer", required=True)
+    a = ap.parse_args()
+    work = tempfile.mkdtemp()
+    model = os.path.join(work, "tiny-chat")
+    make_model(a.tokenizer, model)
+    ep, rp = free_port(), free_port()
+    engine, router = f"http://127.0.0.1:{ep}", f"http://127.0.0.1:{rp}"
+    log = open(os.path.join(work, "engine.log"), "w")
+    eng = subprocess.Popen([a.bin, "serve", "--model", model, "--addr", f"127.0.0.1:{ep}", "--max-model-len", "2048", "--kv-cache-gb", "0.5"], stdout=log, stderr=log)
+    rtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{rp}", "--engine", engine], stdout=log, stderr=log)
+    try:
+        wait_ready(engine, eng)
+        for _ in range(100):
+            try:
+                if call(router + "/health")[0] == 200:
+                    break
+            except OSError:
+                time.sleep(0.1)
+        run_checks(engine, router)
+        drain(engine, eng)
+    finally:
+        for p in (eng, rtr):
+            if p.poll() is None:
+                p.kill()
+        log.close()
+        if FAILED:
+            print(open(os.path.join(work, "engine.log")).read()[-3000:])
+    print(f"{len(FAILED)} failed" if FAILED else "all passed")
+    sys.exit(1 if FAILED else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -416,3 +416,12 @@ tries depth 4 for one window so the next has the cost. On Qwen3-0.6B (CPU, 4 str
 code went from 62 to 139 tok/s with no flags set, and prose turned speculation back off. Kernel
 choice is in the plan too but no planner chooses it yet: on this CPU AMX is fastest at every
 shape measured (1 to 256 rows).
+
+**D45. Grammars bound whitespace, and the server is tested end to end on a random model.** A
+JSON grammar that allows any whitespace lets a model fill its output with it; a random-weight
+model in the end-to-end test did exactly that. JSON now allows one space, or a line break and
+up to 24 indentation characters, between tokens, which still admits pretty-printed output. A
+prompt whose reasoning is already closed (thinking turned off) gets no second `<think>` block.
+`tools/e2e.py` serves a two-layer random Qwen3 with the real Qwen3 tokenizer behind the router
+and checks every endpoint, structured output, sessions, plans and a drain under load; with
+random weights, every JSON value and tool call in a reply comes from the grammar.
