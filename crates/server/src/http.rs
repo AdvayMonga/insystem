@@ -78,7 +78,8 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     // The server publishes prefix changes at /kv/events.
     engine.sched.kv.publish_events = true;
     let adapt = (args.adapt_every_s > 0).then(|| std::time::Duration::from_secs(args.adapt_every_s));
-    let tx = engine_thread::spawn(engine, adapt);
+    let stall = (args.stall_timeout_s > 0).then(|| std::time::Duration::from_secs(args.stall_timeout_s));
+    let tx = engine_thread::spawn(engine, adapt, stall);
     let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false), tenants });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {

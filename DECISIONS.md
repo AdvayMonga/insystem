@@ -490,3 +490,11 @@ that batches spans for a second and posts them; a slow or absent collector costs
 never request latency. The OpenTelemetry SDK crates would bring their own runtime and gRPC
 stack for what is one JSON shape; per-step spans inside the engine are left out until there is
 a question they answer that the metrics do not.
+
+**D54. A sick engine exits; the orchestrator restarts it.** The engine thread is the one place
+work happens, so its failures end the process: a failed step (already), a panic on that thread,
+and a stall, where it has been busy for `--stall-timeout-s` (300) without finishing a step or
+command, as with a hung device or a deadlock. Exiting (code 70) loses the requests in flight,
+which a stuck engine had lost anyway, and lets Kubernetes or systemd restart it and the router
+send its sessions elsewhere; an engine that kept answering HTTP while its thread was dead would
+hold requests forever.

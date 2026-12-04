@@ -105,6 +105,10 @@ pub struct EngineArgs {
     /// API keys and per-tenant limits, TOML (serve only); without it requests need no key.
     #[arg(long)]
     pub api_keys: Option<PathBuf>,
+    /// Seconds the engine may stay busy without finishing a step before the process exits
+    /// (serve only; 0 = never).
+    #[arg(long, default_value_t = 300)]
+    pub stall_timeout_s: u64,
     #[arg(long, default_value_t = 512)]
     pub max_num_batched_tokens: usize,
     /// Longest sequence, prompt and output; defaults to the model's own limit, which it may not exceed.
