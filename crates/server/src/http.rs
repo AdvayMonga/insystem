@@ -31,22 +31,24 @@ use crate::metrics::{Metrics, Tracker};
 use crate::text::TextCodec;
 use crate::EngineArgs;
 
-struct App {
-    tx: mpsc::Sender<Cmd>,
-    codec: Option<TextCodec>,
-    grammars: Option<Grammars>,
-    metrics: Arc<Metrics>,
+pub(crate) struct App {
+    pub(crate) tx: mpsc::Sender<Cmd>,
+    pub(crate) codec: Option<TextCodec>,
+    pub(crate) grammars: Option<Grammars>,
+    pub(crate) metrics: Arc<Metrics>,
+    /// Longest sequence, prompt and output, the engine runs.
+    pub(crate) max_model_len: usize,
     /// Requests held at once before new ones are answered 429.
-    max_in_flight: usize,
-    timeout: Option<std::time::Duration>,
-    next_id: AtomicU64,
-    model: String,
-    draining: AtomicBool,
+    pub(crate) max_in_flight: usize,
+    pub(crate) timeout: Option<std::time::Duration>,
+    pub(crate) next_id: AtomicU64,
+    pub(crate) model: String,
+    pub(crate) draining: AtomicBool,
 }
 
-type Shared = Arc<App>;
+pub(crate) type Shared = Arc<App>;
 
-fn err(code: StatusCode, msg: impl ToString) -> Response {
+pub(crate) fn err(code: StatusCode, msg: impl ToString) -> Response {
     (code, Json(json!({"error": {"message": msg.to_string()}}))).into_response()
 }
 
@@ -60,6 +62,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     };
     let model = args.model.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
     let mut engine = crate::build_engine(&args)?;
+    let max_model_len = engine.sched.cfg.max_model_len;
     let spec = engine.exec.spec();
     let grammars = match codec.as_ref().map(|_| Grammars::new(&args.model.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids)) {
         Some(Ok(g)) => Some(g),
@@ -73,7 +76,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     engine.sched.kv.publish_events = true;
     let adapt = (args.adapt_every_s > 0).then(|| std::time::Duration::from_secs(args.adapt_every_s));
     let tx = engine_thread::spawn(engine, adapt);
-    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
+    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
         let router = Router::new()
@@ -82,6 +85,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
             .route("/v1/models", get(models))
             .route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat))
+            .route("/v1/responses", post(crate::responses::responses))
             .route("/metrics", get(metrics))
             .route("/stats", get(stats))
             .route("/admin/kernels", post(swap_kernels))
@@ -138,7 +142,7 @@ fn draining(app: &App) -> Option<Response> {
 
 /// The answer to a new generation request this server will not take: 503 while draining, 429
 /// with `Retry-After` when it already holds as many requests as it may.
-fn refuse(app: &App) -> Option<Response> {
+pub(crate) fn refuse(app: &App) -> Option<Response> {
     draining(app).or_else(|| {
         (app.metrics.in_flight() >= app.max_in_flight)
             .then(|| (StatusCode::TOO_MANY_REQUESTS, [(axum::http::header::RETRY_AFTER, "1")], Json(json!({"error": {"message": "overloaded"}}))).into_response())
@@ -243,7 +247,9 @@ async fn set_plan(State(app): State<Shared>, Json(body): Json<Value>) -> Respons
 
 /// The sampling settings of a request. Chat asks for alternatives with `logprobs: true` and
 /// `top_logprobs: N`; a completion with `logprobs: N`.
-fn sampling_params(b: &Value, chat: bool) -> Result<SamplingParams, String> {
+/// Chat output, unless limited, runs to the end of the context; a completion's to 16 tokens,
+/// as OpenAI's do.
+pub(crate) fn sampling_params(b: &Value, chat: bool, max_model_len: usize) -> Result<SamplingParams, String> {
     let f = |k: &str, d: f64| b.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
     let top_logprobs = if chat {
         let on = b.get("logprobs").and_then(Value::as_bool).unwrap_or(false);
@@ -263,7 +269,7 @@ fn sampling_params(b: &Value, chat: bool) -> Result<SamplingParams, String> {
         top_p: f("top_p", 1.0),
         top_k: b.get("top_k").and_then(Value::as_i64).filter(|&k| k > 0).unwrap_or(0) as u32,
         seed: b.get("seed").and_then(Value::as_u64),
-        max_tokens: b.get("max_tokens").or_else(|| b.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(16) as u32,
+        max_tokens: b.get("max_tokens").or_else(|| b.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(if chat { max_model_len as u64 } else { 16 }).min(u32::MAX as u64) as u32,
         stop_token_ids: b.get("stop_token_ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as u32).collect()).unwrap_or_default(),
         ignore_eos: b.get("ignore_eos").and_then(Value::as_bool).unwrap_or(false),
         top_logprobs: top_logprobs as u32,
@@ -390,7 +396,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Va
 
 /// The grammar a request's `response_format` or `tool_choice` holds its reply to, for a reply
 /// in `format`.
-fn constraint(app: &App, body: &Value, format: Format, think: grammar::Think) -> Result<Option<Constraint>, String> {
+pub(crate) fn constraint(app: &App, body: &Value, format: Format, think: grammar::Think) -> Result<Option<Constraint>, String> {
     let Some(t) = grammar::target(body)? else { return Ok(None) };
     let g = app.grammars.as_ref().ok_or("structured output needs the model's tokenizer")?;
     let lark = grammar::lark(format, think, &t)?;
@@ -398,7 +404,7 @@ fn constraint(app: &App, body: &Value, format: Format, think: grammar::Think) ->
 }
 
 /// The next output of a request, or `Err` once `deadline` has passed.
-async fn recv_until(rx: &mut amp::UnboundedReceiver<RequestOutput>, deadline: Option<tokio::time::Instant>) -> Result<Option<RequestOutput>, ()> {
+pub(crate) async fn recv_until(rx: &mut amp::UnboundedReceiver<RequestOutput>, deadline: Option<tokio::time::Instant>) -> Result<Option<RequestOutput>, ()> {
     match deadline {
         Some(d) => tokio::time::timeout_at(d, rx.recv()).await.map_err(|_| ()),
         None => Ok(rx.recv().await),
@@ -453,7 +459,10 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let is_chat = setups[0].parser.is_some();
     let n = setups.len();
     let id0 = app.next_id.fetch_add(n as u64, Ordering::Relaxed);
-    let params = match sampling_params(&body, is_chat) {
+    if prompt.len() >= app.max_model_len {
+        return err(StatusCode::BAD_REQUEST, format!("the prompt has {} tokens; this server's context is {}", prompt.len(), app.max_model_len));
+    }
+    let params = match sampling_params(&body, is_chat, app.max_model_len) {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };

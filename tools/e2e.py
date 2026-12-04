@@ -211,6 +211,30 @@ def run_checks(engine, router):
         ok = c.get("finish_reason") == "tool_calls" and len(calls) == 1 and all(x["function"]["name"] in names and isinstance(json.loads(x["function"]["arguments"]), dict) for x in calls)
         check(f"tool_choice {tc if isinstance(tc, str) else 'named'}", bool(ok), r)
 
+    # Responses API: items in and out, streamed as typed events.
+    rbody = {"instructions": "Be brief.", "input": [{"role": "user", "content": [{"type": "input_text", "text": "Weather?"}]}],
+             "tools": [{"type": "function", **t["function"]} for t in TOOLS], "tool_choice": "required", "parallel_tool_calls": False,
+             "max_output_tokens": 200, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+    status, r = call(v1 + "/responses", rbody)
+    calls = [o for o in r.get("output", []) if o["type"] == "function_call"] if status == 200 else []
+    check("responses tool call", r.get("status") == "completed" and len(calls) == 1 and isinstance(json.loads(calls[0]["arguments"]), dict), r)
+    follow = {**rbody, "tool_choice": "auto", "max_output_tokens": 6,
+              "input": rbody["input"] + calls + [{"type": "function_call_output", "call_id": c["call_id"], "output": "sunny"} for c in calls]}
+    follow.pop("tools")
+    status, r = call(v1 + "/responses", follow)
+    check("responses with history", status == 200 and r["status"] in ("completed", "incomplete") and r["usage"]["total_tokens"] > 0, r)
+    req = urllib.request.Request(v1 + "/responses", json.dumps({**follow, "stream": True}).encode(), {"content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        evs = [json.loads(l.decode()[6:]) for l in resp if l.decode().startswith("data: ")]
+    kinds = [e["type"] for e in evs]
+    strip = lambda items: [{k: v for k, v in o.items() if k != "id"} for o in items]
+    done = evs[-1].get("response", {}) if evs else {}
+    ok = kinds[:2] == ["response.created", "response.in_progress"] and kinds[-1] in ("response.completed", "response.incomplete") \
+        and [e["sequence_number"] for e in evs] == list(range(len(evs))) and strip(done.get("output", [])) == strip(r["output"])
+    check("responses stream", ok, kinds)
+    status, r = call(v1 + "/responses", {"input": "hi", "previous_response_id": "resp_1"})
+    check("400 on previous_response_id", status == 400, r)
+
     for name, body in [("unknown response_format", {"messages": msgs, "response_format": {"type": "xml"}}),
                        ("unknown tool_choice", {"messages": msgs, "tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "nope"}}}),
                        ("missing messages", {})]:

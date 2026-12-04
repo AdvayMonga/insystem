@@ -453,3 +453,15 @@ decoded text as it streams, holding back any tail that could begin one, and the 
 aborted at the match; for chat they apply to the answer, not to reasoning or tool calls. Top
 log-probabilities are computed by the sampler from the unmodified logits, on the CUDA executor
 by copying back only the rows that ask for them.
+
+**D49. `/v1/responses` is a translation onto chat, with nothing stored.** Input items become
+chat messages (reasoning attaches to the assistant turn that follows it, consecutive calls are
+one turn) and the reply's reasoning, text and tool calls become output items, so the Responses
+API shares the chat path's template, grammars, parsers and metrics. The server keeps no
+responses: `previous_response_id` is refused and clients send the whole conversation, which the
+prefix cache makes cheap. Only function tools are accepted.
+
+**D50. Chat's default `max_tokens` is the rest of the context.** An agent turn has no natural
+length, so a chat request without `max_tokens` may run to `--max-model-len`; completions keep
+the OpenAI default of 16. A prompt that already fills the context is a 400, not a request that
+ends at once.

@@ -118,6 +118,7 @@ pub fn run(a: RouterArgs) -> anyhow::Result<()> {
             .route("/v1/models", get(forward))
             .route("/v1/completions", post(forward))
             .route("/v1/chat/completions", post(forward))
+            .route("/v1/responses", post(forward))
             .with_state(shared);
         let listener = tokio::net::TcpListener::bind(&a.addr).await?;
         crate::log::info("routing", json!({"addr": a.addr, "engines": a.engines}));
