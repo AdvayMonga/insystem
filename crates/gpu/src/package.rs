@@ -38,12 +38,17 @@ pub struct KernelPackage {
 
 impl KernelPackage {
     /// Loads every kernel of the package at `dir`, which must be built for this device's
-    /// architecture.
+    /// architecture. `dir` may instead hold one package per architecture in subdirectories named
+    /// for it (`sm_90a`, `sm_100a`); the one for this device is loaded.
     pub fn load(ctx: &Arc<CudaContext>, dir: &Path) -> anyhow::Result<Self> {
-        let m: Manifest = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).with_context(|| format!("kernel package {}", dir.display()))?)?;
         let major = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
         let minor = ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
         let device_arch = format!("sm_{major}{minor}");
+        let dir = &match [format!("{device_arch}a"), device_arch.clone()].iter().map(|a| dir.join(a)).find(|d| d.join("manifest.json").exists()) {
+            Some(sub) if !dir.join("manifest.json").exists() => sub,
+            _ => dir.to_path_buf(),
+        };
+        let m: Manifest = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).with_context(|| format!("kernel package {}", dir.display()))?)?;
         if m.arch.trim_end_matches('a') != device_arch {
             bail!("kernel package {} is for {}, this GPU is {device_arch}", dir.display(), m.arch);
         }

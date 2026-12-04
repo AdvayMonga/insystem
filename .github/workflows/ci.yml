@@ -46,9 +46,18 @@ jobs:
             ./target/release/insystem check --model "$m" --reference "$m/ref.json" --repeat 2 --kv-store-gb 1
           done
 
-  kernels:
+  # Both images, which also compiles the kernel packages.
+  images:
     runs-on: ubuntu-latest
-    container: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    strategy:
+      matrix:
+        target: [cpu, cuda]
     steps:
       - uses: actions/checkout@v4
-      - run: tools/build-kernels.sh sm_90a out/sm_90a
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
