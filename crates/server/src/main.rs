@@ -174,6 +174,16 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
         insystem_core::Executor::cache_spec(&exec).groups.iter().map(|g| (g.kind, g.num_blocks)).collect::<Vec<_>>(),
         a.block_size
     );
+    // Unless set, the longest sequence is the model's limit or what the KV cache holds, if less.
+    let cache = insystem_core::Executor::cache_spec(&exec);
+    let held = cache.groups.iter().filter(|g| g.kind == insystem_core::KvKind::Full).map(|g| g.num_blocks * cache.block_size).min().unwrap_or(usize::MAX);
+    let max_model_len = match a.max_model_len {
+        None if held < max_model_len => {
+            eprintln!("max_model_len {held}: what the KV cache holds (the model allows {max_model_len}; raise --kv-cache-gb for more)");
+            held
+        }
+        _ => max_model_len,
+    };
     let eos = exec.spec().eos_token_ids.clone();
     Engine::new(
         EngineConfig {
