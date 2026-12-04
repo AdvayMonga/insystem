@@ -9,6 +9,8 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
+use crate::tenants::Grant;
+
 /// Upper bounds in seconds; latencies from a millisecond to minutes.
 const LATENCY: &[f64] = &[0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0];
 
@@ -54,6 +56,10 @@ struct Inner {
     finished: BTreeMap<String, u64>,
     /// Responses by path and status code.
     http: BTreeMap<(String, u16), u64>,
+    /// By tenant: finished requests, prompt tokens, generated tokens.
+    tenants: BTreeMap<String, [u64; 3]>,
+    /// Requests refused by tenant and limit.
+    rejected: BTreeMap<(String, String), u64>,
 }
 
 #[derive(Default)]
@@ -67,6 +73,10 @@ impl Metrics {
 
     pub fn http(&self, path: &str, status: u16) {
         *self.0.lock().expect("metrics lock").http.entry((path.to_string(), status)).or_default() += 1;
+    }
+
+    pub fn rejected(&self, tenant: &str, reason: &str) {
+        *self.0.lock().expect("metrics lock").rejected.entry((tenant.to_string(), reason.to_string())).or_default() += 1;
     }
 
     /// Prometheus text for these metrics and the engine's `stats` (the `/stats` object).
@@ -91,6 +101,18 @@ impl Metrics {
         let _ = writeln!(out, "# HELP insystem_http_responses_total Responses, by path and status.\n# TYPE insystem_http_responses_total counter");
         for ((path, code), n) in &m.http {
             let _ = writeln!(out, "insystem_http_responses_total{{path=\"{path}\",code=\"{code}\"}} {n}");
+        }
+        let _ = writeln!(out, "# HELP insystem_tenant_requests_total Finished requests, by tenant.\n# TYPE insystem_tenant_requests_total counter");
+        for (t, c) in &m.tenants {
+            let _ = writeln!(out, "insystem_tenant_requests_total{{tenant=\"{t}\"}} {}", c[0]);
+        }
+        let _ = writeln!(out, "# HELP insystem_tenant_tokens_total Tokens of finished requests, by tenant and kind.\n# TYPE insystem_tenant_tokens_total counter");
+        for (t, c) in &m.tenants {
+            let _ = writeln!(out, "insystem_tenant_tokens_total{{tenant=\"{t}\",kind=\"prompt\"}} {}\ninsystem_tenant_tokens_total{{tenant=\"{t}\",kind=\"generation\"}} {}", c[1], c[2]);
+        }
+        let _ = writeln!(out, "# HELP insystem_tenant_rejected_total Requests refused by a tenant's limits, by tenant and limit.\n# TYPE insystem_tenant_rejected_total counter");
+        for ((t, r), n) in &m.rejected {
+            let _ = writeln!(out, "insystem_tenant_rejected_total{{tenant=\"{t}\",limit=\"{r}\"}} {n}");
         }
         let mut gauge = |name: &str, help: &str, v: f64| {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}");
@@ -123,13 +145,19 @@ pub struct Tracker {
     cached: usize,
     out: usize,
     done: bool,
+    grant: Option<Arc<Grant>>,
 }
 
 impl Tracker {
-    pub fn new(m: Arc<Metrics>, id: String, session: Option<String>, prompt: usize) -> Self {
+    /// A request of `prompt` tokens; its tokens are charged to the tenant of `grant`, which it
+    /// holds until it is dropped.
+    pub fn new(m: Arc<Metrics>, id: String, session: Option<String>, prompt: usize, grant: Option<Arc<Grant>>) -> Self {
         let now = Instant::now();
         m.1.fetch_add(1, Ordering::Relaxed);
-        Self { m, id, session, start: now, first: None, last: now, prompt, cached: 0, out: 0, done: false }
+        if let Some(g) = &grant {
+            g.charge(prompt);
+        }
+        Self { m, id, session, start: now, first: None, last: now, prompt, cached: 0, out: 0, done: false, grant }
     }
 
     /// `n` new tokens arrived, `cached` prompt tokens reported with them.
@@ -153,6 +181,9 @@ impl Tracker {
         }
         self.last = now;
         self.out += n;
+        if let Some(g) = &self.grant {
+            g.charge(n);
+        }
     }
 
     pub fn finish(&mut self, reason: &str) {
@@ -167,11 +198,17 @@ impl Tracker {
             m.cached_tokens += self.cached as u64;
             m.generation_tokens += self.out as u64;
             *m.finished.entry(reason.to_string()).or_default() += 1;
+            if let Some(g) = &self.grant {
+                let c = m.tenants.entry(g.0.name.clone()).or_default();
+                c[0] += 1;
+                c[1] += self.prompt as u64;
+                c[2] += self.out as u64;
+            }
         }
         self.m.1.fetch_sub(1, Ordering::Relaxed);
         crate::log::info(
             "request",
-            json!({"id": self.id, "session": self.session, "finish": reason, "prompt_tokens": self.prompt, "cached_tokens": self.cached,
+            json!({"id": self.id, "session": self.session, "tenant": self.grant.as_ref().map(|g| &g.0.name), "finish": reason, "prompt_tokens": self.prompt, "cached_tokens": self.cached,
                    "completion_tokens": self.out, "ttft_s": self.first, "latency_s": e2e}),
         );
     }

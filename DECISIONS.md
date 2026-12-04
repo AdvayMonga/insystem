@@ -465,3 +465,19 @@ prefix cache makes cheap. Only function tools are accepted.
 length, so a chat request without `max_tokens` may run to `--max-model-len`; completions keep
 the OpenAI default of 16. A prompt that already fills the context is a 400, not a request that
 ends at once.
+
+**D51. Tenants are keys with a priority and limits, enforced by each engine.** `--api-keys`
+names tenants, each with keys, a scheduling priority, and optional requests per minute, tokens
+per minute and requests at once. Rate limits are token buckets holding a minute's worth; tokens
+are charged as they are used, so a long answer can overdraw the bucket and the tenant waits it
+out. A refused request is a 429 whose `Retry-After` is the wait. Health, readiness, metrics,
+stats and the router interface stay open (they serve the cluster, not tenants); `/admin/*` needs
+an admin tenant. Limits are per engine: with N engines behind the router a tenant gets N times
+its limits, which is simple and needs no shared state; limits in the router come when that
+matters. Keys are plain text in a file meant to be mounted from a secret.
+
+**D52. Priority orders admission and preemption, nothing else.** Waiting requests are admitted
+by priority, then arrival; running ones are served and kept in that order, so the cache
+preempts the lowest-priority, newest sequence first, and it rejoins the queue ahead of its own
+priority. A high-priority arrival does not preempt running work: it waits for the next free
+slot, so priorities cost no recomputation.
