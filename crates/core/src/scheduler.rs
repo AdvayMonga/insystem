@@ -128,6 +128,8 @@ pub struct Scheduler {
     pub aborted: Vec<RequestOutput>,
     pub spec_proposed: u64,
     pub spec_accepted: u64,
+    /// The workload seen since the profile was last taken.
+    pub profile: crate::profile::WorkloadProfile,
 }
 
 impl Scheduler {
@@ -153,6 +155,7 @@ impl Scheduler {
             aborted: Vec::new(),
             spec_proposed: 0,
             spec_accepted: 0,
+            profile: crate::profile::WorkloadProfile::new(),
         }
     }
 
@@ -342,6 +345,7 @@ impl Scheduler {
         let mut new_seqs: Vec<NewSeq> = Vec::new();
         let mut record: Vec<Scheduled> = Vec::new();
         let mut preempted = false;
+        let mut greedy_decodes = 0;
 
         let mut i = 0;
         while i < self.running.len() && budget > 0 {
@@ -358,7 +362,9 @@ impl Scheduler {
             {
                 let room = (s.params.max_tokens as usize - s.min_generated() - 1).min(self.cfg.max_model_len - s.max_len() - 1);
                 // A grammar's next mask needs the sampled token, so constrained sequences take no drafts.
-                let k = if s.params.temperature <= 0.0 && s.constraint.is_none() { self.cfg.num_speculative_tokens.min(room).min(budget - 1) } else { 0 };
+                let greedy = s.params.temperature <= 0.0 && s.constraint.is_none();
+                greedy_decodes += greedy as usize;
+                let k = if greedy { self.cfg.num_speculative_tokens.min(room).min(budget - 1) } else { 0 };
                 (1, k)
             } else {
                 // Waiting for an in-flight step, or it finishes when its results return.
@@ -488,6 +494,9 @@ impl Scheduler {
         if steps.is_empty() && self.loads.is_empty() {
             return StepDelta { step, ..Default::default() };
         }
+        if greedy_decodes > 0 {
+            self.profile.record_decode(greedy_decodes);
+        }
         self.next_step += 1;
         self.inflight.push_back(Submitted { step, seqs: record, loading });
         StepDelta {
@@ -558,6 +567,9 @@ impl Scheduler {
             let mut finished = None;
             for (&tok, &lp) in r.tokens.iter().zip(&r.logprobs) {
                 s.tokens.push(tok);
+                if s.params.temperature <= 0.0 && s.constraint.is_none() && s.tokens.len().is_multiple_of(4) {
+                    self.profile.record_draft(&s.tokens);
+                }
                 new_tokens.push(tok);
                 new_logprobs.push(lp);
                 let is_eos = self.cfg.eos_token_ids.contains(&tok);

@@ -403,3 +403,16 @@ AVX-512, and an image must run on any node it is scheduled to.
 with 503, finishes what it holds, then closes; the router treats a 503 as an engine that is
 down and retries the request on another. A panic on any thread ends the process, so the
 supervisor restarts an engine rather than leaving a server without a working engine thread.
+
+**D44. The engine re-plans its speculation depth from the workload it measures.** Whether
+n-gram drafts pay depends on the traffic (agents re-emitting files and tool output: often;
+fresh prose: rarely) and on what an extra row costs on this hardware, and both change while a
+server runs. The engine records step time by rows, and checks every fourth greedy token what
+the drafter would have proposed eight tokens earlier, so draft hits are known with speculation
+off. Every `--adapt-every-s` it fits step time as `a + b·rows` over decode-sized steps and picks
+the depth with the most expected decode tokens per second, changing only for a 5% gain. Decode
+steps of a single size give no slope; then, if right drafts would gain 25% with free rows, it
+tries depth 4 for one window so the next has the cost. On Qwen3-0.6B (CPU, 4 streams) copying
+code went from 62 to 139 tok/s with no flags set, and prose turned speculation back off. Kernel
+choice is in the plan too but no planner chooses it yet: on this CPU AMX is fastest at every
+shape measured (1 to 256 rows).

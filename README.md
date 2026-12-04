@@ -11,8 +11,9 @@ An LLM inference engine, written from scratch in Rust.
 - **Forward pass generated from a model spec:** Hugging Face configs (Llama, Mistral, Qwen2, Qwen3, Qwen3-MoE) or a hand-written `insystem.json` build a graph of unfused ops; fusion passes rewrite it and it lowers to an inspectable, per-op-profiled program.
 - **GPU executor:** `--device cuda --kernels DIR` runs gpt-oss-style models (sinks, sliding windows, YaRN, MXFP4 experts) on one NVIDIA GPU with cuBLAS and a kernel package built offline by `tools/build-kernels.sh` (`kernels/cuda`).
 - **Kernel registry with live swapping (CPU):** kernels are named variants. `POST /admin/kernels` repacks the weights, checks the new kernels against the current ones on a probe batch, and keeps them only if they match.
-- **OpenAI-compatible server:** completions and chat, streaming, token-id prompts, `ignore_eos`, `/metrics`.
+- **OpenAI-compatible server:** completions and chat, streaming, token-id prompts, `ignore_eos`, `/metrics`; tools, `tool_calls` and `reasoning_content` in each model's own format (Harmony, Hermes); `response_format` JSON schemas and forced `tool_choice` as grammars (llguidance).
 - **N-gram speculative decoding:** `--num-speculative-tokens K`, greedy requests, output unchanged.
+- **Adaptive plan:** the engine measures its step costs and how often drafts would be right on the traffic it serves, and every `--adapt-every-s` (60) re-plans its speculation depth; `GET/POST /admin/plan` shows or sets the plan.
 - **Measurement built in:** `insystem bench` (offline throughput), `bench/serve_bench.py` (InferenceX fixed-length sweep and an AgentX-like multi-turn load against any OpenAI server), `insystem check` (greedy equivalence against transformers fp32, `--repeat` to rerun through the prefix cache and store).
 - **Autoresearch loop:** `tools/autoresearch.py` runs one experiment, `autoresearch/LOG.md` has one line per hypothesis and outcome, and `autoresearch/progress.png` charts the results.
 

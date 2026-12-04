@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-use insystem_core::{Engine, KvEvent, Request, RequestId, RequestOutput};
+use insystem_core::{Engine, KvEvent, Plan, Request, RequestId, RequestOutput, WorkloadProfile};
 use insystem_kernels::KernelSet;
 use crate::device::Device;
 use tokio::sync::{mpsc as amp, oneshot};
@@ -16,6 +17,23 @@ pub enum Cmd {
     /// KV events numbered above `after`.
     KvEvents { after: u64, reply: oneshot::Sender<serde_json::Value> },
     KvInfo(oneshot::Sender<serde_json::Value>),
+    GetPlan(oneshot::Sender<serde_json::Value>),
+    SetPlan { plan: Plan, reply: oneshot::Sender<Result<Plan, String>> },
+}
+
+/// Puts `next` into effect: its kernels, if it names any, only once they pass the probe check.
+fn apply(engine: &mut Engine<Device>, current: &mut Plan, mut next: Plan) -> Result<Plan, String> {
+    if next.matmul.is_some() || next.attention.is_some() {
+        let cur = engine.exec.kernels();
+        let name = |k: &Option<String>, field: &str| k.clone().or_else(|| cur.get(field).and_then(|v| v.as_str()).map(String::from)).unwrap_or_else(|| "auto".into());
+        let ks = KernelSet::by_names(&name(&next.matmul, "matmul"), &name(&next.attention, "attention"))?;
+        engine.exec.swap_kernels(ks, 1e-2).map_err(|e| e.to_string())?;
+    }
+    engine.sched.cfg.num_speculative_tokens = next.num_speculative_tokens;
+    next.version = current.version + 1;
+    eprintln!("plan {}: {} draft tokens{}", next.version, next.num_speculative_tokens, next.expected.map(|(n, o)| format!(" (expected {n:.0} decode tok/s, was {o:.0})")).unwrap_or_default());
+    *current = next.clone();
+    Ok(next)
 }
 
 /// The last `CAP` KV events, numbered from 1, for routers that poll.
@@ -46,14 +64,26 @@ impl EventLog {
     }
 }
 
-pub fn spawn(mut engine: Engine<Device>) -> mpsc::Sender<Cmd> {
+/// Runs `engine` on its own thread. With `adapt`, every that often it makes a plan from the
+/// workload measured since the last one, and applies it when it differs.
+pub fn spawn(mut engine: Engine<Device>, adapt: Option<Duration>) -> mpsc::Sender<Cmd> {
     let (tx, rx) = mpsc::channel::<Cmd>();
     std::thread::Builder::new()
         .name("engine".into())
         .spawn(move || {
             let mut streams: HashMap<RequestId, amp::UnboundedSender<RequestOutput>> = HashMap::new();
             let mut log = EventLog { events: VecDeque::new(), next: 0 };
+            let mut plan = Plan { version: 0, num_speculative_tokens: engine.sched.cfg.num_speculative_tokens, matmul: None, attention: None, expected: None };
+            let mut planned = Instant::now();
             loop {
+                if adapt.is_some_and(|d| planned.elapsed() >= d) {
+                    planned = Instant::now();
+                    let next = insystem_core::profile::plan(&engine.sched.profile, plan.num_speculative_tokens);
+                    engine.sched.profile = WorkloadProfile::new();
+                    if next.num_speculative_tokens != plan.num_speculative_tokens {
+                        let _ = apply(&mut engine, &mut plan, next);
+                    }
+                }
                 let mut cmds = Vec::new();
                 if !engine.has_work() {
                     match rx.recv() {
@@ -82,6 +112,12 @@ pub fn spawn(mut engine: Engine<Device>) -> mpsc::Sender<Cmd> {
                         Cmd::SwapKernels { matmul, attention, tol, reply } => {
                             let r = KernelSet::by_names(&matmul, &attention).and_then(|ks| engine.exec.swap_kernels(ks, tol).map_err(|e| e.to_string()));
                             let _ = reply.send(r);
+                        }
+                        Cmd::GetPlan(reply) => {
+                            let _ = reply.send(serde_json::json!({"plan": plan, "profile": engine.sched.profile, "adapt_every_s": adapt.map(|d| d.as_secs())}));
+                        }
+                        Cmd::SetPlan { plan: next, reply } => {
+                            let _ = reply.send(apply(&mut engine, &mut plan, next));
                         }
                         Cmd::KvEvents { after, reply } => {
                             log.push(engine.take_events());

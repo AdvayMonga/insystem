@@ -110,6 +110,10 @@ pub struct EngineArgs {
     /// Draft tokens per greedy sequence per step, proposed by n-gram lookup (0 = off).
     #[arg(long, default_value_t = 0)]
     pub num_speculative_tokens: usize,
+    /// Seconds between plans made from the measured workload (serve only; 0 = keep the settings
+    /// given). A plan sets the speculation depth.
+    #[arg(long, default_value_t = 60)]
+    pub adapt_every_s: u64,
     /// Steps in flight: 2 schedules the next step while one runs. The CPU executor runs a step
     /// inside submit, so it gains nothing from more than 1.
     #[arg(long, default_value_t = 1)]

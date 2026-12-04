@@ -42,6 +42,9 @@ pub struct Engine<E: Executor> {
     pub exec: E,
     pub stats: EngineStats,
     depth: usize,
+    /// Tokens of each step in flight, oldest first, and when the last result came back.
+    inflight_rows: std::collections::VecDeque<usize>,
+    last_result: Option<Instant>,
 }
 
 impl<E: Executor> Engine<E> {
@@ -78,7 +81,7 @@ impl<E: Executor> Engine<E> {
             kv,
             store,
         );
-        Ok(Self { sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth })
+        Ok(Self { sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth, inflight_rows: Default::default(), last_result: None })
     }
 
     pub fn add_request(&mut self, req: Request) -> anyhow::Result<()> {
@@ -111,15 +114,22 @@ impl<E: Executor> Engine<E> {
             self.stats.steps += 1;
             self.stats.scheduled_tokens += delta.seqs.iter().map(|s| s.num_tokens as u64).sum::<u64>();
             self.stats.prefill_tokens += delta.seqs.iter().filter(|s| s.num_tokens > 1).map(|s| s.num_tokens as u64).sum::<u64>();
+            self.inflight_rows.push_back(delta.seqs.iter().map(|s| s.num_tokens as usize).sum());
             self.exec.submit(delta)?;
         }
         let t1 = Instant::now();
         if self.sched.num_inflight() == 0 {
+            self.last_result = None;
             self.stats.sched_time += t1 - t0;
             return Ok(std::mem::take(&mut self.sched.aborted));
         }
         let res = self.exec.wait()?;
         let t2 = Instant::now();
+        // A step's time is the gap between results while the executor stays busy, or the time
+        // from its scheduling for the first; its rows are its tokens and the drafts it ran.
+        let rows = self.inflight_rows.pop_front().unwrap_or(0) + res.seqs.iter().map(|s| s.num_drafts as usize).sum::<usize>();
+        self.sched.profile.record_step(rows, (t2 - self.last_result.unwrap_or(t0)).as_secs_f64());
+        self.last_result = Some(t2);
         let results = self.sched.update(&res)?;
         self.stats.sampled_tokens += results.iter().map(|r| r.new_tokens.len() as u64).sum::<u64>();
         self.stats.cached_prompt_tokens += results.iter().map(|r| r.num_cached_tokens as u64).sum::<u64>();

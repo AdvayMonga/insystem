@@ -16,7 +16,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use insystem_core::{Constraint, Request, RequestOutput, SamplingParams};
+use insystem_core::{Constraint, Plan, Request, RequestOutput, SamplingParams};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc as amp, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -64,7 +64,8 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     };
     // The server publishes prefix changes at /kv/events.
     engine.sched.kv.publish_events = true;
-    let tx = engine_thread::spawn(engine);
+    let adapt = (args.adapt_every_s > 0).then(|| std::time::Duration::from_secs(args.adapt_every_s));
+    let tx = engine_thread::spawn(engine, adapt);
     let app = Arc::new(App { tx, codec, grammars, next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
@@ -76,6 +77,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
             .route("/v1/chat/completions", post(chat))
             .route("/metrics", get(metrics))
             .route("/admin/kernels", post(swap_kernels))
+            .route("/admin/plan", get(get_plan).post(set_plan))
             .route("/kv/events", get(kv_events))
             .route("/kv/info", get(kv_info))
             .with_state(app.clone());
@@ -171,6 +173,35 @@ async fn swap_kernels(State(app): State<Shared>, Json(body): Json<Value>) -> Res
     }
     match rx.await {
         Ok(Ok(e)) => Json(json!({"ok": true, "probe_rel_error": e})).into_response(),
+        Ok(Err(e)) => err(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
+    }
+}
+
+/// The plan the engine runs and the workload profile the next plan will be made from.
+async fn get_plan(State(app): State<Shared>) -> Response {
+    let (tx, rx) = oneshot::channel();
+    if app.tx.send(Cmd::GetPlan(tx)).is_err() {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
+    }
+    match rx.await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
+    }
+}
+
+/// Applies a plan; kernels in it are checked on a probe batch first.
+async fn set_plan(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
+    let plan: Plan = match serde_json::from_value(body) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    let (tx, rx) = oneshot::channel();
+    if app.tx.send(Cmd::SetPlan { plan, reply: tx }).is_err() {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
+    }
+    match rx.await {
+        Ok(Ok(p)) => Json(p).into_response(),
         Ok(Err(e)) => err(StatusCode::UNPROCESSABLE_ENTITY, e),
         Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
     }

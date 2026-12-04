@@ -10,6 +10,7 @@ pub mod engine;
 pub mod kv;
 pub mod kvcache;
 pub mod plan;
+pub mod profile;
 pub mod request;
 pub mod rows;
 pub mod scheduler;
@@ -18,6 +19,7 @@ pub mod store;
 
 pub use engine::{Engine, EngineConfig, EngineStats};
 pub use kvcache::{GroupSpec, KvCache, KvKind, Tables, NULL_BLOCK};
+pub use profile::{Plan, WorkloadProfile};
 pub use plan::{BatchPlan, Sampled, SamplerSpec, SeqSlice};
 pub use request::{Constraint, FinishReason, Grammar, Request, RequestId, RequestOutput, SamplingParams};
 pub use rows::Rows;
