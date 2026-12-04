@@ -35,6 +35,9 @@ struct App {
     codec: Option<TextCodec>,
     grammars: Option<Grammars>,
     metrics: Arc<Metrics>,
+    /// Requests held at once before new ones are answered 429.
+    max_in_flight: usize,
+    timeout: Option<std::time::Duration>,
     next_id: AtomicU64,
     model: String,
     draining: AtomicBool,
@@ -69,7 +72,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     engine.sched.kv.publish_events = true;
     let adapt = (args.adapt_every_s > 0).then(|| std::time::Duration::from_secs(args.adapt_every_s));
     let tx = engine_thread::spawn(engine, adapt);
-    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
+    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
         let router = Router::new()
@@ -130,6 +133,15 @@ pub async fn shutdown_signal() {
 
 fn draining(app: &App) -> Option<Response> {
     app.draining.load(Ordering::Relaxed).then(|| err(StatusCode::SERVICE_UNAVAILABLE, "draining"))
+}
+
+/// The answer to a new generation request this server will not take: 503 while draining, 429
+/// with `Retry-After` when it already holds as many requests as it may.
+fn refuse(app: &App) -> Option<Response> {
+    draining(app).or_else(|| {
+        (app.metrics.in_flight() >= app.max_in_flight)
+            .then(|| (StatusCode::TOO_MANY_REQUESTS, [(axum::http::header::RETRY_AFTER, "1")], Json(json!({"error": {"message": "overloaded"}}))).into_response())
+    })
 }
 
 async fn ready(State(app): State<Shared>) -> Response {
@@ -243,7 +255,7 @@ fn sampling_params(b: &Value) -> SamplingParams {
 
 /// Turns streamed token ids into text deltas, holding back incomplete UTF-8.
 async fn completions(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    if let Some(r) = draining(&app) {
+    if let Some(r) = refuse(&app) {
         return r;
     }
     let prompt = match body.get("prompt") {
@@ -324,7 +336,7 @@ pub fn render_chat(codec: &TextCodec, body: &Value) -> Result<String, String> {
 }
 
 async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    if let Some(r) = draining(&app) {
+    if let Some(r) = refuse(&app) {
         return r;
     }
     let Some(codec) = &app.codec else { return err(StatusCode::BAD_REQUEST, "no tokenizer loaded") };
@@ -352,6 +364,14 @@ fn constraint(app: &App, body: &Value, format: Format, think: grammar::Think) ->
     let g = app.grammars.as_ref().ok_or("structured output needs the model's tokenizer")?;
     let lark = grammar::lark(format, think, &t)?;
     g.constraint(&lark).map(Some).map_err(|e| format!("grammar: {e}"))
+}
+
+/// The next output of a request, or `Err` once `deadline` has passed.
+async fn recv_until(rx: &mut amp::UnboundedReceiver<RequestOutput>, deadline: Option<tokio::time::Instant>) -> Result<Option<RequestOutput>, ()> {
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d, rx.recv()).await.map_err(|_| ()),
+        None => Ok(rx.recv().await),
+    }
 }
 
 /// A chat message (`message` or a stream's `delta`) for some of a reply.
@@ -397,13 +417,21 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Pars
     let model = app.model.clone();
     let object = if is_chat { "chat.completion" } else { "text_completion" };
     let mut track = Tracker::new(app.metrics.clone(), rid.clone(), session, n_prompt);
+    let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
+    let timed_out = || format!("request timed out after {}s", app.timeout.map_or(0, |t| t.as_secs()));
     if !stream {
         let decode = |ids: &[u32], keep: bool| app.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
         let mut det = Detok::default();
         let (mut text, mut deltas, mut n_out) = (String::new(), Vec::new(), 0);
         let mut finish = None;
         let mut cached = 0;
-        while let Some(o) = rx.recv().await {
+        loop {
+            let Ok(next) = recv_until(&mut rx, deadline).await else {
+                let _ = app.tx.send(Cmd::Abort(id));
+                track.finish("timeout");
+                return err(StatusCode::GATEWAY_TIMEOUT, timed_out());
+            };
+            let Some(o) = next else { break };
             n_out += o.new_tokens.len();
             track.tokens(o.new_tokens.len(), o.num_cached_tokens);
             match &mut parser {
@@ -442,11 +470,20 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Pars
     let (etx, erx) = amp::unbounded_channel::<Event>();
     let chunk_obj = if is_chat { "chat.completion.chunk" } else { "text_completion" };
     let codec_app = app.clone();
+    let timeout_msg = timed_out();
     tokio::spawn(async move {
         let decode = |ids: &[u32], keep: bool| codec_app.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
         let mut det = Detok::default();
         let (mut cached, mut n_out, mut calls, mut first) = (0, 0, 0, true);
-        while let Some(o) = rx.recv().await {
+        loop {
+            let Ok(next) = recv_until(&mut rx, deadline).await else {
+                let _ = codec_app.tx.send(Cmd::Abort(id));
+                track.finish("timeout");
+                let _ = etx.send(Event::default().data(json!({"error": {"message": timeout_msg, "type": "timeout"}}).to_string()));
+                let _ = etx.send(Event::default().data("[DONE]"));
+                return;
+            };
+            let Some(o) = next else { return };
             track.tokens(o.new_tokens.len(), o.num_cached_tokens);
             cached += o.num_cached_tokens;
             n_out += o.new_tokens.len();

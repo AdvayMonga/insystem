@@ -52,7 +52,7 @@ def make_model(tok_dir, out):
     h, inter, layers, heads, kv, hd = 64, 128, 2, 4, 2, 16
     cfg = {"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "vocab_size": src["vocab_size"], "hidden_size": h,
            "intermediate_size": inter, "num_hidden_layers": layers, "num_attention_heads": heads, "num_key_value_heads": kv,
-           "head_dim": hd, "max_position_embeddings": 4096, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+           "head_dim": hd, "max_position_embeddings": 16384, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
            "tie_word_embeddings": True, "torch_dtype": "bfloat16", "bos_token_id": src.get("bos_token_id"),
            "eos_token_id": src.get("eos_token_id")}
     os.makedirs(out, exist_ok=True)
@@ -233,6 +233,39 @@ def drain(engine, proc):
     check("exits 0 after drain", code == 0, code)
 
 
+def overload(engine, router):
+    """One slot, no queue, a 1 s timeout: a second request is refused 429 (also through the
+    router), and the long one is cut off by the timeout."""
+    out = {}
+
+    def long():
+        try:
+            out["events"] = stream(engine + "/v1/completions", {"prompt": "x", "max_tokens": 8000, "ignore_eos": True})
+        except OSError as e:
+            out["events"] = [str(e)]
+    t = threading.Thread(target=long)
+    t.start()
+    time.sleep(0.3)
+    req = urllib.request.Request(engine + "/v1/completions", json.dumps({"prompt": "y", "max_tokens": 1}).encode(), {"content-type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=30)
+        status, retry = 200, None
+    except urllib.error.HTTPError as e:
+        status, retry = e.code, e.headers.get("retry-after")
+    check("429 when full", status == 429 and retry == "1", (status, retry))
+    status, r = call(router + "/v1/completions", {"prompt": "y", "max_tokens": 1})
+    check("429 through the router", status == 429, (status, r))
+    t.join(60)
+    events = out.get("events", [])
+    check("timeout ends the stream", len(events) >= 2 and "timed out" in events[-2] and events[-1] == "[DONE]", events[-2:])
+    status, r = call(engine + "/v1/completions", {"prompt": "y", "max_tokens": 8000, "ignore_eos": True})
+    check("504 on timeout", status == 504, (status, str(r)[:200]))
+    status, r = call(engine + "/v1/completions", {"prompt": "y", "max_tokens": 2})
+    check("serves again after timeouts", status == 200, (status, r))
+    status, m = call(engine + "/metrics")
+    check("timeouts counted", 'insystem_requests_finished_total{reason="timeout"} 2' in str(m), str(m)[:300])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="target/release/insystem")
@@ -241,11 +274,15 @@ def main():
     work = tempfile.mkdtemp()
     model = os.path.join(work, "tiny-chat")
     make_model(a.tokenizer, model)
-    ep, rp = free_port(), free_port()
+    ep, rp, sp, srp = free_port(), free_port(), free_port(), free_port()
     engine, router = f"http://127.0.0.1:{ep}", f"http://127.0.0.1:{rp}"
     log = open(os.path.join(work, "engine.log"), "w")
     eng = subprocess.Popen([a.bin, "serve", "--model", model, "--addr", f"127.0.0.1:{ep}", "--max-model-len", "2048", "--kv-cache-gb", "0.5"], stdout=log, stderr=log)
     rtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{rp}", "--engine", engine], stdout=log, stderr=log)
+    small, small_router = f"http://127.0.0.1:{sp}", f"http://127.0.0.1:{srp}"
+    sml = subprocess.Popen([a.bin, "serve", "--model", model, "--addr", f"127.0.0.1:{sp}", "--max-model-len", "8192", "--kv-cache-gb", "0.5",
+                            "--max-num-seqs", "1", "--max-queued-requests", "0", "--request-timeout-s", "1"], stdout=log, stderr=log)
+    srtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{srp}", "--engine", small], stdout=log, stderr=log)
     try:
         wait_ready(engine, eng)
         for _ in range(100):
@@ -256,8 +293,10 @@ def main():
                 time.sleep(0.1)
         run_checks(engine, router)
         drain(engine, eng)
+        wait_ready(small, sml)
+        overload(small, small_router)
     finally:
-        for p in (eng, rtr):
+        for p in (eng, rtr, sml, srtr):
             if p.poll() is None:
                 p.kill()
         log.close()

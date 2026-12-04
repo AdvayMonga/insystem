@@ -434,3 +434,13 @@ global state for what is a few counters and three fixed-bucket histograms. Every
 request writes one log line (id, session, finish reason, tokens, cached tokens, latency);
 `--log-json` makes every line a JSON object for a log pipeline, and the chart turns it on and
 annotates engine pods for scraping.
+
+**D47. An engine bounds what it holds and refuses the rest with 429.** It answers a new
+request 429 with `Retry-After: 1` once it holds `max_num_seqs + max_queued_requests` (1024)
+requests, so overload shows up as a fast, retryable refusal instead of a growing queue whose
+latency no client asked for. The count is of requests the server is answering, kept by the
+HTTP layer, so it needs no round trip to the engine thread. The router tries another engine
+on a 429 without marking the first down (it is busy, not broken) and passes the 429 on when
+none can take it; a 503 (draining) still marks an engine down. `--request-timeout-s` (off by
+default: agent turns can be long) aborts a request in the engine and answers 504, or ends a
+stream with an error event.

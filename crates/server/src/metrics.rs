@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -56,9 +57,14 @@ struct Inner {
 }
 
 #[derive(Default)]
-pub struct Metrics(Mutex<Inner>);
+pub struct Metrics(Mutex<Inner>, AtomicUsize);
 
 impl Metrics {
+    /// Requests started and not yet finished.
+    pub fn in_flight(&self) -> usize {
+        self.1.load(Ordering::Relaxed)
+    }
+
     pub fn http(&self, path: &str, status: u16) {
         *self.0.lock().expect("metrics lock").http.entry((path.to_string(), status)).or_default() += 1;
     }
@@ -89,6 +95,7 @@ impl Metrics {
         let mut gauge = |name: &str, help: &str, v: f64| {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}");
         };
+        gauge("insystem_requests_in_flight", "Requests the server holds: queued, running or being answered.", self.in_flight() as f64);
         gauge("insystem_requests_running", "Requests being computed.", f("running"));
         gauge("insystem_requests_waiting", "Requests queued for admission.", f("waiting"));
         let sum = |k: &str| stats.get(k).and_then(Value::as_array).map_or(0.0, |a| a.iter().filter_map(Value::as_f64).sum());
@@ -121,6 +128,7 @@ pub struct Tracker {
 impl Tracker {
     pub fn new(m: Arc<Metrics>, id: String, session: Option<String>, prompt: usize) -> Self {
         let now = Instant::now();
+        m.1.fetch_add(1, Ordering::Relaxed);
         Self { m, id, session, start: now, first: None, last: now, prompt, cached: 0, out: 0, done: false }
     }
 
@@ -160,6 +168,7 @@ impl Tracker {
             m.generation_tokens += self.out as u64;
             *m.finished.entry(reason.to_string()).or_default() += 1;
         }
+        self.m.1.fetch_sub(1, Ordering::Relaxed);
         crate::log::info(
             "request",
             json!({"id": self.id, "session": self.session, "finish": reason, "prompt_tokens": self.prompt, "cached_tokens": self.cached,

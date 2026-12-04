@@ -5,8 +5,9 @@
 //! A session is named by the client's affinity header (`X-Session-ID`, `X-Correlation-ID`,
 //! `X-Dynamo-Session-ID` or `X-SMG-Routing-Key`, the first present). Requests without one go
 //! to the least-loaded engine. Responses, streamed or not, pass through unchanged. An engine
-//! that cannot be reached is skipped for `DOWN_FOR`; its sessions move to other engines, and
-//! the request is retried once elsewhere.
+//! that cannot be reached or is draining (503) is skipped for `DOWN_FOR`; its sessions move to
+//! other engines, and the request is retried once elsewhere. A request an engine refuses as
+//! overloaded (429) is retried once elsewhere without marking it down.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -147,7 +148,8 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
     let session = session_of(&parts.headers);
     let path = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
     let mut skip = None;
-    for _ in 0..2 {
+    let mut overloaded = false;
+    for attempt in 0..2 {
         let placed = s.0.lock().expect("router table lock").place(session.as_deref(), skip);
         let Some(e) = placed else { break };
         let slot = Slot(s.clone(), e);
@@ -163,6 +165,11 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
             Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
                 crate::log::warn("engine unavailable", json!({"engine": url}));
                 s.0.lock().expect("router table lock").engines[e].down_until = Some(Instant::now() + DOWN_FOR);
+                skip = Some(e);
+            }
+            // A full engine is not down: try another, else pass its answer on.
+            Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS && attempt == 0 => {
+                overloaded = true;
                 skip = Some(e);
             }
             Ok(resp) => {
@@ -187,6 +194,9 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                 skip = Some(e);
             }
         }
+    }
+    if overloaded {
+        return (StatusCode::TOO_MANY_REQUESTS, [(axum::http::header::RETRY_AFTER, "1")], Json(json!({"error": {"message": "overloaded"}}))).into_response();
     }
     (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "no engine available"}}))).into_response()
 }

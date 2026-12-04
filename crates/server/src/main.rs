@@ -88,6 +88,12 @@ pub struct EngineArgs {
     pub model: PathBuf,
     #[arg(long, default_value_t = 64)]
     pub max_num_seqs: usize,
+    /// Requests the server holds beyond `max_num_seqs` (serve only); more are answered 429.
+    #[arg(long, default_value_t = 1024)]
+    pub max_queued_requests: usize,
+    /// Seconds a request may take before it is aborted and answered 504 (serve only; 0 = none).
+    #[arg(long, default_value_t = 0)]
+    pub request_timeout_s: u64,
     #[arg(long, default_value_t = 512)]
     pub max_num_batched_tokens: usize,
     /// Longest sequence, prompt and output; defaults to the model's own limit, which it may not exceed.
