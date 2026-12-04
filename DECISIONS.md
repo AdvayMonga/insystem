@@ -498,3 +498,10 @@ command, as with a hung device or a deadlock. Exiting (code 70) loses the reques
 which a stuck engine had lost anyway, and lets Kubernetes or systemd restart it and the router
 send its sessions elsewhere; an engine that kept answering HTTP while its thread was dead would
 hold requests forever.
+
+**D55. Soak and chaos run in CI, a minute long.** `tools/soak.py` sends mixed agent-like
+traffic (streams, clients leaving mid-answer, `n`, forced tool calls, stop strings, long and bad
+prompts) through the router to two engines and kills one every 20 s. Only streams the killed
+engine was answering may fail; afterwards both engines must hold nothing and the survivor's
+memory must be flat. A minute in CI catches leaks and recovery bugs on every change; longer
+runs use `--minutes`.

@@ -39,6 +39,8 @@ jobs:
           for m in tok/*/; do python tools/template_parity.py --model "$m" --request tests/chat/tools.json; done
       - name: server end to end (API, structured output, router, drain)
         run: python tools/e2e.py --bin target/release/insystem --tokenizer tok/Qwen3-1.7B
+      - name: soak under mixed load with an engine killed and restarted
+        run: python tools/soak.py --bin target/release/insystem --tokenizer tok/Qwen3-1.7B --minutes 1
       - run: python tools/make_tiny.py --out tiny
       - name: check
         run: |
