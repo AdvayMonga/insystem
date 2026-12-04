@@ -31,7 +31,7 @@ fn apply(engine: &mut Engine<Device>, current: &mut Plan, mut next: Plan) -> Res
     }
     engine.sched.cfg.num_speculative_tokens = next.num_speculative_tokens;
     next.version = current.version + 1;
-    eprintln!("plan {}: {} draft tokens{}", next.version, next.num_speculative_tokens, next.expected.map(|(n, o)| format!(" (expected {n:.0} decode tok/s, was {o:.0})")).unwrap_or_default());
+    crate::log::info("plan", serde_json::json!({"version": next.version, "num_speculative_tokens": next.num_speculative_tokens, "matmul": next.matmul, "attention": next.attention, "expected_decode_tok_s": next.expected.map(|e| e.0), "current_decode_tok_s": next.expected.map(|e| e.1)}));
     *current = next.clone();
     Ok(next)
 }
@@ -103,7 +103,7 @@ pub fn spawn(mut engine: Engine<Device>, adapt: Option<Duration>) -> mpsc::Sende
                                     streams.insert(id, tx);
                                 }
                                 Err(e) => {
-                                    eprintln!("rejected request {id}: {e}");
+                                    crate::log::warn("rejected request", serde_json::json!({"id": id, "error": e.to_string()}));
                                     let _ = tx.send(RequestOutput { id, new_tokens: vec![], logprobs: vec![], finished: Some(insystem_core::FinishReason::Abort), num_prompt_tokens: 0, num_cached_tokens: 0 });
                                 }
                             }
@@ -149,6 +149,10 @@ pub fn spawn(mut engine: Engine<Device>, adapt: Option<Duration>) -> mpsc::Sende
                                 "waiting": engine.sched.num_waiting(),
                                 "preemptions": engine.sched.num_preemptions,
                                 "kv_free_blocks": engine.sched.kv.num_free(),
+                                "kv_total_blocks": insystem_core::Executor::cache_spec(&engine.exec).groups.iter().map(|g| g.num_blocks).collect::<Vec<_>>(),
+                                "spec_proposed": engine.sched.spec_proposed,
+                                "spec_accepted": engine.sched.spec_accepted,
+                                "plan": plan,
                                 "kv_cached_blocks": engine.sched.kv.num_cached(),
                                 "kv_store_entries": engine.sched.store.lock().map(|s| s.len()).unwrap_or(0),
                                 "inflight_steps": engine.sched.num_inflight(),
@@ -178,7 +182,7 @@ pub fn spawn(mut engine: Engine<Device>, adapt: Option<Duration>) -> mpsc::Sende
                         }
                     }
                     Err(e) => {
-                        eprintln!("engine step failed: {e:#}");
+                        crate::log::error("engine step failed", serde_json::json!({"error": format!("{e:#}")}));
                         std::process::exit(1);
                     }
                 }

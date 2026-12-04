@@ -1,5 +1,5 @@
 //! OpenAI-compatible HTTP API: `/v1/completions`, `/v1/chat/completions` (streaming and not),
-//! `/v1/models`, `/health` (alive), `/ready` (taking requests), `/metrics`, `/admin/kernels` to
+//! `/v1/models`, `/health` (alive), `/ready` (taking requests), `/metrics` (Prometheus), `/stats` (JSON), `/admin/kernels` to
 //! switch kernels on the live engine, and `/kv/events` and `/kv/info` for cache-aware routers.
 //!
 //! On SIGTERM or Ctrl-C the server drains: `/ready` and new generation requests answer 503 (a
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,6 +25,8 @@ use tokio_stream::StreamExt;
 use crate::engine_thread::{self, Cmd};
 use crate::grammar::{self, Grammars};
 use crate::reply::{Delta, Detok, Format, Parser};
+use crate::log;
+use crate::metrics::{Metrics, Tracker};
 use crate::text::TextCodec;
 use crate::EngineArgs;
 
@@ -32,6 +34,7 @@ struct App {
     tx: mpsc::Sender<Cmd>,
     codec: Option<TextCodec>,
     grammars: Option<Grammars>,
+    metrics: Arc<Metrics>,
     next_id: AtomicU64,
     model: String,
     draining: AtomicBool,
@@ -47,7 +50,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     let codec = match TextCodec::load(&args.model) {
         Ok(c) => Some(c),
         Err(e) => {
-            eprintln!("no tokenizer ({e}); prompts must be token id arrays");
+            log::warn("no tokenizer; prompts must be token id arrays", json!({"error": e.to_string()}));
             None
         }
     };
@@ -57,7 +60,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     let grammars = match codec.as_ref().map(|_| Grammars::new(&args.model.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids)) {
         Some(Ok(g)) => Some(g),
         Some(Err(e)) => {
-            eprintln!("no structured output ({e})");
+            log::warn("no structured output", json!({"error": e.to_string()}));
             None
         }
         None => None,
@@ -66,7 +69,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     engine.sched.kv.publish_events = true;
     let adapt = (args.adapt_every_s > 0).then(|| std::time::Duration::from_secs(args.adapt_every_s));
     let tx = engine_thread::spawn(engine, adapt);
-    let app = Arc::new(App { tx, codec, grammars, next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
+    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
         let router = Router::new()
@@ -76,17 +79,19 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
             .route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat))
             .route("/metrics", get(metrics))
+            .route("/stats", get(stats))
             .route("/admin/kernels", post(swap_kernels))
             .route("/admin/plan", get(get_plan).post(set_plan))
             .route("/kv/events", get(kv_events))
             .route("/kv/info", get(kv_info))
+            .layer(axum::middleware::from_fn_with_state(app.clone(), count_responses))
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
-        eprintln!("serving on http://{addr}");
+        log::info("serving", json!({"addr": addr}));
         axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 shutdown_signal().await;
-                eprintln!("draining");
+                log::info("draining", Value::Null);
                 app.draining.store(true, Ordering::Relaxed);
                 // Keep answering (503 to new work) until the engine has finished what it holds;
                 // then the server stops accepting and waits for responses still being written.
@@ -135,8 +140,24 @@ async fn models(State(app): State<Shared>) -> Json<Value> {
     Json(json!({"object": "list", "data": [{"id": app.model, "object": "model", "owned_by": "insystem"}]}))
 }
 
-async fn metrics(State(app): State<Shared>) -> Response {
+/// The engine's counters and gauges as JSON.
+async fn stats(State(app): State<Shared>) -> Response {
     ask(&app, Cmd::Stats).await
+}
+
+/// Request and engine metrics in the Prometheus text format.
+async fn metrics(State(app): State<Shared>) -> Response {
+    let (reply, rx) = oneshot::channel();
+    let stats = if app.tx.send(Cmd::Stats(reply)).is_ok() { rx.await.unwrap_or(Value::Null) } else { Value::Null };
+    ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], app.metrics.render(&stats)).into_response()
+}
+
+/// Counts every response by its route and status.
+async fn count_responses(State(app): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let path = req.extensions().get::<axum::extract::MatchedPath>().map_or("unmatched", |p| p.as_str()).to_string();
+    let r = next.run(req).await;
+    app.metrics.http(&path, r.status().as_u16());
+    r
 }
 
 /// `GET /kv/events?after=N`: prefix changes numbered above N (vLLM's event shapes), for routers.
@@ -221,7 +242,7 @@ fn sampling_params(b: &Value) -> SamplingParams {
 }
 
 /// Turns streamed token ids into text deltas, holding back incomplete UTF-8.
-async fn completions(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
+async fn completions(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if let Some(r) = draining(&app) {
         return r;
     }
@@ -245,7 +266,7 @@ async fn completions(State(app): State<Shared>, Json(body): Json<Value>) -> Resp
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    run(app, body, prompt, None, constraint).await
+    run(app, body, prompt, None, constraint, crate::router::session_of(&headers)).await
 }
 
 /// A message's text: a string, or the concatenation of a list of `{"type": "text"}` parts.
@@ -302,7 +323,7 @@ pub fn render_chat(codec: &TextCodec, body: &Value) -> Result<String, String> {
     codec.chat_prompt(&msgs, tools, &kwargs).map_err(|e| e.to_string())
 }
 
-async fn chat(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
+async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if let Some(r) = draining(&app) {
         return r;
     }
@@ -321,7 +342,7 @@ async fn chat(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
     let parser = Parser::new(format, &text, codec.harmony_tokens());
-    run(app, body, prompt, Some(parser), constraint).await
+    run(app, body, prompt, Some(parser), constraint, crate::router::session_of(&headers)).await
 }
 
 /// The grammar a request's `response_format` or `tool_choice` holds its reply to, for a reply
@@ -361,7 +382,7 @@ fn chat_delta(deltas: &[Delta], calls: &mut usize, rid: &str) -> Value {
 
 /// Runs a request and answers it: as a completion, or with `parser` as a chat completion; its
 /// output held to `constraint` when given.
-async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Parser>, constraint: Option<Constraint>) -> Response {
+async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Parser>, constraint: Option<Constraint>, session: Option<String>) -> Response {
     let is_chat = parser.is_some();
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let params = sampling_params(&body);
@@ -375,6 +396,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Pars
     let rid = format!("{}-{id}", if is_chat { "chatcmpl" } else { "cmpl" });
     let model = app.model.clone();
     let object = if is_chat { "chat.completion" } else { "text_completion" };
+    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), session, n_prompt);
     if !stream {
         let decode = |ids: &[u32], keep: bool| app.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
         let mut det = Detok::default();
@@ -383,6 +405,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Pars
         let mut cached = 0;
         while let Some(o) = rx.recv().await {
             n_out += o.new_tokens.len();
+            track.tokens(o.new_tokens.len(), o.num_cached_tokens);
             match &mut parser {
                 Some(p) => deltas.extend(p.push(&decode, &o.new_tokens)),
                 None => text += &det.push(&decode, &o.new_tokens),
@@ -393,6 +416,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Pars
                 break;
             }
         }
+        track.finish(finish.unwrap_or("abort"));
         let choice = match &mut parser {
             Some(p) => {
                 deltas.extend(p.finish(&decode));
@@ -423,6 +447,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Pars
         let mut det = Detok::default();
         let (mut cached, mut n_out, mut calls, mut first) = (0, 0, 0, true);
         while let Some(o) = rx.recv().await {
+            track.tokens(o.new_tokens.len(), o.num_cached_tokens);
             cached += o.num_cached_tokens;
             n_out += o.new_tokens.len();
             let fin = o.finished.map(|f| f.as_str());
@@ -446,7 +471,8 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Pars
                 let _ = codec_app.tx.send(Cmd::Abort(id));
                 return;
             }
-            if o.finished.is_some() {
+            if let Some(f) = o.finished {
+                track.finish(f.as_str());
                 if include_usage {
                     let u = json!({"id": rid, "object": chunk_obj, "model": model, "choices": [],
                         "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out,

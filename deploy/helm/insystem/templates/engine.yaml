@@ -41,6 +41,9 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ toJson .Values.engine.config | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: /metrics
       labels:
         {{- include "insystem.labels" . | nindent 8 }}
         app.kubernetes.io/component: engine
@@ -54,6 +57,7 @@ spec:
             - serve
             - --config=/etc/insystem/engine.toml
             - --addr=0.0.0.0:8000
+            - --log-json
             - --model=/model
             {{- if eq .Values.device "cuda" }}
             - --device=cuda

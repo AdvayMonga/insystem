@@ -425,3 +425,12 @@ prompt whose reasoning is already closed (thinking turned off) gets no second `<
 `tools/e2e.py` serves a two-layer random Qwen3 with the real Qwen3 tokenizer behind the router
 and checks every endpoint, structured output, sessions, plans and a drain under load; with
 random weights, every JSON value and tool call in a reply comes from the grammar.
+
+**D46. Metrics are Prometheus text, written by hand; logs are lines on stderr.** `/metrics`
+serves request histograms the HTTP layer keeps (time to first token, inter-token latency,
+request latency) beside the engine's counters and gauges, read from the same snapshot as
+`/stats`, the JSON a router or a person reads. A metrics library would add a registry and
+global state for what is a few counters and three fixed-bucket histograms. Every finished
+request writes one log line (id, session, finish reason, tokens, cached tokens, latency);
+`--log-json` makes every line a JSON object for a log pipeline, and the chart turns it on and
+annotates engine pods for scraping.

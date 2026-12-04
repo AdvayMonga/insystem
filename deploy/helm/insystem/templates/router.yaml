@@ -25,6 +25,7 @@ spec:
           args:
             - router
             - --addr=0.0.0.0:8000
+            - --log-json
             {{- $name := include "insystem.name" . }}
             {{- range $i := until (int .Values.engine.replicas) }}
             - --engine=http://{{ $name }}-engine-{{ $i }}.{{ $name }}-engine:8000

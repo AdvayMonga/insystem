@@ -119,7 +119,7 @@ pub fn run(a: RouterArgs) -> anyhow::Result<()> {
             .route("/v1/chat/completions", post(forward))
             .with_state(shared);
         let listener = tokio::net::TcpListener::bind(&a.addr).await?;
-        eprintln!("routing on http://{} to {} engines", a.addr, a.engines.len());
+        crate::log::info("routing", json!({"addr": a.addr, "engines": a.engines}));
         axum::serve(listener, app).with_graceful_shutdown(crate::http::shutdown_signal()).await?;
         Ok(())
     })
@@ -136,7 +136,8 @@ async fn stats(State(s): State<Shared>) -> Json<serde_json::Value> {
     }))
 }
 
-fn session_of(h: &HeaderMap) -> Option<String> {
+/// The session a request names in its affinity header, if any.
+pub fn session_of(h: &HeaderMap) -> Option<String> {
     SESSION_HEADERS.iter().find_map(|k| h.get(*k)).and_then(|v| v.to_str().ok()).map(String::from)
 }
 
@@ -160,7 +161,7 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
         match rb.send().await {
             // A draining or overloaded engine answers 503: try another.
             Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
-                eprintln!("engine {url} unavailable");
+                crate::log::warn("engine unavailable", json!({"engine": url}));
                 s.0.lock().expect("router table lock").engines[e].down_until = Some(Instant::now() + DOWN_FOR);
                 skip = Some(e);
             }
@@ -179,7 +180,7 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                 return out.body(Body::from_stream(stream)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
             }
             Err(err) => {
-                eprintln!("engine {url} unreachable: {err}");
+                crate::log::warn("engine unreachable", json!({"engine": url, "error": err.to_string()}));
                 let mut t = s.0.lock().expect("router table lock");
                 t.engines[e].down_until = Some(Instant::now() + DOWN_FOR);
                 drop(t);

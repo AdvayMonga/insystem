@@ -7,6 +7,8 @@ mod http;
 mod kbench;
 mod replay;
 mod grammar;
+mod log;
+mod metrics;
 mod reply;
 mod router;
 mod text;
@@ -24,6 +26,9 @@ use insystem_runtime::{CpuExecutor, ExecutorConfig};
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+    /// Log one JSON object per line.
+    #[arg(long, global = true)]
+    log_json: bool,
 }
 
 #[derive(Subcommand)]
@@ -169,22 +174,24 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
         }
     };
     let spec = exec.spec();
-    eprintln!(
-        "loaded {} ({:.2}B params, {} layers) in {:.1}s; kernels {}; KV groups {:?}, {} tokens per block",
-        spec.name,
-        spec.num_params() as f64 / 1e9,
-        spec.layers.len(),
-        t0.elapsed().as_secs_f64(),
-        exec.kernels(),
-        insystem_core::Executor::cache_spec(&exec).groups.iter().map(|g| (g.kind, g.num_blocks)).collect::<Vec<_>>(),
-        a.block_size
+    log::info(
+        "loaded",
+        serde_json::json!({
+            "model": spec.name,
+            "params_b": (spec.num_params() as f64 / 1e9 * 100.0).round() / 100.0,
+            "layers": spec.layers.len(),
+            "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+            "kernels": exec.kernels(),
+            "kv_groups": format!("{:?}", insystem_core::Executor::cache_spec(&exec).groups.iter().map(|g| (g.kind, g.num_blocks)).collect::<Vec<_>>()),
+            "block_size": a.block_size,
+        }),
     );
     // Unless set, the longest sequence is the model's limit or what the KV cache holds, if less.
     let cache = insystem_core::Executor::cache_spec(&exec);
     let held = cache.groups.iter().filter(|g| g.kind == insystem_core::KvKind::Full).map(|g| g.num_blocks * cache.block_size).min().unwrap_or(usize::MAX);
     let max_model_len = match a.max_model_len {
         None if held < max_model_len => {
-            eprintln!("max_model_len {held}: what the KV cache holds (the model allows {max_model_len}; raise --kv-cache-gb for more)");
+            log::info("max_model_len set to what the KV cache holds; raise --kv-cache-gb for more", serde_json::json!({"max_model_len": held, "model_allows": max_model_len}));
             held
         }
         _ => max_model_len,
@@ -215,6 +222,7 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(101);
     }));
     let cli = Cli::parse_from(config::expand(std::env::args_os().collect())?);
+    log::set_json(cli.log_json);
     match cli.cmd {
         Cmd::Serve { engine, addr } => http::serve(engine, addr),
         Cmd::ChatPrompt { model, request } => {
