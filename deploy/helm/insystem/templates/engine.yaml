@@ -1,0 +1,99 @@
+# Engines as a StatefulSet behind a headless service: each has a stable name the router addresses.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "insystem.name" . }}-engine
+  labels: {{- include "insystem.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "insystem.labels" . | nindent 4 }}
+    app.kubernetes.io/component: engine
+  ports:
+    - name: http
+      port: 8000
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "insystem.name" . }}-engine
+  labels: {{- include "insystem.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "insystem.name" . }}-engine
+  replicas: {{ .Values.engine.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "insystem.labels" . | nindent 6 }}
+      app.kubernetes.io/component: engine
+  template:
+    metadata:
+      labels:
+        {{- include "insystem.labels" . | nindent 8 }}
+        app.kubernetes.io/component: engine
+    spec:
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: engine
+          image: {{ include "insystem.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --addr=0.0.0.0:8000
+            - --model=/model
+            {{- if eq .Values.device "cuda" }}
+            - --device=cuda
+            - --kernels=/opt/insystem/kernels
+            {{- end }}
+            {{- range .Values.engine.args }}
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8000
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 180
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          {{- $res := deepCopy .Values.engine.resources }}
+          {{- if eq .Values.device "cuda" }}
+          {{- $_ := set $res "limits" (merge (dict "nvidia.com/gpu" 1) ($res.limits | default dict)) }}
+          {{- end }}
+          resources: {{- toYaml $res | nindent 12 }}
+          volumeMounts:
+            - name: model
+              mountPath: /model
+              readOnly: true
+              {{- with .Values.model.subPath }}
+              subPath: {{ . }}
+              {{- end }}
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: model
+          {{- if .Values.model.pvc }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.model.pvc }}
+            readOnly: true
+          {{- else if .Values.model.hostPath }}
+          hostPath:
+            path: {{ .Values.model.hostPath }}
+            type: Directory
+          {{- else }}
+          {{- fail "set model.pvc or model.hostPath" }}
+          {{- end }}
+        - name: shm
+          emptyDir:
+            medium: Memory
+      {{- with .Values.engine.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.engine.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}

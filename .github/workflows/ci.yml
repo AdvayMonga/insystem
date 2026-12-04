@@ -46,6 +46,15 @@ jobs:
             ./target/release/insystem check --model "$m" --reference "$m/ref.json" --repeat 2 --kv-store-gb 1
           done
 
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint deploy/helm/insystem --set model.pvc=models
+      - run: helm template t deploy/helm/insystem --set model.pvc=models --set engine.replicas=2
+      - run: helm template t deploy/helm/insystem --set model.hostPath=/models --set device=cpu --set router.enabled=false
+
   # Both images, which also compiles the kernel packages.
   images:
     runs-on: ubuntu-latest

@@ -1,0 +1,59 @@
+{{- if .Values.router.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "insystem.name" . }}-router
+  labels: {{- include "insystem.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "insystem.labels" . | nindent 6 }}
+      app.kubernetes.io/component: router
+  template:
+    metadata:
+      labels:
+        {{- include "insystem.labels" . | nindent 8 }}
+        app.kubernetes.io/component: router
+    spec:
+      containers:
+        - name: router
+          image: {{ include "insystem.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - router
+            - --addr=0.0.0.0:8000
+            {{- $name := include "insystem.name" . }}
+            {{- range $i := until (int .Values.engine.replicas) }}
+            - --engine=http://{{ $name }}-engine-{{ $i }}.{{ $name }}-engine:8000
+            {{- end }}
+            {{- range .Values.router.args }}
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8000
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+          resources: {{- toYaml .Values.router.resources | nindent 12 }}
+{{- end }}
+---
+# The entry point: the router, or the engines directly when it is off.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "insystem.name" . }}
+  labels: {{- include "insystem.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "insystem.labels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ ternary "router" "engine" .Values.router.enabled }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http

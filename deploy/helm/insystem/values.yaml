@@ -1,0 +1,31 @@
+image:
+  repository: ghcr.io/advaymonga/insystem
+  tag: ""                  # default: <appVersion>-<device>
+  pullPolicy: IfNotPresent
+
+# cuda or cpu; picks the image variant, the engine's device and its GPU request.
+device: cuda
+
+# The model directory, mounted read-only at /model. Use one of: an existing PVC, or a node path.
+model:
+  pvc: ""
+  hostPath: ""
+  subPath: ""
+
+engine:
+  replicas: 1
+  # Extra engine flags, e.g. ["--kv-cache-gb", "80", "--kv-store-gb", "200", "--max-num-seqs", "64"].
+  args: []
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+
+# One router holds the session table in memory, so it runs as a single replica.
+router:
+  enabled: true
+  args: []
+  resources: {}
+
+service:
+  type: ClusterIP
+  port: 8000
