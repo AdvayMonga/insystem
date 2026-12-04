@@ -23,6 +23,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::engine_thread::{self, Cmd};
+use crate::reply::{Delta, Detok, Parser};
 use crate::text::TextCodec;
 use crate::EngineArgs;
 
@@ -178,25 +179,6 @@ fn sampling_params(b: &Value) -> SamplingParams {
 }
 
 /// Turns streamed token ids into text deltas, holding back incomplete UTF-8.
-struct Detok {
-    ids: Vec<u32>,
-    sent: usize,
-}
-
-impl Detok {
-    fn push(&mut self, codec: Option<&TextCodec>, toks: &[u32]) -> String {
-        self.ids.extend_from_slice(toks);
-        let Some(c) = codec else { return String::new() };
-        let full = c.decode(&self.ids).unwrap_or_default();
-        if full.ends_with('\u{FFFD}') || full.len() < self.sent || !full.is_char_boundary(self.sent) {
-            return String::new();
-        }
-        let d = full[self.sent..].to_string();
-        self.sent = full.len();
-        d
-    }
-}
-
 async fn completions(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
     if let Some(r) = draining(&app) {
         return r;
@@ -217,7 +199,7 @@ async fn completions(State(app): State<Shared>, Json(body): Json<Value>) -> Resp
         },
         _ => return err(StatusCode::BAD_REQUEST, "missing prompt"),
     };
-    run(app, body, prompt, false).await
+    run(app, body, prompt, None).await
 }
 
 /// A message's text: a string, or the concatenation of a list of `{"type": "text"}` parts.
@@ -237,24 +219,95 @@ fn message_text(content: Option<&Value>) -> Result<String, String> {
     }
 }
 
+/// A request message as the chat template takes it: content as text, tool-call arguments as
+/// objects, and reasoning under both names templates use (`reasoning_content`, `thinking`).
+fn template_message(m: &Value) -> Result<Value, String> {
+    let mut out = m.as_object().cloned().ok_or("a message must be an object")?;
+    out.insert("content".into(), message_text(m.get("content"))?.into());
+    if let Some(r) = m.get("reasoning_content").or_else(|| m.get("reasoning")).and_then(Value::as_str) {
+        out.insert("reasoning_content".into(), r.into());
+        out.insert("thinking".into(), r.into());
+    }
+    if let Some(Value::Array(calls)) = out.get_mut("tool_calls") {
+        for c in calls {
+            if let Some(args) = c.pointer_mut("/function/arguments") {
+                if let Some(parsed) = args.as_str().and_then(|a| serde_json::from_str::<Value>(a).ok()) {
+                    *args = parsed;
+                }
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// The prompt text for a chat completion request: its messages, its tools unless `tool_choice`
+/// is `none`, and `reasoning_effort` and `chat_template_kwargs` as template variables.
+pub fn render_chat(codec: &TextCodec, body: &Value) -> Result<String, String> {
+    let msgs = body.get("messages").and_then(Value::as_array).ok_or("missing messages")?;
+    let msgs: Vec<Value> = msgs.iter().map(template_message).collect::<Result<_, String>>()?;
+    let tools = match body.get("tool_choice") {
+        None | Some(Value::Null) => body.get("tools"),
+        Some(Value::String(c)) if c == "auto" => body.get("tools"),
+        Some(Value::String(c)) if c == "none" => None,
+        Some(other) => return Err(format!("tool_choice {other} is not supported; use auto or none")),
+    };
+    let mut kwargs = body.get("chat_template_kwargs").and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(e) = body.get("reasoning_effort") {
+        kwargs.insert("reasoning_effort".into(), e.clone());
+    }
+    codec.chat_prompt(&msgs, tools, &kwargs).map_err(|e| e.to_string())
+}
+
 async fn chat(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
     if let Some(r) = draining(&app) {
         return r;
     }
     let Some(codec) = &app.codec else { return err(StatusCode::BAD_REQUEST, "no tokenizer loaded") };
-    let Some(msgs) = body.get("messages").and_then(Value::as_array) else { return err(StatusCode::BAD_REQUEST, "missing messages") };
-    let msgs: Vec<(String, String)> = match msgs.iter().map(|m| Ok((m.get("role").and_then(Value::as_str).unwrap_or("user").to_string(), message_text(m.get("content"))?))).collect::<Result<_, String>>() {
-        Ok(m) => m,
+    let text = match render_chat(codec, &body) {
+        Ok(t) => t,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let prompt = match codec.chat_prompt(&msgs).and_then(|p| codec.encode(&p)) {
+    let prompt = match codec.encode(&text) {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    run(app, body, prompt, true).await
+    let parser = Parser::new(codec.reply_format(), &text, codec.harmony_tokens());
+    run(app, body, prompt, Some(parser)).await
 }
 
-async fn run(app: Shared, body: Value, prompt: Vec<u32>, is_chat: bool) -> Response {
+/// A chat message (`message` or a stream's `delta`) for some of a reply.
+fn chat_delta(deltas: &[Delta], calls: &mut usize, rid: &str) -> Value {
+    let (mut reasoning, mut content, mut tool_calls) = (String::new(), String::new(), Vec::new());
+    for d in deltas {
+        match d {
+            Delta::Reasoning(t) => reasoning += t,
+            Delta::Content(t) => content += t,
+            Delta::ToolCall { name, arguments } => {
+                tool_calls.push(json!({"index": *calls, "id": format!("call_{rid}_{calls}"), "type": "function", "function": {"name": name, "arguments": arguments}}));
+                *calls += 1;
+            }
+        }
+    }
+    let mut m = serde_json::Map::new();
+    if !reasoning.is_empty() {
+        m.insert("reasoning_content".into(), reasoning.into());
+    }
+    if !content.is_empty() {
+        m.insert("content".into(), content.into());
+    }
+    if !tool_calls.is_empty() {
+        m.insert("tool_calls".into(), tool_calls.into());
+    }
+    Value::Object(m)
+}
+
+/// Runs a request and answers it: as a completion, or with `parser` as a chat completion.
+async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Parser>) -> Response {
+    let is_chat = parser.is_some();
+    match body.pointer("/response_format/type").and_then(Value::as_str) {
+        None | Some("text") => {}
+        Some(t) => return err(StatusCode::BAD_REQUEST, format!("response_format {t} is not supported")),
+    }
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let params = sampling_params(&body);
     let n_prompt = prompt.len();
@@ -268,26 +321,40 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, is_chat: bool) -> Respo
     let model = app.model.clone();
     let object = if is_chat { "chat.completion" } else { "text_completion" };
     if !stream {
-        let mut det = Detok { ids: vec![], sent: 0 };
-        let mut text = String::new();
+        let decode = |ids: &[u32], keep: bool| app.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
+        let mut det = Detok::default();
+        let (mut text, mut deltas, mut n_out) = (String::new(), Vec::new(), 0);
         let mut finish = None;
         let mut cached = 0;
         while let Some(o) = rx.recv().await {
-            text += &det.push(app.codec.as_ref(), &o.new_tokens);
+            n_out += o.new_tokens.len();
+            match &mut parser {
+                Some(p) => deltas.extend(p.push(&decode, &o.new_tokens)),
+                None => text += &det.push(&decode, &o.new_tokens),
+            }
             cached += o.num_cached_tokens;
             if o.finished.is_some() {
-                finish = o.finished;
+                finish = o.finished.map(|f| f.as_str());
                 break;
             }
         }
-        let choice = if is_chat {
-            json!({"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish.map(|f| f.as_str())})
-        } else {
-            json!({"index": 0, "text": text, "token_ids": det.ids, "finish_reason": finish.map(|f| f.as_str())})
+        let choice = match &mut parser {
+            Some(p) => {
+                deltas.extend(p.finish(&decode));
+                let mut calls = 0;
+                let mut message = chat_delta(&deltas, &mut calls, &rid);
+                message["role"] = "assistant".into();
+                if message.get("content").is_none() {
+                    message["content"] = Value::Null;
+                }
+                let finish = if calls > 0 && finish == Some("stop") { Some("tool_calls") } else { finish };
+                json!({"index": 0, "message": message, "finish_reason": finish})
+            }
+            None => json!({"index": 0, "text": text, "token_ids": det.ids, "finish_reason": finish}),
         };
         return Json(json!({
             "id": rid, "object": object, "model": model, "choices": [choice],
-            "usage": {"prompt_tokens": n_prompt, "completion_tokens": det.ids.len(), "total_tokens": n_prompt + det.ids.len(),
+            "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out,
                       "prompt_tokens_details": {"cached_tokens": cached}},
         }))
         .into_response();
@@ -297,16 +364,27 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, is_chat: bool) -> Respo
     let chunk_obj = if is_chat { "chat.completion.chunk" } else { "text_completion" };
     let codec_app = app.clone();
     tokio::spawn(async move {
-        let mut det = Detok { ids: vec![], sent: 0 };
-        let mut cached = 0;
+        let decode = |ids: &[u32], keep: bool| codec_app.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
+        let mut det = Detok::default();
+        let (mut cached, mut n_out, mut calls, mut first) = (0, 0, 0, true);
         while let Some(o) = rx.recv().await {
             cached += o.num_cached_tokens;
-            let delta = det.push(codec_app.codec.as_ref(), &o.new_tokens);
+            n_out += o.new_tokens.len();
             let fin = o.finished.map(|f| f.as_str());
-            let choice = if is_chat {
-                json!({"index": 0, "delta": {"content": delta}, "finish_reason": fin})
-            } else {
-                json!({"index": 0, "text": delta, "token_ids": o.new_tokens, "finish_reason": fin})
+            let choice = match &mut parser {
+                Some(p) => {
+                    let mut deltas = p.push(&decode, &o.new_tokens);
+                    if fin.is_some() {
+                        deltas.extend(p.finish(&decode));
+                    }
+                    let mut delta = chat_delta(&deltas, &mut calls, &rid);
+                    if std::mem::take(&mut first) {
+                        delta["role"] = "assistant".into();
+                    }
+                    let fin = if calls > 0 && fin == Some("stop") { Some("tool_calls") } else { fin };
+                    json!({"index": 0, "delta": delta, "finish_reason": fin})
+                }
+                None => json!({"index": 0, "text": det.push(&decode, &o.new_tokens), "token_ids": o.new_tokens, "finish_reason": fin}),
             };
             let ev = json!({"id": rid, "object": chunk_obj, "model": model, "choices": [choice]});
             if etx.send(Event::default().data(ev.to_string())).is_err() {
@@ -316,7 +394,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, is_chat: bool) -> Respo
             if o.finished.is_some() {
                 if include_usage {
                     let u = json!({"id": rid, "object": chunk_obj, "model": model, "choices": [],
-                        "usage": {"prompt_tokens": n_prompt, "completion_tokens": det.ids.len(), "total_tokens": n_prompt + det.ids.len(),
+                        "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out,
                                   "prompt_tokens_details": {"cached_tokens": cached}}});
                     let _ = etx.send(Event::default().data(u.to_string()));
                 }

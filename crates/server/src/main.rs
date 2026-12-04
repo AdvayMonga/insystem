@@ -6,6 +6,7 @@ mod engine_thread;
 mod http;
 mod kbench;
 mod replay;
+mod reply;
 mod router;
 mod text;
 
@@ -46,6 +47,12 @@ enum Cmd {
         /// Wrap the prompt in the model's chat template as one user message.
         #[arg(long)]
         chat: bool,
+    },
+    /// Print the prompt a chat completion request (JSON, from a file or `-` for stdin) renders to.
+    ChatPrompt {
+        #[arg(long)]
+        model: std::path::PathBuf,
+        request: std::path::PathBuf,
     },
     /// Offline throughput on random prompts, run in-process.
     Bench(bench::BenchArgs),
@@ -195,10 +202,16 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse_from(config::expand(std::env::args_os().collect())?);
     match cli.cmd {
         Cmd::Serve { engine, addr } => http::serve(engine, addr),
+        Cmd::ChatPrompt { model, request } => {
+            let body = if request.as_os_str() == "-" { std::io::read_to_string(std::io::stdin())? } else { std::fs::read_to_string(&request)? };
+            let text = http::render_chat(&text::TextCodec::load(&model)?, &serde_json::from_str(&body)?).map_err(anyhow::Error::msg)?;
+            print!("{text}");
+            Ok(())
+        }
         Cmd::Generate { engine, prompt, max_tokens, temperature, chat } => {
             let tok = text::TextCodec::load(&engine.model)?;
             let mut eng = build_engine(&engine)?;
-            let prompt_text = if chat { tok.chat_prompt(&[("user".into(), prompt)])? } else { prompt };
+            let prompt_text = if chat { tok.chat_prompt(&[serde_json::json!({"role": "user", "content": prompt})], None, &Default::default())? } else { prompt };
             let ids = tok.encode(&prompt_text)?;
             let params = insystem_core::SamplingParams { temperature, max_tokens, ..Default::default() };
             eng.add_request(insystem_core::Request { id: 1, prompt: ids, params, cache_salt: None })?;

@@ -33,6 +33,10 @@ jobs:
           python-version: "3.12"
       - run: pip install --index-url https://download.pytorch.org/whl/cpu torch && pip install transformers safetensors accelerate
       - run: cargo build --release --locked
+      - name: chat templates render as transformers renders them
+        run: |
+          python -c "from huggingface_hub import snapshot_download as d; [d(r, local_dir='tok/' + r.split('/')[1], allow_patterns=['tokenizer*', 'chat_template.jinja', '*config.json', 'special_tokens_map.json']) for r in ['openai/gpt-oss-20b', 'Qwen/Qwen3-1.7B']]"
+          for m in tok/*/; do python tools/template_parity.py --model "$m" --request tests/chat/tools.json; done
       - run: python tools/make_tiny.py --out tiny
       - name: check
         run: |
