@@ -22,7 +22,7 @@ use tokio_stream::StreamExt;
 use crate::answer::Choice;
 use crate::engine_thread::Cmd;
 use crate::http::{constraint, err, recv_until, refuse, render_chat, sampling_params, Shared};
-use crate::metrics::Tracker;
+use crate::metrics::{Origin, Tracker};
 use crate::reply::{Delta, Parser};
 use crate::tenants::Grant;
 
@@ -241,7 +241,6 @@ impl Items {
 }
 
 pub async fn responses(State(app): State<Shared>, headers: HeaderMap, grant: Option<Extension<Arc<Grant>>>, Json(body): Json<Value>) -> Response {
-    let grant = grant.map(|g| g.0);
     if let Some(r) = refuse(&app) {
         return r;
     }
@@ -270,15 +269,19 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, grant: Opt
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
+    let mut origin = Origin::of(&headers, grant.map(|g| g.0));
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let n_prompt = prompt.len();
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
-    if app.tx.send(Cmd::Add { req: Request { id, prompt, params, cache_salt: None, constraint: c, priority: grant.as_ref().map_or(0, |g| g.0.priority) }, tx }).is_err() {
+    if app.tx.send(Cmd::Add { req: Request { id, prompt, params, cache_salt: None, constraint: c, priority: origin.priority() }, tx }).is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let mut choice = Choice::new(0, id, Some(Parser::new(format, &text, codec.harmony_tokens())), vec![], false);
     let rid = format!("resp_{id}");
-    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::router::session_of(&headers), n_prompt, grant);
+    if let Some(s) = &mut origin.span {
+        s.set("gen_ai.request.model", app.model.as_str());
+    }
+    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), n_prompt, origin);
     let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let base = json!({"id": rid, "object": "response", "created_at": created, "model": app.model, "output": [], "status": "in_progress",

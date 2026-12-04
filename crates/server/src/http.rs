@@ -27,7 +27,7 @@ use crate::answer::{self, Choice, Piece};
 use crate::grammar::{self, Grammars};
 use crate::reply::{Delta, Format, Parser};
 use crate::log;
-use crate::metrics::{Metrics, Tracker};
+use crate::metrics::{Metrics, Origin, Tracker};
 use crate::tenants::{Grant, Tenants};
 use crate::text::TextCodec;
 use crate::EngineArgs;
@@ -348,7 +348,7 @@ async fn completions(State(app): State<Shared>, headers: HeaderMap, grant: Optio
         Ok(s) => s,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    run(app, body, prompt, setups, crate::router::session_of(&headers), grant.map(|g| g.0)).await
+    run(app, body, prompt, setups, Origin::of(&headers, grant.map(|g| g.0))).await
 }
 
 /// A message's text: a string, or the concatenation of a list of `{"type": "text"}` parts.
@@ -426,7 +426,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, grant: Option<Exten
         Ok(s) => s,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    run(app, body, prompt, setups, crate::router::session_of(&headers), grant.map(|g| g.0)).await
+    run(app, body, prompt, setups, Origin::of(&headers, grant.map(|g| g.0))).await
 }
 
 /// The grammar a request's `response_format` or `tool_choice` holds its reply to, for a reply
@@ -490,7 +490,7 @@ pub struct ChoiceSetup {
 
 /// Runs a request's choices and answers them: as a completion, or as a chat completion when
 /// they have parsers.
-async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup>, session: Option<String>, grant: Option<Arc<Grant>>) -> Response {
+async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup>, mut origin: Origin) -> Response {
     let is_chat = setups[0].parser.is_some();
     let n = setups.len();
     let id0 = app.next_id.fetch_add(n as u64, Ordering::Relaxed);
@@ -515,7 +515,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
         let mut params = params.clone();
         // Each choice draws its own tokens; with a seed, choice i uses seed + i.
         params.seed = params.seed.map(|s| s.wrapping_add(i as u64));
-        let req = Request { id, prompt: prompt.clone(), params, cache_salt: cache_salt.clone(), constraint: setup.constraint, priority: grant.as_ref().map_or(0, |g| g.0.priority) };
+        let req = Request { id, prompt: prompt.clone(), params, cache_salt: cache_salt.clone(), constraint: setup.constraint, priority: origin.priority() };
         if app.tx.send(Cmd::Add { req, tx: tx.clone() }).is_err() {
             return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
         }
@@ -531,7 +531,11 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let rid = format!("{}-{id0}", if is_chat { "chatcmpl" } else { "cmpl" });
     let call_ids: Vec<String> = (0..n).map(|i| if i == 0 { rid.clone() } else { format!("{rid}-{i}") }).collect();
     let model = app.model.clone();
-    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), session, n_prompt, grant);
+    if let Some(s) = &mut origin.span {
+        s.set("gen_ai.request.model", app.model.as_str());
+        s.set("insystem.choices", n);
+    }
+    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), n_prompt, origin);
     let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
     let timeout_msg = format!("request timed out after {}s", app.timeout.map_or(0, |t| t.as_secs()));
     let usage = move |choices: &[Choice]| {
