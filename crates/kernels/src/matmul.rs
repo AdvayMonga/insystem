@@ -94,7 +94,7 @@ pub mod tests {
 
     #[test]
     fn all_matmul_kernels_match_naive() {
-        for k in MATMUL_KERNELS {
+        for k in MATMUL_KERNELS.iter().filter(|k| (k.supported)()) {
             check_kernel(k);
         }
     }

@@ -129,7 +129,8 @@ pub fn tile_f32(x: &[f32], m: usize, w: &PackedWeight, y: &mut [f32]) {
         for pp in p0..p1 {
             let panel = pp * 2;
             let two = panel + 1 < panels;
-            // SAFETY: each task writes only output columns of its own panels; packed data is
+            // SAFETY: the registry offers this kernel only on CPUs with AVX-512F/BW; each task
+            // writes only output columns of its own panels; packed data is
             // panels * k * NR long; x is m * k long.
             unsafe { rows_block(xp.ptr(), m, k, wd.ptr().add(panel * k * NR), yp.ptr(), n, panel * NR, two) };
         }

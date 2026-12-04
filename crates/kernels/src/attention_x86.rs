@@ -43,7 +43,7 @@ fn run<const NV: usize>(a: &AttnArgs) {
     par_for(tasks.len(), |ti| {
         let (si, g, t0) = tasks[ti];
         SCRATCH.with_borrow_mut(|buf| {
-            // SAFETY: AVX-512F is enabled for this build (target-cpu=native on a machine with it).
+            // SAFETY: the registry offers this kernel only on CPUs with AVX-512F.
             unsafe { task::<NV>(a, &a.seqs[si as usize], g as usize, t0 as usize, group, buf) }
         });
     });

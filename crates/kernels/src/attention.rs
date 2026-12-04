@@ -260,7 +260,7 @@ mod tests {
                 out
             };
             let (kp, vp) = (to_paged(&k), to_paged(&v));
-            for kern in ATTENTION_KERNELS {
+            for kern in ATTENTION_KERNELS.iter().filter(|k| (k.supported)()) {
                 let mut out = vec![0f32; q_len * h * d];
                 let seqs = [AttnSeq { q_start: 0, q_len, ctx_len: ctx, block_table: &bt }];
                 (kern.run)(&AttnArgs {
