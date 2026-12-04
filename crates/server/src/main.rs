@@ -1,5 +1,6 @@
 mod bench;
 mod check;
+mod config;
 mod device;
 mod engine_thread;
 mod http;
@@ -17,7 +18,7 @@ use insystem_cuda::{CudaConfig, CudaExecutor};
 use insystem_runtime::{CpuExecutor, ExecutorConfig};
 
 #[derive(Parser)]
-#[command(name = "insystem", about = "An LLM inference engine.")]
+#[command(name = "insystem", about = "An LLM inference engine. Any subcommand takes --config FILE.toml.", args_override_self = true)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -191,7 +192,7 @@ fn main() -> anyhow::Result<()> {
         report(info);
         std::process::exit(101);
     }));
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(config::expand(std::env::args_os().collect())?);
     match cli.cmd {
         Cmd::Serve { engine, addr } => http::serve(engine, addr),
         Cmd::Generate { engine, prompt, max_tokens, temperature, chat } => {
@@ -244,5 +245,19 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_line_flags_override_the_config_file() {
+        let f = std::env::temp_dir().join(format!("insystem-cli-{}.toml", std::process::id()));
+        std::fs::write(&f, "model = \"/m\"\nmax-model-len = 256\nmax-num-seqs = 8\n").unwrap();
+        let args = config::expand(["insystem", "serve", "--config", f.to_str().unwrap(), "--max-model-len", "128"].map(Into::into).to_vec()).unwrap();
+        let Cmd::Serve { engine, .. } = Cli::try_parse_from(args).unwrap().cmd else { panic!("not serve") };
+        assert_eq!((engine.max_model_len, engine.max_num_seqs, engine.model.to_str()), (Some(128), 8, Some("/m")));
     }
 }

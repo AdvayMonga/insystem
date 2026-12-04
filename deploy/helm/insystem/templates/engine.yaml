@@ -1,3 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "insystem.name" . }}-engine
+  labels: {{- include "insystem.labels" . | nindent 4 }}
+data:
+  engine.toml: |
+    {{- range $k, $v := .Values.engine.config }}
+    {{ $k }} = {{ toJson $v }}
+    {{- end }}
+---
 # Engines as a StatefulSet behind a headless service: each has a stable name the router addresses.
 apiVersion: v1
 kind: Service
@@ -28,6 +39,8 @@ spec:
       app.kubernetes.io/component: engine
   template:
     metadata:
+      annotations:
+        checksum/config: {{ toJson .Values.engine.config | sha256sum }}
       labels:
         {{- include "insystem.labels" . | nindent 8 }}
         app.kubernetes.io/component: engine
@@ -39,6 +52,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - serve
+            - --config=/etc/insystem/engine.toml
             - --addr=0.0.0.0:8000
             - --model=/model
             {{- if eq .Values.device "cuda" }}
@@ -73,6 +87,8 @@ spec:
               {{- with .Values.model.subPath }}
               subPath: {{ . }}
               {{- end }}
+            - name: config
+              mountPath: /etc/insystem
             - name: shm
               mountPath: /dev/shm
       volumes:
@@ -88,6 +104,9 @@ spec:
           {{- else }}
           {{- fail "set model.pvc or model.hostPath" }}
           {{- end }}
+        - name: config
+          configMap:
+            name: {{ include "insystem.name" . }}-engine
         - name: shm
           emptyDir:
             medium: Memory

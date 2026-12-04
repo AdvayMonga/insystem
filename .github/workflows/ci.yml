@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
       - run: helm lint deploy/helm/insystem --set model.pvc=models
-      - run: helm template t deploy/helm/insystem --set model.pvc=models --set engine.replicas=2
+      - run: helm template t deploy/helm/insystem --set model.pvc=models --set engine.replicas=2 --set engine.config.kv-cache-gb=80 --set engine.config.max-num-seqs=64
       - run: helm template t deploy/helm/insystem --set model.hostPath=/models --set device=cpu --set router.enabled=false
 
   # Both images, which also compiles the kernel packages.

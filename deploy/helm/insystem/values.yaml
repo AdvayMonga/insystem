@@ -14,7 +14,12 @@ model:
 
 engine:
   replicas: 1
-  # Extra engine flags, e.g. ["--kv-cache-gb", "80", "--kv-store-gb", "200", "--max-num-seqs", "64"].
+  # Engine settings, written to the engine's config file: flag names as keys, e.g.
+  #   kv-cache-gb: 80
+  #   kv-store-gb: 200
+  #   max-num-seqs: 64
+  config: {}
+  # Extra engine flags; they override `config`.
   args: []
   resources: {}
   nodeSelector: {}
