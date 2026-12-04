@@ -169,7 +169,7 @@ impl Scheduler {
         );
         anyhow::ensure!(req.prompt.len() < self.kv.max_tokens(), "prompt does not fit the KV cache");
         let p = &req.params;
-        let sampling = Sampling { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, seed: p.seed.unwrap_or(req.id) };
+        let sampling = Sampling { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, seed: p.seed.unwrap_or(req.id), top_logprobs: p.top_logprobs };
         self.waiting.push_back(Seq {
             id: req.id,
             epoch: 0,
@@ -213,7 +213,7 @@ impl Scheduler {
     }
 
     fn finish_output(s: &Seq, r: FinishReason) -> RequestOutput {
-        RequestOutput { id: s.id, new_tokens: vec![], logprobs: vec![], finished: Some(r), num_prompt_tokens: s.num_prompt, num_cached_tokens: s.num_cached_tokens }
+        RequestOutput { id: s.id, new_tokens: vec![], logprobs: vec![], top_logprobs: vec![], finished: Some(r), num_prompt_tokens: s.num_prompt, num_cached_tokens: s.num_cached_tokens }
     }
 
     pub fn num_waiting(&self) -> usize {
@@ -565,7 +565,11 @@ impl Scheduler {
             let mut new_tokens = Vec::new();
             let mut new_logprobs = Vec::new();
             let mut finished = None;
-            for (&tok, &lp) in r.tokens.iter().zip(&r.logprobs) {
+            let mut new_top = Vec::new();
+            for (i, (&tok, &lp)) in r.tokens.iter().zip(&r.logprobs).enumerate() {
+                if let Some(t) = r.top_logprobs.get(i) {
+                    new_top.push(t.clone());
+                }
                 s.tokens.push(tok);
                 if s.params.temperature <= 0.0 && s.constraint.is_none() && s.tokens.len().is_multiple_of(4) {
                     self.profile.record_draft(&s.tokens);
@@ -585,7 +589,7 @@ impl Scheduler {
             }
             let cached = if s.reported_cached { 0 } else { s.num_cached_tokens };
             s.reported_cached = true;
-            results.push(RequestOutput { id: s.id, new_tokens, logprobs: new_logprobs, finished, num_prompt_tokens: s.num_prompt, num_cached_tokens: cached });
+            results.push(RequestOutput { id: s.id, new_tokens, logprobs: new_logprobs, top_logprobs: new_top, finished, num_prompt_tokens: s.num_prompt, num_cached_tokens: cached });
             // Every known token but the last has its KV computed.
             let computed = self.running[idx].tokens.len() - 1;
             self.register_full_blocks(idx, computed);
@@ -704,7 +708,7 @@ mod tests {
             for q in &plan.seqs {
                 for r in 0..q.n_sample {
                     let row = (q.q_start + q.q_len - q.n_sample + r) as usize;
-                    sampled.push(Sampled { token: next(plan.token_ids[row]), logprob: 0.0 });
+                    sampled.push(Sampled { token: next(plan.token_ids[row]), logprob: 0.0, top: vec![] });
                 }
             }
             let mut res = self.rows.finish(&plan, &sampled).unwrap();

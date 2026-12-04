@@ -26,6 +26,8 @@ pub struct Sampling {
     pub top_p: f32,
     /// The draw for output position `i` depends only on `(seed, i)`.
     pub seed: u64,
+    /// Most likely tokens to report with each sample.
+    pub top_logprobs: u32,
 }
 
 /// A sequence the executor has not seen, or sees again after it was finished (preempted).
@@ -86,6 +88,8 @@ pub struct SeqResult {
     pub id: RequestId,
     pub tokens: Vec<u32>,
     pub logprobs: Vec<f32>,
+    /// Per token, the most likely tokens there (see [`Sampling::top_logprobs`]).
+    pub top_logprobs: Vec<Vec<(u32, f32)>>,
     pub num_drafts: u32,
 }
 

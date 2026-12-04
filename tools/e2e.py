@@ -156,6 +156,35 @@ def run_checks(engine, router):
     b = call(v1 + "/chat/completions", {"messages": msgs, "max_tokens": 8, "temperature": 1.0, "seed": 7})[1]
     check("seeded sampling repeats", a["choices"][0]["message"] == b["choices"][0]["message"], (a, b))
 
+    # Log-probabilities: greedy picks the most likely token, so it heads its own alternatives.
+    status, r = call(v1 + "/chat/completions", {"messages": msgs, "max_tokens": 6, "temperature": 0, "ignore_eos": True, "logprobs": True, "top_logprobs": 3})
+    lp = r["choices"][0].get("logprobs", {}).get("content", []) if status == 200 else []
+    check("chat logprobs", len(lp) == 6 and all(len(e["top_logprobs"]) == 3 and abs(e["top_logprobs"][0]["logprob"] - e["logprob"]) < 1e-4 for e in lp), r)
+    status, r = call(v1 + "/completions", {"prompt": "Hello", "max_tokens": 4, "temperature": 0, "ignore_eos": True, "logprobs": 2})
+    lp = r["choices"][0].get("logprobs") if status == 200 else None
+    check("completion logprobs", lp and len(lp["tokens"]) == 4 and len(lp["token_logprobs"]) == 4 and all(len(t) == 2 for t in lp["top_logprobs"]), r)
+    status, r = call(v1 + "/chat/completions", {"messages": msgs, "logprobs": True, "top_logprobs": 50})
+    check("400 on too many top_logprobs", status == 400, (status, r))
+
+    # Stop strings: cut at the first one, also when streamed.
+    base = {"prompt": "Hello", "max_tokens": 40, "temperature": 0, "ignore_eos": True}
+    full = call(v1 + "/completions", base)[1]["choices"][0]["text"]
+    stop = full[10:13]
+    status, r = call(v1 + "/completions", {**base, "stop": [stop]})
+    c = r["choices"][0]
+    check("stop string", c["text"] == full[:full.index(stop)] and c["finish_reason"] == "stop", (stop, full, c))
+    events = stream(v1 + "/completions", {**base, "stop": stop})
+    text = "".join(json.loads(e)["choices"][0]["text"] for e in events if e != "[DONE]")
+    check("stop string stream", text == full[:full.index(stop)], (text, full))
+
+    # Several choices: each its own draw, streamed with their indexes.
+    status, r = call(v1 + "/chat/completions", {"messages": msgs, "max_tokens": 8, "n": 3, "seed": 1})
+    ch = r.get("choices", []) if status == 200 else []
+    check("n choices", [c["index"] for c in ch] == [0, 1, 2] and len({c["message"]["content"] for c in ch}) > 1, r)
+    events = stream(v1 + "/completions", {"prompt": "Hi", "max_tokens": 5, "ignore_eos": True, "n": 2})
+    idx = {json.loads(e)["choices"][0]["index"] for e in events if e != "[DONE]"}
+    check("n choices stream", idx == {0, 1} and events[-1] == "[DONE]", events[-3:])
+
     # Structured output: the random model can only produce these through the grammar.
     for rf in [{"type": "json_object"}, {"type": "json_schema", "json_schema": {"name": "s", "schema": SCHEMA}}]:
         body = {"messages": msgs, "max_tokens": 200, "temperature": 0, "response_format": rf, "chat_template_kwargs": {"enable_thinking": False}}

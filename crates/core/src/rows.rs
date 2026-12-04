@@ -121,7 +121,7 @@ impl Rows {
             }
             let sample = reaches_end.then(|| {
                 let sp = row.sampling;
-                SamplerSpec { temperature: sp.temperature, top_k: sp.top_k, top_p: sp.top_p, rng_seed: draw_seed(sp.seed, row.tokens.len() - row.num_prompt) }
+                SamplerSpec { temperature: sp.temperature, top_k: sp.top_k, top_p: sp.top_p, rng_seed: draw_seed(sp.seed, row.tokens.len() - row.num_prompt), top_logprobs: sp.top_logprobs }
             });
             if n > 1 {
                 plan.num_prefill_tokens += n as u32;
@@ -160,6 +160,9 @@ impl Rows {
                     if r.tokens.len() == i && (i == 0 || drafts[i - 1] == r.tokens[i - 1]) {
                         r.tokens.push(smp.token);
                         r.logprobs.push(smp.logprob);
+                        if !smp.top.is_empty() {
+                            r.top_logprobs.push(smp.top.clone());
+                        }
                     }
                 }
                 row.tokens.extend_from_slice(&r.tokens);
@@ -177,7 +180,7 @@ mod tests {
     use crate::step::{NewSeq, SeqStep};
 
     fn greedy() -> Sampling {
-        Sampling { temperature: 0.0, top_k: 0, top_p: 1.0, seed: 1 }
+        Sampling { temperature: 0.0, top_k: 0, top_p: 1.0, seed: 1, top_logprobs: 0 }
     }
 
     #[test]
@@ -200,7 +203,7 @@ mod tests {
         let p = rows.apply(&d).unwrap();
         assert_eq!(p.token_ids, vec![6, 7, 5, 6, 7, 5]);
         assert_eq!(p.seqs[0].n_sample, 3);
-        let smp = |t| Sampled { token: t, logprob: -0.5 };
+        let smp = |t| Sampled { token: t, logprob: -0.5, top: vec![] };
         let r = rows.finish(&p, &[smp(7), smp(9), smp(4)]).unwrap();
         assert_eq!(r.seqs[0].tokens, vec![7, 9]);
         assert_eq!(r.seqs[0].num_drafts, 2);

@@ -30,8 +30,9 @@ pub fn sample(logits: &[f32], spec: &SamplerSpec, allowed: Option<&[u32]>) -> Sa
         _ => logits,
     };
     let sampled = pick(pick_from, spec);
-    Sampled { token: sampled, logprob: logits[sampled as usize] - lse }
+    Sampled { token: sampled, logprob: logits[sampled as usize] - lse, top: insystem_core::plan::top_logprobs(logits, spec.top_logprobs as usize) }
 }
+
 
 fn pick(logits: &[f32], spec: &SamplerSpec) -> u32 {
     let mut mx = f32::NEG_INFINITY;
@@ -90,9 +91,11 @@ mod tests {
     #[test]
     fn greedy_and_seeded() {
         let logits = vec![0.1, 3.0, 0.2, 2.9];
-        let g = sample(&logits, &SamplerSpec { temperature: 0.0, top_k: 0, top_p: 1.0, rng_seed: 1 }, None);
+        let g = sample(&logits, &SamplerSpec { temperature: 0.0, top_k: 0, top_p: 1.0, rng_seed: 1, top_logprobs: 2 }, None);
         assert_eq!(g.token, 1);
-        let s = SamplerSpec { temperature: 1.0, top_k: 2, top_p: 1.0, rng_seed: 42 };
+        assert_eq!(g.top.iter().map(|t| t.0).collect::<Vec<_>>(), vec![1, 3]);
+        assert!((g.top[0].1 - g.logprob).abs() < 1e-6);
+        let s = SamplerSpec { temperature: 1.0, top_k: 2, top_p: 1.0, rng_seed: 42, top_logprobs: 0 };
         let a = sample(&logits, &s, None);
         assert_eq!(a, sample(&logits, &s, None));
         for seed in 0..20 {

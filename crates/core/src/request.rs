@@ -15,11 +15,13 @@ pub struct SamplingParams {
     pub max_tokens: u32,
     pub stop_token_ids: Vec<u32>,
     pub ignore_eos: bool,
+    /// Most likely tokens to report with each output token, with their log-probabilities.
+    pub top_logprobs: u32,
 }
 
 impl Default for SamplingParams {
     fn default() -> Self {
-        Self { temperature: 0.0, top_k: 0, top_p: 1.0, seed: None, max_tokens: 16, stop_token_ids: vec![], ignore_eos: false }
+        Self { temperature: 0.0, top_k: 0, top_p: 1.0, seed: None, max_tokens: 16, stop_token_ids: vec![], ignore_eos: false, top_logprobs: 0 }
     }
 }
 
@@ -92,6 +94,8 @@ pub struct RequestOutput {
     pub id: RequestId,
     pub new_tokens: Vec<u32>,
     pub logprobs: Vec<f32>,
+    /// Per new token, the `top_logprobs` most likely tokens there; empty when none were asked.
+    pub top_logprobs: Vec<Vec<(u32, f32)>>,
     pub finished: Option<FinishReason>,
     pub num_prompt_tokens: usize,
     /// Prompt tokens served from the prefix cache at admission.

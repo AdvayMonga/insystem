@@ -444,3 +444,12 @@ on a 429 without marking the first down (it is busy, not broken) and passes the 
 none can take it; a 503 (draining) still marks an engine down. `--request-timeout-s` (off by
 default: agent turns can be long) aborts a request in the engine and answers 504, or ends a
 stream with an error event.
+
+**D48. `n` choices are separate engine requests; stop strings are cut in the server;
+alternatives come from the sampler.** Each of `n` choices is its own request on the same
+prompt, so the prefix cache computes the prompt once and the scheduler batches the choices like
+any other requests; with a seed, choice `i` uses `seed + i`. Stop strings are matched on the
+decoded text as it streams, holding back any tail that could begin one, and the request is
+aborted at the match; for chat they apply to the answer, not to reasoning or tool calls. Top
+log-probabilities are computed by the sampler from the unmodified logits, on the CUDA executor
+by copying back only the rows that ask for them.

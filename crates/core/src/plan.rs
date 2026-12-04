@@ -14,6 +14,8 @@ pub struct SamplerSpec {
     /// Seed for this row's draw; depends only on the request's seed and output position, so a
     /// request samples the same tokens whatever it is batched with.
     pub rng_seed: u64,
+    /// Most likely tokens to report with the sample.
+    pub top_logprobs: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -63,8 +65,29 @@ impl BatchPlan {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Sampled {
     pub token: u32,
     pub logprob: f32,
+    /// The `top_logprobs` most likely tokens and their log-probabilities, most likely first.
+    pub top: Vec<(u32, f32)>,
+}
+
+/// The `k` most likely tokens of `logits` and their log-probabilities under the distribution they give,
+/// most likely first; ties go to the lower id.
+pub fn top_logprobs(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let lse = mx + logits.iter().map(|&v| (v - mx).exp()).sum::<f32>().ln();
+    let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
+    let by = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]).then(a.cmp(b));
+    let k = k.min(idx.len());
+    if k < idx.len() {
+        idx.select_nth_unstable_by(k - 1, by);
+        idx.truncate(k);
+    }
+    idx.sort_by(by);
+    idx.into_iter().map(|t| (t, logits[t as usize] - lse)).collect()
 }

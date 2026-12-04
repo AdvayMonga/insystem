@@ -104,7 +104,7 @@ pub fn spawn(mut engine: Engine<Device>, adapt: Option<Duration>) -> mpsc::Sende
                                 }
                                 Err(e) => {
                                     crate::log::warn("rejected request", serde_json::json!({"id": id, "error": e.to_string()}));
-                                    let _ = tx.send(RequestOutput { id, new_tokens: vec![], logprobs: vec![], finished: Some(insystem_core::FinishReason::Abort), num_prompt_tokens: 0, num_cached_tokens: 0 });
+                                    let _ = tx.send(RequestOutput { id, new_tokens: vec![], logprobs: vec![], top_logprobs: vec![], finished: Some(insystem_core::FinishReason::Abort), num_prompt_tokens: 0, num_cached_tokens: 0 });
                                 }
                             }
                         }

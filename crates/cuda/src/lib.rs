@@ -225,7 +225,7 @@ impl CudaExecutor {
     }
 
     /// Copies the step's inputs to the GPU.
-    fn upload(&mut self, plan: &BatchPlan) -> anyhow::Result<Vec<(usize, f32, u64)>> {
+    fn upload(&mut self, plan: &BatchPlan) -> anyhow::Result<Vec<(usize, f32, u64, u32)>> {
         let st = &self.stream;
         let n = plan.num_tokens();
         st.memcpy_htod(&plan.token_ids.iter().map(|&x| x as i32).collect::<Vec<_>>(), &mut self.s.token_ids.slice_mut(0..n))?;
@@ -245,7 +245,7 @@ impl CudaExecutor {
             if let Some(sp) = q.sample {
                 ensure!(sp.top_k == 0 && sp.top_p >= 1.0, "top-k and top-p sampling are not implemented on the CUDA executor");
                 for r in 0..q.n_sample {
-                    sampled.push(((q.q_start + q.q_len - q.n_sample + r) as usize, sp.temperature, sp.rng_seed, q.mask.as_deref()));
+                    sampled.push(((q.q_start + q.q_len - q.n_sample + r) as usize, sp.temperature, sp.rng_seed, q.mask.as_deref(), sp.top_logprobs));
                 }
             }
         }
@@ -268,7 +268,7 @@ impl CudaExecutor {
                 st.memcpy_htod(&bits, &mut self.s.allow.slice_mut(0..m * words))?;
             }
         }
-        Ok(sampled.into_iter().map(|s| (s.0, s.1, s.2)).collect())
+        Ok(sampled.into_iter().map(|s| (s.0, s.1, s.2, s.4)).collect())
     }
 
     fn forward(&mut self, plan: &BatchPlan) -> anyhow::Result<Vec<Sampled>> {
@@ -293,7 +293,21 @@ impl CudaExecutor {
         let mut lps = vec![0f32; ns];
         self.stream.memcpy_dtoh(&self.s.tokens_out.slice(0..ns), &mut toks)?;
         self.stream.memcpy_dtoh(&self.s.logprobs_out.slice(0..ns), &mut lps)?;
-        Ok(toks.into_iter().zip(lps).map(|(t, l)| Sampled { token: t as u32, logprob: l }).collect())
+        let v = self.spec.vocab_size;
+        let mut row = vec![0f32; v];
+        let mut out = Vec::with_capacity(ns);
+        for (i, (t, l)) in toks.into_iter().zip(lps).enumerate() {
+            // Reported alternatives come from the row's logits, copied back only when asked for.
+            let k = sampled[i].3 as usize;
+            let top = if k > 0 {
+                self.stream.memcpy_dtoh(&self.s.logits.slice(i * v..(i + 1) * v), &mut row)?;
+                insystem_core::plan::top_logprobs(&row, k)
+            } else {
+                Vec::new()
+            };
+            out.push(Sampled { token: t as u32, logprob: l, top });
+        }
+        Ok(out)
     }
 
     fn run(&mut self, ins: &Instr, t: usize, ns: usize) -> anyhow::Result<()> {

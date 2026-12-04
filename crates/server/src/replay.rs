@@ -153,7 +153,7 @@ impl Executor for SimExecutor {
         let t = self.cost.step_time(&delta, &plan, self.spec.block_size);
         self.clock += t;
         self.busy += t;
-        let sampled = vec![Sampled { token: 0, logprob: 0.0 }; plan.num_sampled()];
+        let sampled = vec![Sampled { token: 0, logprob: 0.0, top: vec![] }; plan.num_sampled()];
         self.results.push_back(self.rows.finish(&plan, &sampled)?);
         Ok(())
     }

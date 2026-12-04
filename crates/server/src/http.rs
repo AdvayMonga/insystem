@@ -23,8 +23,9 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::engine_thread::{self, Cmd};
+use crate::answer::{self, Choice, Piece};
 use crate::grammar::{self, Grammars};
-use crate::reply::{Delta, Detok, Format, Parser};
+use crate::reply::{Delta, Format, Parser};
 use crate::log;
 use crate::metrics::{Metrics, Tracker};
 use crate::text::TextCodec;
@@ -240,9 +241,24 @@ async fn set_plan(State(app): State<Shared>, Json(body): Json<Value>) -> Respons
     }
 }
 
-fn sampling_params(b: &Value) -> SamplingParams {
+/// The sampling settings of a request. Chat asks for alternatives with `logprobs: true` and
+/// `top_logprobs: N`; a completion with `logprobs: N`.
+fn sampling_params(b: &Value, chat: bool) -> Result<SamplingParams, String> {
     let f = |k: &str, d: f64| b.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
-    SamplingParams {
+    let top_logprobs = if chat {
+        let on = b.get("logprobs").and_then(Value::as_bool).unwrap_or(false);
+        let k = b.get("top_logprobs").and_then(Value::as_u64).unwrap_or(0);
+        if k > 0 && !on {
+            return Err("top_logprobs needs logprobs: true".into());
+        }
+        k
+    } else {
+        b.get("logprobs").and_then(Value::as_u64).unwrap_or(0)
+    };
+    if top_logprobs > MAX_TOP_LOGPROBS {
+        return Err(format!("at most {MAX_TOP_LOGPROBS} top logprobs"));
+    }
+    Ok(SamplingParams {
         temperature: f("temperature", 1.0),
         top_p: f("top_p", 1.0),
         top_k: b.get("top_k").and_then(Value::as_i64).filter(|&k| k > 0).unwrap_or(0) as u32,
@@ -250,6 +266,19 @@ fn sampling_params(b: &Value) -> SamplingParams {
         max_tokens: b.get("max_tokens").or_else(|| b.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(16) as u32,
         stop_token_ids: b.get("stop_token_ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as u32).collect()).unwrap_or_default(),
         ignore_eos: b.get("ignore_eos").and_then(Value::as_bool).unwrap_or(false),
+        top_logprobs: top_logprobs as u32,
+    })
+}
+
+const MAX_TOP_LOGPROBS: u64 = 20;
+
+/// The request's `stop`: one string or a list of up to four.
+fn stop_strings(b: &Value) -> Result<Vec<String>, String> {
+    match b.get("stop") {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        Some(Value::Array(a)) if a.len() <= 4 => a.iter().map(|v| v.as_str().map(String::from).ok_or_else(|| "stop must hold strings".to_string())).collect(),
+        Some(_) => Err("stop must be a string or a list of up to 4 strings".into()),
     }
 }
 
@@ -274,11 +303,11 @@ async fn completions(State(app): State<Shared>, headers: HeaderMap, Json(body): 
         },
         _ => return err(StatusCode::BAD_REQUEST, "missing prompt"),
     };
-    let constraint = match constraint(&app, &body, Format::Plain, grammar::Think::Allowed) {
-        Ok(c) => c,
+    let setups = match num_choices(&body).and_then(|n| (0..n).map(|_| Ok(ChoiceSetup { parser: None, constraint: constraint(&app, &body, Format::Plain, grammar::Think::Allowed)? })).collect()) {
+        Ok(s) => s,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    run(app, body, prompt, None, constraint, crate::router::session_of(&headers)).await
+    run(app, body, prompt, setups, crate::router::session_of(&headers)).await
 }
 
 /// A message's text: a string, or the concatenation of a list of `{"type": "text"}` parts.
@@ -349,12 +378,14 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Va
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
     let format = codec.reply_format();
-    let constraint = match constraint(&app, &body, format, grammar::Think::of_prompt(&text)) {
-        Ok(c) => c,
+    let think = grammar::Think::of_prompt(&text);
+    let setups = match num_choices(&body).and_then(|n| {
+        (0..n).map(|_| Ok(ChoiceSetup { parser: Some(Parser::new(format, &text, codec.harmony_tokens())), constraint: constraint(&app, &body, format, think)? })).collect()
+    }) {
+        Ok(s) => s,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let parser = Parser::new(format, &text, codec.harmony_tokens());
-    run(app, body, prompt, Some(parser), constraint, crate::router::session_of(&headers)).await
+    run(app, body, prompt, setups, crate::router::session_of(&headers)).await
 }
 
 /// The grammar a request's `response_format` or `tool_choice` holds its reply to, for a reply
@@ -400,126 +431,161 @@ fn chat_delta(deltas: &[Delta], calls: &mut usize, rid: &str) -> Value {
     Value::Object(m)
 }
 
-/// Runs a request and answers it: as a completion, or with `parser` as a chat completion; its
-/// output held to `constraint` when given.
-async fn run(app: Shared, body: Value, prompt: Vec<u32>, mut parser: Option<Parser>, constraint: Option<Constraint>, session: Option<String>) -> Response {
-    let is_chat = parser.is_some();
-    let id = app.next_id.fetch_add(1, Ordering::Relaxed);
-    let params = sampling_params(&body);
+/// The choices a request asks for (`n`).
+fn num_choices(body: &Value) -> Result<usize, String> {
+    match body.get("n").and_then(Value::as_u64).unwrap_or(1) {
+        n @ 1..=MAX_CHOICES => Ok(n as usize),
+        n => Err(format!("n must be between 1 and {MAX_CHOICES}, not {n}")),
+    }
+}
+
+const MAX_CHOICES: u64 = 16;
+
+/// What one choice of a request is answered with: a reply parser (chat) and a grammar.
+pub struct ChoiceSetup {
+    parser: Option<Parser>,
+    constraint: Option<Constraint>,
+}
+
+/// Runs a request's choices and answers them: as a completion, or as a chat completion when
+/// they have parsers.
+async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup>, session: Option<String>) -> Response {
+    let is_chat = setups[0].parser.is_some();
+    let n = setups.len();
+    let id0 = app.next_id.fetch_add(n as u64, Ordering::Relaxed);
+    let params = match sampling_params(&body, is_chat) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    let stops = match stop_strings(&body) {
+        Ok(s) => s,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    let want_logprobs = params.top_logprobs > 0 || body.get("logprobs").is_some_and(|v| v.as_bool() == Some(true) || v.as_u64().is_some());
     let n_prompt = prompt.len();
     let cache_salt = body.get("cache_salt").and_then(Value::as_str).map(String::from);
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
-    if app.tx.send(Cmd::Add { req: Request { id, prompt, params, cache_salt, constraint }, tx }).is_err() {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
+    let mut choices = Vec::with_capacity(n);
+    for (i, setup) in setups.into_iter().enumerate() {
+        let id = id0 + i as u64;
+        let mut params = params.clone();
+        // Each choice draws its own tokens; with a seed, choice i uses seed + i.
+        params.seed = params.seed.map(|s| s.wrapping_add(i as u64));
+        let req = Request { id, prompt: prompt.clone(), params, cache_salt: cache_salt.clone(), constraint: setup.constraint };
+        if app.tx.send(Cmd::Add { req, tx: tx.clone() }).is_err() {
+            return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
+        }
+        choices.push(Choice::new(i, id, setup.parser, stops.clone(), want_logprobs));
     }
+    drop(tx);
+    let abort_all = |app: &App, choices: &[Choice]| {
+        for c in choices.iter().filter(|c| c.finish.is_none()) {
+            let _ = app.tx.send(Cmd::Abort(c.id));
+        }
+    };
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let rid = format!("{}-{id}", if is_chat { "chatcmpl" } else { "cmpl" });
+    let rid = format!("{}-{id0}", if is_chat { "chatcmpl" } else { "cmpl" });
+    let call_ids: Vec<String> = (0..n).map(|i| if i == 0 { rid.clone() } else { format!("{rid}-{i}") }).collect();
     let model = app.model.clone();
-    let object = if is_chat { "chat.completion" } else { "text_completion" };
     let mut track = Tracker::new(app.metrics.clone(), rid.clone(), session, n_prompt);
     let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
-    let timed_out = || format!("request timed out after {}s", app.timeout.map_or(0, |t| t.as_secs()));
+    let timeout_msg = format!("request timed out after {}s", app.timeout.map_or(0, |t| t.as_secs()));
+    let usage = move |choices: &[Choice]| {
+        let n_out: usize = choices.iter().map(|c| c.n_out).sum();
+        let cached = choices.iter().map(|c| c.cached).max().unwrap_or(0);
+        json!({"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out, "prompt_tokens_details": {"cached_tokens": cached}})
+    };
     if !stream {
         let decode = |ids: &[u32], keep: bool| app.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
-        let mut det = Detok::default();
-        let (mut text, mut deltas, mut n_out) = (String::new(), Vec::new(), 0);
-        let mut finish = None;
-        let mut cached = 0;
-        loop {
+        let mut pieces: Vec<Vec<Piece>> = (0..n).map(|_| Vec::new()).collect();
+        while choices.iter().any(|c| c.finish.is_none()) {
             let Ok(next) = recv_until(&mut rx, deadline).await else {
-                let _ = app.tx.send(Cmd::Abort(id));
+                abort_all(&app, &choices);
                 track.finish("timeout");
-                return err(StatusCode::GATEWAY_TIMEOUT, timed_out());
+                return err(StatusCode::GATEWAY_TIMEOUT, timeout_msg);
             };
             let Some(o) = next else { break };
-            n_out += o.new_tokens.len();
+            let Some(c) = choices.iter_mut().find(|c| c.id == o.id) else { continue };
             track.tokens(o.new_tokens.len(), o.num_cached_tokens);
-            match &mut parser {
-                Some(p) => deltas.extend(p.push(&decode, &o.new_tokens)),
-                None => text += &det.push(&decode, &o.new_tokens),
+            let p = c.push(&o, &decode);
+            if p.finish.is_some() && o.finished.is_none() {
+                let _ = app.tx.send(Cmd::Abort(c.id));
             }
-            cached += o.num_cached_tokens;
-            if o.finished.is_some() {
-                finish = o.finished.map(|f| f.as_str());
-                break;
-            }
+            pieces[c.index].push(p);
         }
-        track.finish(finish.unwrap_or("abort"));
-        let choice = match &mut parser {
-            Some(p) => {
-                deltas.extend(p.finish(&decode));
-                let mut calls = 0;
-                let mut message = chat_delta(&deltas, &mut calls, &rid);
-                message["role"] = "assistant".into();
-                if message.get("content").is_none() {
-                    message["content"] = Value::Null;
+        track.finish(choices.iter().find_map(|c| c.finish).unwrap_or("abort"));
+        let out: Vec<Value> = pieces
+            .into_iter()
+            .enumerate()
+            .map(|(i, ps)| {
+                let p = answer::join(ps, is_chat);
+                let mut choice = if is_chat {
+                    let mut message = chat_delta(&p.deltas, &mut 0, &call_ids[i]);
+                    message["role"] = "assistant".into();
+                    if message.get("content").is_none() {
+                        message["content"] = Value::Null;
+                    }
+                    json!({"index": i, "message": message, "finish_reason": p.finish})
+                } else {
+                    json!({"index": i, "text": p.text, "token_ids": p.token_ids, "finish_reason": p.finish})
+                };
+                if let Some(lp) = p.logprobs {
+                    choice["logprobs"] = if is_chat { json!({"content": lp}) } else { lp };
                 }
-                let finish = if calls > 0 && finish == Some("stop") { Some("tool_calls") } else { finish };
-                json!({"index": 0, "message": message, "finish_reason": finish})
-            }
-            None => json!({"index": 0, "text": text, "token_ids": det.ids, "finish_reason": finish}),
-        };
-        return Json(json!({
-            "id": rid, "object": object, "model": model, "choices": [choice],
-            "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out,
-                      "prompt_tokens_details": {"cached_tokens": cached}},
-        }))
-        .into_response();
+                choice
+            })
+            .collect();
+        let object = if is_chat { "chat.completion" } else { "text_completion" };
+        return Json(json!({"id": rid, "object": object, "model": model, "choices": out, "usage": usage(&choices)})).into_response();
     }
     let include_usage = body.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
     let (etx, erx) = amp::unbounded_channel::<Event>();
     let chunk_obj = if is_chat { "chat.completion.chunk" } else { "text_completion" };
-    let codec_app = app.clone();
-    let timeout_msg = timed_out();
+    let app2 = app.clone();
     tokio::spawn(async move {
-        let decode = |ids: &[u32], keep: bool| codec_app.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
-        let mut det = Detok::default();
-        let (mut cached, mut n_out, mut calls, mut first) = (0, 0, 0, true);
-        loop {
+        let decode = |ids: &[u32], keep: bool| app2.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
+        let mut numbered = vec![0usize; n];
+        let mut first = vec![true; n];
+        while choices.iter().any(|c| c.finish.is_none()) {
             let Ok(next) = recv_until(&mut rx, deadline).await else {
-                let _ = codec_app.tx.send(Cmd::Abort(id));
+                abort_all(&app2, &choices);
                 track.finish("timeout");
                 let _ = etx.send(Event::default().data(json!({"error": {"message": timeout_msg, "type": "timeout"}}).to_string()));
                 let _ = etx.send(Event::default().data("[DONE]"));
                 return;
             };
             let Some(o) = next else { return };
+            let Some(c) = choices.iter_mut().find(|c| c.id == o.id) else { continue };
             track.tokens(o.new_tokens.len(), o.num_cached_tokens);
-            cached += o.num_cached_tokens;
-            n_out += o.new_tokens.len();
-            let fin = o.finished.map(|f| f.as_str());
-            let choice = match &mut parser {
-                Some(p) => {
-                    let mut deltas = p.push(&decode, &o.new_tokens);
-                    if fin.is_some() {
-                        deltas.extend(p.finish(&decode));
-                    }
-                    let mut delta = chat_delta(&deltas, &mut calls, &rid);
-                    if std::mem::take(&mut first) {
-                        delta["role"] = "assistant".into();
-                    }
-                    let fin = if calls > 0 && fin == Some("stop") { Some("tool_calls") } else { fin };
-                    json!({"index": 0, "delta": delta, "finish_reason": fin})
+            let p = c.push(&o, &decode);
+            if p.finish.is_some() && o.finished.is_none() {
+                let _ = app2.tx.send(Cmd::Abort(c.id));
+            }
+            let i = c.index;
+            let mut choice = if is_chat {
+                let mut delta = chat_delta(&p.deltas, &mut numbered[i], &call_ids[i]);
+                if std::mem::take(&mut first[i]) {
+                    delta["role"] = "assistant".into();
                 }
-                None => json!({"index": 0, "text": det.push(&decode, &o.new_tokens), "token_ids": o.new_tokens, "finish_reason": fin}),
+                json!({"index": i, "delta": delta, "finish_reason": p.finish})
+            } else {
+                json!({"index": i, "text": p.text, "token_ids": p.token_ids, "finish_reason": p.finish})
             };
+            if let Some(lp) = p.logprobs {
+                choice["logprobs"] = if is_chat { json!({"content": lp}) } else { lp };
+            }
             let ev = json!({"id": rid, "object": chunk_obj, "model": model, "choices": [choice]});
             if etx.send(Event::default().data(ev.to_string())).is_err() {
-                let _ = codec_app.tx.send(Cmd::Abort(id));
-                return;
-            }
-            if let Some(f) = o.finished {
-                track.finish(f.as_str());
-                if include_usage {
-                    let u = json!({"id": rid, "object": chunk_obj, "model": model, "choices": [],
-                        "usage": {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out,
-                                  "prompt_tokens_details": {"cached_tokens": cached}}});
-                    let _ = etx.send(Event::default().data(u.to_string()));
-                }
-                let _ = etx.send(Event::default().data("[DONE]"));
+                abort_all(&app2, &choices);
                 return;
             }
         }
+        track.finish(choices.iter().find_map(|c| c.finish).unwrap_or("abort"));
+        if include_usage {
+            let u = json!({"id": rid, "object": chunk_obj, "model": model, "choices": [], "usage": usage(&choices)});
+            let _ = etx.send(Event::default().data(u.to_string()));
+        }
+        let _ = etx.send(Event::default().data("[DONE]"));
     });
     Sse::new(UnboundedReceiverStream::new(erx).map(Ok::<Event, Infallible>)).into_response()
 }

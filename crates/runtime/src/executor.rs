@@ -278,7 +278,7 @@ impl CpuExecutor {
             }
             Instr::Sample => {
                 let v = self.spec.vocab_size;
-                let mut res = vec![Sampled { token: 0, logprob: 0.0 }; s];
+                let mut res = vec![Sampled { token: 0, logprob: 0.0, top: vec![] }; s];
                 let rp = SendPtr(res.as_mut_ptr());
                 let logits = &self.bufs.logits;
                 par_for(s, |i| {
@@ -424,7 +424,7 @@ impl CpuExecutor {
                 ctx_len: n as u32,
                 bt_start: 0,
                 bt_len: self.probe_blocks as u32,
-                sample: Some(SamplerSpec { temperature: 0.0, top_k: 0, top_p: 1.0, rng_seed: 0 }),
+                sample: Some(SamplerSpec { temperature: 0.0, top_k: 0, top_p: 1.0, rng_seed: 0, top_logprobs: 0 }),
                 n_sample: 1,
                 mask: None,
             }],

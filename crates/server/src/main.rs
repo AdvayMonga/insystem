@@ -6,6 +6,7 @@ mod engine_thread;
 mod http;
 mod kbench;
 mod replay;
+mod answer;
 mod grammar;
 mod log;
 mod metrics;
