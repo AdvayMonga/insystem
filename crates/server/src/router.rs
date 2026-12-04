@@ -120,7 +120,7 @@ pub fn run(a: RouterArgs) -> anyhow::Result<()> {
             .with_state(shared);
         let listener = tokio::net::TcpListener::bind(&a.addr).await?;
         eprintln!("routing on http://{} to {} engines", a.addr, a.engines.len());
-        axum::serve(listener, app).await?;
+        axum::serve(listener, app).with_graceful_shutdown(crate::http::shutdown_signal()).await?;
         Ok(())
     })
 }
@@ -158,6 +158,12 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
             }
         }
         match rb.send().await {
+            // A draining or overloaded engine answers 503: try another.
+            Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
+                eprintln!("engine {url} unavailable");
+                s.0.lock().expect("router table lock").engines[e].down_until = Some(Instant::now() + DOWN_FOR);
+                skip = Some(e);
+            }
             Ok(resp) => {
                 let mut out = Response::builder().status(resp.status().as_u16());
                 for (k, v) in resp.headers() {

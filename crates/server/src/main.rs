@@ -76,8 +76,9 @@ pub struct EngineArgs {
     pub max_num_seqs: usize,
     #[arg(long, default_value_t = 512)]
     pub max_num_batched_tokens: usize,
-    #[arg(long, default_value_t = 4096)]
-    pub max_model_len: usize,
+    /// Longest sequence, prompt and output; defaults to the model's own limit, which it may not exceed.
+    #[arg(long)]
+    pub max_model_len: Option<usize>,
     #[arg(long, default_value_t = 3.0)]
     pub kv_cache_gb: f64,
     /// Memory for the block store, which keeps KV blocks after the cache reuses them.
@@ -127,6 +128,9 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
         insystem_kernels::par::set_threads(a.threads);
     }
     let t0 = std::time::Instant::now();
+    let limit = insystem_model::hf::load_spec(&a.model)?.max_position;
+    let max_model_len = a.max_model_len.unwrap_or(limit);
+    anyhow::ensure!(max_model_len <= limit, "--max-model-len {max_model_len} exceeds the model's limit of {limit} positions");
     let kv_cache_bytes = (a.kv_cache_gb * (1u64 << 30) as f64) as usize;
     let exec = match a.device {
         DeviceKind::Cpu => Device::Cpu(CpuExecutor::load(
@@ -137,7 +141,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
                 block_size: a.block_size,
                 max_num_batched_tokens: a.max_num_batched_tokens,
                 max_num_seqs: a.max_num_seqs,
-                max_model_len: a.max_model_len,
+                max_model_len,
                 matmul: a.matmul.clone(),
                 attention: a.attention.clone(),
                 profile: a.profile,
@@ -147,7 +151,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
             let kernels = a.kernels.clone().ok_or_else(|| anyhow::anyhow!("--device cuda needs --kernels DIR"))?;
             Device::Cuda(CudaExecutor::load(
                 &a.model,
-                CudaConfig { kernels, kv_cache_bytes, kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs, max_model_len: a.max_model_len },
+                CudaConfig { kernels, kv_cache_bytes, kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs, max_model_len },
             )?)
         }
     };
@@ -167,7 +171,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
         EngineConfig {
             max_num_seqs: a.max_num_seqs,
             max_num_batched_tokens: a.max_num_batched_tokens,
-            max_model_len: a.max_model_len,
+            max_model_len,
             enable_prefix_caching: !a.no_prefix_caching,
             eos_token_ids: eos,
             num_speculative_tokens: a.num_speculative_tokens,
@@ -180,6 +184,13 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // A panic on any thread (the engine's included) ends the process, so a supervisor restarts it
+    // rather than leaving a server without an engine.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::exit(101);
+    }));
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Serve { engine, addr } => http::serve(engine, addr),

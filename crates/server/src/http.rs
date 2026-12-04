@@ -1,10 +1,13 @@
 //! OpenAI-compatible HTTP API: `/v1/completions`, `/v1/chat/completions` (streaming and not),
-//! `/v1/models`, `/health`, `/metrics`, `/admin/kernels` to switch kernels on the live engine, and
-//! `/kv/events` and `/kv/info` for cache-aware routers.
+//! `/v1/models`, `/health` (alive), `/ready` (taking requests), `/metrics`, `/admin/kernels` to
+//! switch kernels on the live engine, and `/kv/events` and `/kv/info` for cache-aware routers.
+//!
+//! On SIGTERM or Ctrl-C the server drains: `/ready` and new generation requests answer 503 (a
+//! router sends them elsewhere), requests in flight finish, then it exits.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 
 use axum::extract::State;
@@ -28,6 +31,7 @@ struct App {
     codec: Option<TextCodec>,
     next_id: AtomicU64,
     model: String,
+    draining: AtomicBool,
 }
 
 type Shared = Arc<App>;
@@ -49,11 +53,12 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     // The server publishes prefix changes at /kv/events.
     engine.sched.kv.publish_events = true;
     let tx = engine_thread::spawn(engine);
-    let app = Arc::new(App { tx, codec, next_id: AtomicU64::new(1), model });
+    let app = Arc::new(App { tx, codec, next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
         let router = Router::new()
             .route("/health", get(|| async { "ok" }))
+            .route("/ready", get(ready))
             .route("/v1/models", get(models))
             .route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat))
@@ -61,12 +66,55 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
             .route("/admin/kernels", post(swap_kernels))
             .route("/kv/events", get(kv_events))
             .route("/kv/info", get(kv_info))
-            .with_state(app);
+            .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         eprintln!("serving on http://{addr}");
-        axum::serve(listener, router).await?;
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                shutdown_signal().await;
+                eprintln!("draining");
+                app.draining.store(true, Ordering::Relaxed);
+                // Keep answering (503 to new work) until the engine has finished what it holds;
+                // then the server stops accepting and waits for responses still being written.
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    let (reply, rx) = oneshot::channel();
+                    let idle = app.tx.send(Cmd::Stats(reply)).is_err() || rx.await.map_or(true, |s| s["running"] == 0 && s["waiting"] == 0);
+                    if idle {
+                        break;
+                    }
+                }
+            })
+            .await?;
         Ok(())
     })
+}
+
+/// Resolves on SIGTERM or Ctrl-C.
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+}
+
+fn draining(app: &App) -> Option<Response> {
+    app.draining.load(Ordering::Relaxed).then(|| err(StatusCode::SERVICE_UNAVAILABLE, "draining"))
+}
+
+async fn ready(State(app): State<Shared>) -> Response {
+    draining(&app).unwrap_or_else(|| "ready".into_response())
 }
 
 async fn models(State(app): State<Shared>) -> Json<Value> {
@@ -150,6 +198,9 @@ impl Detok {
 }
 
 async fn completions(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
+    if let Some(r) = draining(&app) {
+        return r;
+    }
     let prompt = match body.get("prompt") {
         Some(Value::String(s)) => match &app.codec {
             Some(c) => match c.encode(s) {
@@ -187,6 +238,9 @@ fn message_text(content: Option<&Value>) -> Result<String, String> {
 }
 
 async fn chat(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
+    if let Some(r) = draining(&app) {
+        return r;
+    }
     let Some(codec) = &app.codec else { return err(StatusCode::BAD_REQUEST, "no tokenizer loaded") };
     let Some(msgs) = body.get("messages").and_then(Value::as_array) else { return err(StatusCode::BAD_REQUEST, "missing messages") };
     let msgs: Vec<(String, String)> = match msgs.iter().map(|m| Ok((m.get("role").and_then(Value::as_str).unwrap_or("user").to_string(), message_text(m.get("content"))?))).collect::<Result<_, String>>() {

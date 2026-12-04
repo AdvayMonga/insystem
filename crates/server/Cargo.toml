@@ -21,7 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 rayon.workspace = true
 clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal", "time"] }
 tokio-stream = "0.1"
 axum = "0.8"
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
