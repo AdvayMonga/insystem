@@ -6,9 +6,12 @@
 //! [`insystem_core::BatchPlan`], samples, and can swap kernels on the live engine after checking
 //! the new ones against the current ones on a probe batch.
 
+pub mod comm;
 pub mod executor;
 pub mod profile;
 pub mod sampler;
+pub mod tp;
 pub mod weights;
 
 pub use executor::{CpuExecutor, ExecutorConfig};
+pub use tp::TpExecutor;

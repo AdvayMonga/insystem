@@ -184,7 +184,7 @@ impl CudaExecutor {
             tokens_out: stream.alloc_zeros(max_sampled)?,
             logprobs_out: stream.alloc_zeros(max_sampled)?,
         };
-        let program = compile(&spec)?;
+        let program = compile(&spec, 1)?;
         let fingerprint = format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", spec.name, store.content_id(), cfg.block_size);
         let rows = Rows::new(cfg.block_size, groups.len());
         let entry_bytes: usize = layers.iter().map(|l| l.1 * cfg.block_size).sum();
@@ -397,6 +397,7 @@ impl CudaExecutor {
                 unsafe { b.launch(cfg) }?;
             }
             Instr::Moe { layer } => self.moe(layer, t)?,
+            Instr::AllReduce { .. } => anyhow::bail!("the CUDA executor runs unsharded models only"),
             Instr::SiluMul { .. } => bail!("dense FFN is not implemented on the CUDA executor"),
             Instr::GatherLast => {
                 if ns == 0 {

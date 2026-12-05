@@ -6,13 +6,15 @@ use insystem_cuda::CudaExecutor;
 use insystem_kernels::KernelSet;
 use insystem_model::ModelSpec;
 use insystem_runtime::profile::Profile;
-use insystem_runtime::CpuExecutor;
+use insystem_runtime::{CpuExecutor, TpExecutor};
 use serde_json::{json, Value};
 
 // One per engine, so the size of its variants does not matter.
 #[allow(clippy::large_enum_variant)]
 pub enum Device {
     Cpu(CpuExecutor),
+    /// The CPU executor split over ranks (tensor and expert parallel).
+    CpuTp(TpExecutor),
     Cuda(CudaExecutor),
 }
 
@@ -20,6 +22,7 @@ impl Device {
     pub fn spec(&self) -> &ModelSpec {
         match self {
             Device::Cpu(e) => &e.spec,
+            Device::CpuTp(e) => &e.spec,
             Device::Cuda(e) => &e.spec,
         }
     }
@@ -28,6 +31,7 @@ impl Device {
     pub fn kernels(&self) -> Value {
         match self {
             Device::Cpu(e) => json!({"matmul": e.kernels.matmul.name, "attention": e.kernels.attention.name}),
+            Device::CpuTp(_) => json!("cpu, split over ranks: the default kernels"),
             Device::Cuda(_) => json!("cuda: cuBLAS and the kernel package"),
         }
     }
@@ -36,7 +40,7 @@ impl Device {
     pub fn profile(&mut self) -> Option<&mut Profile> {
         match self {
             Device::Cpu(e) => e.profile.as_mut(),
-            Device::Cuda(_) => None,
+            Device::CpuTp(_) | Device::Cuda(_) => None,
         }
     }
 
@@ -44,7 +48,7 @@ impl Device {
     pub fn swap_kernels(&mut self, ks: KernelSet, tol: f32) -> anyhow::Result<f32> {
         match self {
             Device::Cpu(e) => e.swap_kernels(ks, tol),
-            Device::Cuda(_) => anyhow::bail!("live kernel swaps are not implemented on the CUDA executor"),
+            Device::CpuTp(_) | Device::Cuda(_) => anyhow::bail!("live kernel swaps are implemented on the single-rank CPU executor only"),
         }
     }
 }
@@ -53,6 +57,7 @@ impl Executor for Device {
     fn cache_spec(&self) -> CacheSpec {
         match self {
             Device::Cpu(e) => e.cache_spec(),
+            Device::CpuTp(e) => e.cache_spec(),
             Device::Cuda(e) => e.cache_spec(),
         }
     }
@@ -60,6 +65,7 @@ impl Executor for Device {
     fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()> {
         match self {
             Device::Cpu(e) => e.submit(delta),
+            Device::CpuTp(e) => e.submit(delta),
             Device::Cuda(e) => e.submit(delta),
         }
     }
@@ -67,6 +73,7 @@ impl Executor for Device {
     fn wait(&mut self) -> anyhow::Result<StepResult> {
         match self {
             Device::Cpu(e) => e.wait(),
+            Device::CpuTp(e) => e.wait(),
             Device::Cuda(e) => e.wait(),
         }
     }
@@ -74,6 +81,7 @@ impl Executor for Device {
     fn store_read(&self, hash: &BlockHash, group: u32) -> Option<Vec<u16>> {
         match self {
             Device::Cpu(e) => e.store_read(hash, group),
+            Device::CpuTp(e) => e.store_read(hash, group),
             Device::Cuda(e) => e.store_read(hash, group),
         }
     }
@@ -81,6 +89,7 @@ impl Executor for Device {
     fn store_write(&mut self, hash: BlockHash, group: u32, data: Vec<u16>) {
         match self {
             Device::Cpu(e) => e.store_write(hash, group, data),
+            Device::CpuTp(e) => e.store_write(hash, group, data),
             Device::Cuda(e) => e.store_write(hash, group, data),
         }
     }

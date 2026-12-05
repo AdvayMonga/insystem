@@ -14,5 +14,5 @@ pub mod weights;
 
 pub use graph::compile;
 pub use program::{Buf, Instr, Lin, Program};
-pub use spec::{Activation, AttnSpec, FfnSpec, LayerSpec, ModelSpec, RopeSpec, Routing, Yarn};
+pub use spec::{Activation, AttnSpec, FfnSpec, LayerSpec, ModelSpec, RopeSpec, Routing, Shard, Yarn};
 pub use weights::{DType, TensorView, WeightStore};

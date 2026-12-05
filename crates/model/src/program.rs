@@ -49,6 +49,8 @@ pub enum Instr {
     Attention { layer: usize },
     SiluMul { inter: usize },
     Moe { layer: usize },
+    /// Sums `buf` over the ranks, in place.
+    AllReduce { buf: Buf },
     /// `Last[s] = Resid[row] + Delta[row]` for each sampled row.
     GatherLast,
     FinalNorm,

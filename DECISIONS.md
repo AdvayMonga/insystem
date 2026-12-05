@@ -499,3 +499,22 @@ failure (prefill down, fetch failed, blocks evicted) falls back to computing the
   the session's decode engine, so routing only requests whose uncached suffix is long (the
   router can learn what each engine holds from `/kv/events`) is the next lever, measured once
   there are two GPUs to split.
+
+**D54. A model splits over ranks by a graph pass and per-rank weight slices; the scheduler never
+knows.** `ModelSpec::sharded(n)` gives one rank's shapes: attention heads, KV heads and dense
+intermediate columns divided by `n` (tensor parallel, Megatron's column/row split), experts in
+contiguous ranges of `n_experts / n` (expert parallel), with embeddings, norms, router and LM
+head on every rank. The `shard` pass puts an `AllReduce` after each op whose output is a
+partial sum (output projection, down projection, MoE block); the other passes and the lowering
+are unchanged. Each rank keeps its own KV heads under the same block tables, so the core,
+prefix cache, store and disaggregation see one engine; a store entry is every rank's bytes for
+that block, and the fingerprint names the split so differently split engines never share blocks.
+- Communication is a trait (`Comm::all_reduce_sum`); ranks that are threads of one process use
+  `LocalComm`, which sums in rank order so every rank holds the same bits and samples the same
+  token. NCCL on GPUs is another implementation of the same call.
+- On the CPU, `--tensor-parallel-size 2` exists to prove the split against transformers in CI
+  (every tiny model, the MoE one expert-parallel): the CPU kernel pool serves one rank at a
+  time, so it is not faster.
+- Expert parallelism here reduces with an all-reduce, each rank routing every token: simple and
+  right at small batch. All-to-all dispatch, which sends each token only to the ranks holding
+  its experts, is the next step for large batches, behind the same pass and `Comm`.

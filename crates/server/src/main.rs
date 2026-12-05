@@ -119,6 +119,10 @@ pub struct EngineArgs {
     /// (serve only); repeat for each.
     #[arg(long = "kv-peer")]
     pub kv_peers: Vec<String>,
+    /// Ranks the model is split over: attention heads and dense layers by tensor parallelism,
+    /// experts by expert parallelism. Each rank gets `--kv-cache-gb` for its KV heads.
+    #[arg(long, default_value_t = 1)]
+    pub tensor_parallel_size: usize,
     #[arg(long, default_value_t = 16)]
     pub block_size: usize,
     #[arg(long)]
@@ -173,9 +177,8 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
     anyhow::ensure!(max_model_len <= limit, "--max-model-len {max_model_len} exceeds the model's limit of {limit} positions");
     let kv_cache_bytes = (a.kv_cache_gb * (1u64 << 30) as f64) as usize;
     let exec = match a.device {
-        DeviceKind::Cpu => Device::Cpu(CpuExecutor::load(
-            &a.model,
-            ExecutorConfig {
+        DeviceKind::Cpu => {
+            let cfg = ExecutorConfig {
                 kv_cache_bytes,
                 kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
                 block_size: a.block_size,
@@ -185,9 +188,14 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
                 matmul: a.matmul.clone(),
                 attention: a.attention.clone(),
                 profile: a.profile,
-            },
-        )?),
+            };
+            match a.tensor_parallel_size {
+                1 => Device::Cpu(CpuExecutor::load(&a.model, cfg)?),
+                n => Device::CpuTp(insystem_runtime::TpExecutor::load(&a.model, cfg, n)?),
+            }
+        }
         DeviceKind::Cuda => {
+            anyhow::ensure!(a.tensor_parallel_size == 1, "--tensor-parallel-size above 1 runs on the CPU executor only so far");
             let kernels = a.kernels.clone().ok_or_else(|| anyhow::anyhow!("--device cuda needs --kernels DIR"))?;
             Device::Cuda(CudaExecutor::load(
                 &a.model,

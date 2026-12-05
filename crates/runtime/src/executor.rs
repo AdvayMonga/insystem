@@ -13,7 +13,8 @@ use insystem_kernels::par::{par_for, SendPtr};
 use insystem_kernels::{KernelSet, PackedWeight};
 
 use crate::profile::Profile;
-use insystem_model::{compile, Activation, Buf, FfnSpec, Instr, Lin, ModelSpec, Program, Routing, WeightStore};
+use insystem_model::{compile, Activation, Buf, FfnSpec, Instr, Lin, ModelSpec, Program, Routing, Shard, WeightStore};
+use crate::comm::Comm;
 use crate::sampler::sample;
 use crate::weights::{FfnW, ModelWeights};
 
@@ -97,6 +98,9 @@ pub struct CpuExecutor {
     store_blocks: usize,
     results: VecDeque<StepResult>,
     pub profile: Option<Profile>,
+    /// This executor's part of the model, and the other ranks' link when it is split.
+    shard: Shard,
+    comm: Option<Box<dyn Comm>>,
 }
 
 const PROBE_TOKENS: usize = 48;
@@ -124,9 +128,21 @@ impl CpuExecutor {
     }
 
     pub fn from_parts(spec: ModelSpec, store: WeightStore, cfg: ExecutorConfig) -> anyhow::Result<Self> {
+        Self::build(spec, store, cfg, None)
+    }
+
+    /// Rank `comm.rank()` of `spec` split over `comm.size()` ranks; its KV cache holds its own
+    /// KV heads, under `cfg.kv_cache_bytes`.
+    pub fn rank(spec: ModelSpec, store: WeightStore, cfg: ExecutorConfig, comm: Box<dyn Comm>) -> anyhow::Result<Self> {
+        Self::build(spec, store, cfg, Some(comm))
+    }
+
+    fn build(spec: ModelSpec, store: WeightStore, cfg: ExecutorConfig, comm: Option<Box<dyn Comm>>) -> anyhow::Result<Self> {
         supported_on_cpu(&spec)?;
+        let shard = comm.as_ref().map_or(Shard::WHOLE, |c| Shard { rank: c.rank(), size: c.size() });
+        let spec = spec.sharded(shard.size)?;
         let kernels = KernelSet::by_names(&cfg.matmul, &cfg.attention).map_err(anyhow::Error::msg)?;
-        let weights = ModelWeights::load(&store, &spec, kernels.matmul).context("loading weights")?;
+        let weights = ModelWeights::load(&store, &spec, kernels.matmul, shard).context("loading weights")?;
         let probe_blocks = PROBE_TOKENS.div_ceil(cfg.block_size);
         let (groups, layer_group) = kv_groups(&spec, &cfg, probe_blocks)?;
         let mut k_cache = Vec::new();
@@ -138,12 +154,12 @@ impl CpuExecutor {
         }
         let d = spec.layers[0].attn.head_dim;
         let rope = RopeTable::new(spec.rope.rotary_dim.unwrap_or(d), spec.rope.theta, cfg.max_model_len.min(spec.max_position).max(PROBE_TOKENS), spec.rope.llama3_scaling);
-        let program = compile(&spec)?;
+        let program = compile(&spec, shard.size)?;
         let profile = cfg.profile.then(Profile::default);
         let rows = Rows::new(cfg.block_size, groups.len());
         let entry_bytes: usize = spec.layers.iter().map(|l| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim * cfg.block_size).sum();
         let store_blocks = cfg.kv_store_bytes / entry_bytes;
-        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store: HashMap::new(), store_blocks, results: VecDeque::new(), profile })
+        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store: HashMap::new(), store_blocks, results: VecDeque::new(), profile, shard, comm })
     }
 
     pub fn config(&self) -> &ExecutorConfig {
@@ -260,6 +276,11 @@ impl CpuExecutor {
                 ops::silu_mul(&self.bufs.gate_up[..t * 2 * inter], inter, &mut self.bufs.act[..t * inter]);
             }
             Instr::Moe { layer } => self.moe(layer, t),
+            Instr::AllReduce { buf } => {
+                // Partial sums are `[T, hidden]` rows.
+                let comm = self.comm.as_ref().expect("a sharded program runs with a comm");
+                comm.all_reduce_sum(&mut self.bufs.get(buf)[..t * h]);
+            }
             Instr::GatherLast => {
                 ensure_len(&mut self.bufs.last, s * h);
                 for (i, &(row, ..)) in sampled.iter().enumerate() {
@@ -295,6 +316,8 @@ impl CpuExecutor {
         let h = self.spec.hidden;
         let FfnSpec::Moe { n_experts, top_k, intermediate, routing: Routing::SoftmaxTopK { normalize: norm_topk_prob }, .. } = self.spec.layers[layer].ffn else { unreachable!() };
         let FfnW::Moe { router, experts } = &self.weights.layers[layer].ffn else { unreachable!() };
+        // This rank's experts; the others' contributions arrive with the all-reduce.
+        let mine = self.shard.part(n_experts);
         let mm = self.kernels.matmul.run;
         let normed = &self.bufs.normed[..t * h];
         let mut logits = vec![0f32; t * n_experts];
@@ -317,9 +340,10 @@ impl CpuExecutor {
         let delta = &mut self.bufs.delta[..t * h];
         delta.fill(0.0);
         for (e, toks) in assign.iter().enumerate() {
-            if toks.is_empty() {
+            if toks.is_empty() || !mine.contains(&e) {
                 continue;
             }
+            let e = e - mine.start;
             let m = toks.len();
             let mut xs = vec![0f32; m * h];
             for (j, &(r, _)) in toks.iter().enumerate() {
@@ -450,7 +474,7 @@ impl CpuExecutor {
         let old = self.kernels;
         let repack = new.matmul.name != self.weights.lm_head.layout;
         let old_weights = if repack {
-            let w = ModelWeights::load(&self.store, &self.spec, new.matmul)?;
+            let w = ModelWeights::load(&self.store, &self.spec, new.matmul, self.shard)?;
             Some(std::mem::replace(&mut self.weights, w))
         } else {
             None
@@ -486,7 +510,7 @@ impl Executor for CpuExecutor {
             block_size: self.cfg.block_size,
             groups: self.groups.clone(),
             store_blocks: self.store_blocks,
-            fingerprint: format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", self.spec.name, self.store.content_id(), self.cfg.block_size),
+            fingerprint: format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard={}", self.spec.name, self.store.content_id(), self.cfg.block_size, self.shard.size),
         }
     }
 

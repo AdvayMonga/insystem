@@ -103,7 +103,47 @@ fn default_prefix() -> String {
     "model.".into()
 }
 
+/// One rank's part of a model split over `size` ranks: attention heads and dense
+/// feed-forward columns split evenly (tensor parallel), experts split into contiguous ranges
+/// (expert parallel). Embeddings, norms and routers are on every rank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shard {
+    pub rank: usize,
+    pub size: usize,
+}
+
+impl Shard {
+    pub const WHOLE: Shard = Shard { rank: 0, size: 1 };
+
+    /// This rank's part of `n` items split evenly.
+    pub fn part(&self, n: usize) -> std::ops::Range<usize> {
+        let k = n / self.size;
+        self.rank * k..(self.rank + 1) * k
+    }
+}
+
 impl ModelSpec {
+    /// The shapes one rank of `size` computes: heads, KV heads and dense intermediate sizes
+    /// divided by `size`. MoE layers keep their expert count (the router scores all experts);
+    /// each rank holds `n_experts / size` of them.
+    pub fn sharded(&self, size: usize) -> anyhow::Result<ModelSpec> {
+        let mut s = self.clone();
+        for (i, l) in s.layers.iter_mut().enumerate() {
+            let a = &mut l.attn;
+            anyhow::ensure!(a.n_heads % size == 0 && a.n_kv_heads % size == 0, "layer {i}: {} heads and {} KV heads do not split over {size} ranks", a.n_heads, a.n_kv_heads);
+            a.n_heads /= size;
+            a.n_kv_heads /= size;
+            match &mut l.ffn {
+                FfnSpec::Dense { intermediate } => {
+                    anyhow::ensure!(*intermediate % size == 0, "layer {i}: intermediate size {intermediate} does not split over {size} ranks");
+                    *intermediate /= size;
+                }
+                FfnSpec::Moe { n_experts, .. } => anyhow::ensure!(*n_experts % size == 0, "layer {i}: {n_experts} experts do not split over {size} ranks"),
+            }
+        }
+        Ok(s)
+    }
+
     pub fn num_params(&self) -> usize {
         let mut n = self.vocab_size * self.hidden * if self.tie_embeddings { 1 } else { 2 } + self.hidden;
         for l in &self.layers {

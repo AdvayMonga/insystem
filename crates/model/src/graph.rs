@@ -38,6 +38,8 @@ pub enum Op {
     /// `silu(gate) * up` of a fused gate/up projection.
     SwiGlu { inter: usize },
     Moe { layer: usize },
+    /// Sums a value over the ranks of a sharded model.
+    AllReduce,
     /// Keeps only the rows that are sampled.
     Gather,
     Sample,
@@ -118,6 +120,31 @@ pub fn build(spec: &ModelSpec) -> Graph {
     let logits = g.one(Op::Linear { layer: 0, lin: Lin::LmHead }, &[last]);
     g.add(Op::Sample, &[logits], 0);
     g
+}
+
+/// Inserts an `AllReduce` after each op whose output is a partial sum on a sharded model: the
+/// output projection and down projection (each rank holds some of their input columns) and the
+/// MoE block (each rank holds some experts).
+pub fn shard(g: &mut Graph) {
+    let mut i = 0;
+    while i < g.nodes.len() {
+        let partial = matches!(g.nodes[i].op, Op::Linear { lin: Lin::O | Lin::Down, .. } | Op::Moe { .. });
+        if partial {
+            let out = g.nodes[i].outputs[0];
+            let summed = g.num_values;
+            g.num_values += 1;
+            for n in &mut g.nodes[i + 1..] {
+                for v in &mut n.inputs {
+                    if *v == out {
+                        *v = summed;
+                    }
+                }
+            }
+            g.nodes.insert(i + 1, Node { op: Op::AllReduce, inputs: vec![out], outputs: vec![summed] });
+            i += 1;
+        }
+        i += 1;
+    }
 }
 
 /// The passes, in the order they run. Each returns whether it changed the graph.
@@ -224,6 +251,7 @@ pub fn lower(g: &Graph) -> anyhow::Result<Program> {
             Op::Attention { layer } => (Instr::Attention { layer }, vec![Buf::Attn]),
             Op::SwiGlu { inter } => (Instr::SiluMul { inter }, vec![Buf::Act]),
             Op::Moe { layer } => (Instr::Moe { layer }, vec![Buf::Delta]),
+            Op::AllReduce => (Instr::AllReduce { buf: src(0)? }, vec![src(0)?]),
             Op::GatherAdd => (Instr::GatherLast, vec![Buf::Last]),
             Op::Sample => (Instr::Sample, vec![]),
             Op::Add | Op::Gather | Op::RmsNorm { norm: Norm::Ffn, .. } => bail!("no instruction for {:?}; a fusion pass must remove it", n.op),
@@ -237,9 +265,12 @@ pub fn lower(g: &Graph) -> anyhow::Result<Program> {
     Ok(Program { instrs })
 }
 
-/// The program for a model: build, optimize, lower.
-pub fn compile(spec: &ModelSpec) -> anyhow::Result<Program> {
+/// The program for a model split over `ranks` (1: not split): build, shard, optimize, lower.
+pub fn compile(spec: &ModelSpec, ranks: usize) -> anyhow::Result<Program> {
     let mut g = build(spec);
+    if ranks > 1 {
+        shard(&mut g);
+    }
     optimize(&mut g);
     lower(&g)
 }
@@ -279,7 +310,7 @@ mod tests {
     fn passes_reach_the_fused_program() {
         let dense = FfnSpec::Dense { intermediate: 64 };
         let moe = FfnSpec::Moe { n_experts: 4, top_k: 2, intermediate: 16, routing: Routing::SoftmaxTopK { normalize: true }, activation: Activation::SiluMul, router_bias: false, expert_bias: false };
-        let p = compile(&spec(&[dense, moe])).unwrap();
+        let p = compile(&spec(&[dense.clone(), moe.clone()]), 1).unwrap();
         let lin = |layer, lin, src, dst| Instr::Linear { layer, lin, src, dst };
         let attn = |layer| {
             vec![lin(layer, Lin::Qkv, Buf::Normed, Buf::Qkv), Instr::QkNormRope { layer }, Instr::KvWrite { layer }, Instr::Attention { layer }, lin(layer, Lin::O, Buf::Attn, Buf::Delta), Instr::AddRmsNorm { layer, ffn: true }]
@@ -291,6 +322,27 @@ mod tests {
         want.extend(attn(1));
         want.extend([Instr::Moe { layer: 1 }, Instr::GatherLast, Instr::FinalNorm, lin(0, Lin::LmHead, Buf::Last, Buf::Logits), Instr::Sample]);
         assert_eq!(p.instrs, want);
+    }
+
+    /// On a sharded model each partial sum is reduced before the residual add reads it, and
+    /// the fusions still apply.
+    #[test]
+    fn sharded_program_reduces_partial_sums() {
+        let dense = FfnSpec::Dense { intermediate: 64 };
+        let moe = FfnSpec::Moe { n_experts: 4, top_k: 2, intermediate: 16, routing: Routing::SoftmaxTopK { normalize: true }, activation: Activation::SiluMul, router_bias: false, expert_bias: false };
+        let one = compile(&spec(&[dense.clone(), moe.clone()]), 1).unwrap();
+        let two = compile(&spec(&[dense, moe]), 2).unwrap();
+        let reduce = Instr::AllReduce { buf: Buf::Delta };
+        let mut want = Vec::new();
+        for ins in one.instrs {
+            let partial = matches!(ins, Instr::Linear { lin: Lin::O | Lin::Down, .. } | Instr::Moe { .. });
+            want.push(ins);
+            if partial {
+                want.push(reduce.clone());
+            }
+        }
+        assert_eq!(two.instrs, want);
+        assert_eq!(two.instrs.iter().filter(|i| **i == reduce).count(), 4);
     }
 
     #[test]

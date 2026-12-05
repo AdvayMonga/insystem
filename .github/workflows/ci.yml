@@ -48,6 +48,7 @@ jobs:
             python tools/reference.py --model "$m" --out "$m/ref.json"
             python tools/precision_floor.py --model "$m" --reference "$m/ref.json"
             ./target/release/insystem check --model "$m" --reference "$m/ref.json" --repeat 2 --kv-store-gb 1
+            ./target/release/insystem check --model "$m" --reference "$m/ref.json" --tensor-parallel-size 2
           done
 
   chart:
