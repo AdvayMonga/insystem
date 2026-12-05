@@ -8,6 +8,11 @@
 //! that cannot be reached or is draining (503) is skipped for `DOWN_FOR`; its sessions move to
 //! other engines, and the request is retried once elsewhere. A request an engine refuses as
 //! overloaded (429) is retried once elsewhere without marking it down.
+//!
+//! With prefill engines (`--prefill URL`), a generation request is first sent to a prefill
+//! engine as a one-token request, then to its decode engine with `x-kv-source` naming the
+//! prefill engine, from which the decode engine fetches the prompt's KV. A session keeps its
+//! prefill engine too. If the prefill fails, the decode engine computes the prompt itself.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -33,6 +38,10 @@ pub struct RouterArgs {
     /// Sessions idle this long are forgotten (their next request is placed anew).
     #[arg(long, default_value_t = 3600)]
     pub session_ttl_s: u64,
+    /// Prefill engine base URLs (`serve --role prefill`); repeat for each. The `--engine`s then
+    /// decode, and each must list these as `--kv-peer`.
+    #[arg(long = "prefill")]
+    pub prefills: Vec<String>,
 }
 
 const SESSION_HEADERS: [&str; 4] = ["x-session-id", "x-correlation-id", "x-dynamo-session-id", "x-smg-routing-key"];
@@ -46,6 +55,7 @@ struct EngineState {
 
 struct Table {
     engines: Vec<EngineState>,
+    prefills: Vec<EngineState>,
     /// Session → (engine, last request).
     sessions: HashMap<String, (usize, Instant)>,
     ttl: Duration,
@@ -86,6 +96,73 @@ impl Table {
         self.engines[e].inflight += 1;
         Some(e)
     }
+
+    /// The prefill engine for a request: the session's own (by hash) while it is up, else the
+    /// least loaded one up.
+    fn place_prefill(&mut self, session: Option<&str>) -> Option<usize> {
+        let now = Instant::now();
+        let up = |p: &EngineState| p.down_until.is_none_or(|d| now >= d);
+        let n = self.prefills.len();
+        let by_session = session.map(|s| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut h);
+            (h.finish() % n.max(1) as u64) as usize
+        });
+        let p = by_session.filter(|&p| up(&self.prefills[p])).or_else(|| (0..n).filter(|&p| up(&self.prefills[p])).min_by_key(|&p| self.prefills[p].inflight))?;
+        self.prefills[p].inflight += 1;
+        Some(p)
+    }
+}
+
+/// Paths whose requests generate, and the field that caps their output.
+fn generation_limit_field(path: &str) -> Option<&'static str> {
+    match path {
+        "/v1/completions" | "/v1/chat/completions" => Some("max_tokens"),
+        "/v1/responses" => Some("max_output_tokens"),
+        _ => None,
+    }
+}
+
+/// Runs a request's prompt on a prefill engine: the same request cut to one token, not
+/// streamed. The prefill engine's URL on success.
+async fn prefill(s: &Shared, headers: &HeaderMap, path: &str, body: &Bytes, session: Option<&str>) -> Option<String> {
+    let field = generation_limit_field(path)?;
+    let mut req: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let o = req.as_object_mut()?;
+    o.insert(field.into(), 1.into());
+    o.insert("stream".into(), false.into());
+    o.insert("n".into(), 1.into());
+    o.remove("stream_options");
+    if field == "max_output_tokens" {
+        o.remove("n");
+    }
+    let p = s.0.lock().expect("router table lock").place_prefill(session)?;
+    let base = s.0.lock().expect("router table lock").prefills[p].url.clone();
+    let mut rb = s.1.post(format!("{base}{path}")).header("content-type", "application/json").body(req.to_string());
+    for k in SESSION_HEADERS {
+        if let Some(v) = headers.get(k) {
+            rb = rb.header(k, v);
+        }
+    }
+    let r = rb.send().await;
+    let mut t = s.0.lock().expect("router table lock");
+    t.prefills[p].inflight -= 1;
+    match r {
+        Ok(r) if r.status().is_success() => Some(base),
+        Ok(r) => {
+            crate::log::warn("prefill refused; decode computes the prompt", json!({"engine": base, "status": r.status().as_u16()}));
+            if r.status() == StatusCode::SERVICE_UNAVAILABLE {
+                t.prefills[p].down_until = Some(Instant::now() + DOWN_FOR);
+            }
+            None
+        }
+        Err(e) => {
+            crate::log::warn("prefill engine unreachable; decode computes the prompt", json!({"engine": base, "error": e.to_string()}));
+            t.prefills[p].down_until = Some(Instant::now() + DOWN_FOR);
+            None
+        }
+    }
 }
 
 type Shared = Arc<(Mutex<Table>, reqwest::Client)>;
@@ -103,6 +180,7 @@ impl Drop for Slot {
 pub fn run(a: RouterArgs) -> anyhow::Result<()> {
     let table = Table {
         engines: a.engines.iter().map(|u| EngineState { url: u.trim_end_matches('/').to_string(), inflight: 0, down_until: None }).collect(),
+        prefills: a.prefills.iter().map(|u| EngineState { url: u.trim_end_matches('/').to_string(), inflight: 0, down_until: None }).collect(),
         sessions: HashMap::new(),
         ttl: Duration::from_secs(a.session_ttl_s),
         placed: 0,
@@ -121,7 +199,7 @@ pub fn run(a: RouterArgs) -> anyhow::Result<()> {
             .route("/v1/responses", post(forward))
             .with_state(shared);
         let listener = tokio::net::TcpListener::bind(&a.addr).await?;
-        crate::log::info("routing", json!({"addr": a.addr, "engines": a.engines}));
+        crate::log::info("routing", json!({"addr": a.addr, "engines": a.engines, "prefills": a.prefills}));
         axum::serve(listener, app).with_graceful_shutdown(crate::http::shutdown_signal()).await?;
         Ok(())
     })
@@ -148,6 +226,8 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
     let Ok(body) = axum::body::to_bytes(body, 64 << 20).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response() };
     let session = session_of(&parts.headers);
     let path = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+    let has_prefills = !s.0.lock().expect("router table lock").prefills.is_empty();
+    let source = if has_prefills && parts.method == axum::http::Method::POST { prefill(&s, &parts.headers, parts.uri.path(), &body, session.as_deref()).await } else { None };
     let mut skip = None;
     let mut overloaded = false;
     for attempt in 0..2 {
@@ -157,9 +237,12 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
         let url = format!("{}{path}", s.0.lock().expect("router table lock").engines[e].url);
         let mut rb = s.1.request(parts.method.clone(), &url).body(Bytes::clone(&body));
         for (k, v) in &parts.headers {
-            if k != "host" && k != "content-length" {
+            if k != "host" && k != "content-length" && k != crate::transfer::SOURCE_HEADER {
                 rb = rb.header(k, v);
             }
+        }
+        if let Some(src) = &source {
+            rb = rb.header(crate::transfer::SOURCE_HEADER, src.as_str());
         }
         match rb.send().await {
             // A draining or overloaded engine answers 503: try another.
@@ -207,7 +290,7 @@ mod tests {
     use super::*;
 
     fn table(n: usize) -> Table {
-        Table { engines: (0..n).map(|i| EngineState { url: format!("e{i}"), inflight: 0, down_until: None }).collect(), sessions: HashMap::new(), ttl: Duration::from_secs(60), placed: 0, moved: 0 }
+        Table { engines: (0..n).map(|i| EngineState { url: format!("e{i}"), inflight: 0, down_until: None }).collect(), prefills: vec![], sessions: HashMap::new(), ttl: Duration::from_secs(60), placed: 0, moved: 0 }
     }
 
     #[test]

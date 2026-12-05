@@ -269,6 +269,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         pipeline_depth: 1,
         publish_kv_events: false,
         decode_reserve_tokens: a.decode_reserve_tokens,
+        save_finished: false,
     };
     let shared = StoreIndex::handle(spec.store_blocks);
     let mut engines = Vec::with_capacity(a.engines);

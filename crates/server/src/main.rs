@@ -14,6 +14,7 @@ mod metrics;
 mod reply;
 mod router;
 mod text;
+mod transfer;
 
 use std::path::PathBuf;
 
@@ -110,6 +111,14 @@ pub struct EngineArgs {
     /// Memory for the block store, which keeps KV blocks after the cache reuses them.
     #[arg(long, default_value_t = 0.0)]
     pub kv_store_gb: f64,
+    /// `prefill`: keep each finished request's KV in the block store for decode engines to
+    /// fetch (`GET /kv/blocks`); needs `--kv-store-gb`.
+    #[arg(long, value_enum, default_value_t = Role::Both)]
+    pub role: Role,
+    /// A prefill engine this engine may fetch KV from when a request names it in `x-kv-source`
+    /// (serve only); repeat for each.
+    #[arg(long = "kv-peer")]
+    pub kv_peers: Vec<String>,
     #[arg(long, default_value_t = 16)]
     pub block_size: usize,
     #[arg(long)]
@@ -153,6 +162,7 @@ pub enum DeviceKind {
 }
 
 pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
+    anyhow::ensure!(a.role != Role::Prefill || a.kv_store_gb > 0.0, "--role prefill keeps KV in the block store: set --kv-store-gb");
     if a.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global();
         insystem_kernels::par::set_threads(a.threads);
@@ -220,9 +230,19 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
             pipeline_depth: a.pipeline_depth,
             publish_kv_events: false,
             decode_reserve_tokens: a.decode_reserve_tokens,
+            save_finished: a.role == Role::Prefill,
         },
         exec,
     )
+}
+
+/// What an engine computes for the requests it is sent.
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum Role {
+    /// Prefill and decode.
+    Both,
+    /// Prefill for decode engines, which fetch the KV.
+    Prefill,
 }
 
 fn main() -> anyhow::Result<()> {

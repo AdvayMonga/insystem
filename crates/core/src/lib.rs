@@ -17,7 +17,7 @@ pub mod scheduler;
 pub mod step;
 pub mod store;
 
-pub use engine::{Engine, EngineConfig, EngineStats};
+pub use engine::{Engine, EngineConfig, EngineStats, ExportedBlock};
 pub use kvcache::{GroupSpec, KvCache, KvKind, Tables, NULL_BLOCK};
 pub use profile::{Plan, WorkloadProfile};
 pub use plan::{BatchPlan, Sampled, SamplerSpec, SeqSlice};

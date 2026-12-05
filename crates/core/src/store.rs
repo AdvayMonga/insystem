@@ -79,6 +79,11 @@ impl StoreIndex {
         self.entries.get(hash).is_some_and(|m| m & (1 << group) != 0)
     }
 
+    /// The groups an entry holds, as bits.
+    pub fn groups(&self, hash: &BlockHash) -> u64 {
+        self.entries.get(hash).copied().unwrap_or(0)
+    }
+
     pub fn has_hash(&self, hash: &BlockHash) -> bool {
         self.entries.contains_key(hash)
     }

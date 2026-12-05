@@ -459,6 +459,14 @@ impl CudaExecutor {
 }
 
 impl Executor for CudaExecutor {
+    fn store_read(&self, hash: &BlockHash, group: u32) -> Option<Vec<u16>> {
+        self.block_store.get(&(*hash, group)).cloned()
+    }
+
+    fn store_write(&mut self, hash: BlockHash, group: u32, data: Vec<u16>) {
+        self.block_store.insert((hash, group), data);
+    }
+
     fn cache_spec(&self) -> CacheSpec {
         CacheSpec { block_size: self.cfg.block_size, groups: self.groups.clone(), store_blocks: self.store_blocks, fingerprint: self.fingerprint.clone() }
     }

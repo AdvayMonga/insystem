@@ -1,5 +1,6 @@
 //! The executor a command runs on: the CPU or one CUDA GPU.
 
+use insystem_kvkey::BlockHash;
 use insystem_core::{CacheSpec, Executor, StepDelta, StepResult};
 use insystem_cuda::CudaExecutor;
 use insystem_kernels::KernelSet;
@@ -67,6 +68,20 @@ impl Executor for Device {
         match self {
             Device::Cpu(e) => e.wait(),
             Device::Cuda(e) => e.wait(),
+        }
+    }
+
+    fn store_read(&self, hash: &BlockHash, group: u32) -> Option<Vec<u16>> {
+        match self {
+            Device::Cpu(e) => e.store_read(hash, group),
+            Device::Cuda(e) => e.store_read(hash, group),
+        }
+    }
+
+    fn store_write(&mut self, hash: BlockHash, group: u32, data: Vec<u16>) {
+        match self {
+            Device::Cpu(e) => e.store_write(hash, group, data),
+            Device::Cuda(e) => e.store_write(hash, group, data),
         }
     }
 }

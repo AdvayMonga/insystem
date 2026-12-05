@@ -480,3 +480,22 @@ prompts) through the router to two engines and kills one every 20 s. Only stream
 engine was answering may fail; afterwards both engines must hold nothing and the survivor's
 memory must be flat. A minute in CI catches leaks and recovery bugs on every change; longer
 runs use `--minutes`.
+
+**D53. Disaggregation reuses the block store: a prefill engine's store is the decode engine's
+source.** `serve --role prefill` saves every finished request's full blocks to its store; a
+decode engine sent a request with `x-kv-source` (a `--kv-peer` it trusts) fetches the prompt's
+blocks it lacks from that store (`POST /kv/blocks`) into its own, and the request is admitted
+as an ordinary store hit (D31). The router (`--prefill URL`) runs each request on a prefill
+engine cut to one token, then sends it to the decode engine naming that prefill engine. No new
+admission path, no new executor path beyond reading and writing store entries, and every
+failure (prefill down, fetch failed, blocks evicted) falls back to computing the prompt.
+- The decode engine still computes the last prompt token, as with any prefix hit, so the
+  prefill's own sampled token is discarded: one wasted decode step per request, in exchange for
+  a single admission path.
+- Blocks travel as bytes over HTTP through host memory: enough to prove the protocol and the
+  scheduling on one machine; GPU-to-GPU transfer (NIXL/RDMA) is a faster transport for the same
+  `ExportedBlock`s.
+- Every request is prefilled remotely. For agent traffic most of a turn's prompt is already on
+  the session's decode engine, so routing only requests whose uncached suffix is long (the
+  router can learn what each engine holds from `/kv/events`) is the next lever, measured once
+  there are two GPUs to split.

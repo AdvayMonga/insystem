@@ -319,6 +319,31 @@ def overload(engine, router):
     check("timeouts counted", 'insystem_requests_finished_total{reason="timeout"} 2' in str(m), str(m)[:300])
 
 
+def disagg(prefill, decode, router, prefill_proc):
+    """Disaggregated serving: the router runs each prompt on the prefill engine, the decode
+    engine fetches its KV and answers exactly as a single engine would, streamed or not; with
+    the prefill engine gone the decode engine computes prompts itself."""
+    prompt = " ".join(f"step {i}: read the file, run the tests, fix the failure." for i in range(12))
+    body = {"messages": [{"role": "user", "content": prompt}], "max_tokens": 12, "temperature": 0, "ignore_eos": True,
+            "chat_template_kwargs": {"enable_thinking": False}}
+    status, want = call(prefill + "/v1/chat/completions", body)
+    status, got = call(router + "/v1/chat/completions", body, headers={"x-session-id": "d1"})
+    cached = got.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0) if status == 200 else 0
+    ok = status == 200 and got["choices"][0]["message"] == want["choices"][0]["message"] and cached >= got["usage"]["prompt_tokens"] - 16
+    check("decode from prefilled KV", ok, (status, cached, got, want))
+    text = "".join((json.loads(e)["choices"][0]["delta"].get("content") or "") for e in stream(router + "/v1/chat/completions", {**body, "max_tokens": 12}) if e != "[DONE]")
+    check("decode from prefilled KV, streamed", text == want["choices"][0]["message"]["content"], (text, want))
+    info = call(prefill + "/kv/info")[1]
+    check("prefill role", info.get("role") == "prefill", info)
+    status, r = call(decode + "/v1/completions", {"prompt": "x", "max_tokens": 1}, headers={"x-kv-source": "http://127.0.0.1:1"})
+    check("unlisted kv source ignored", status == 200, (status, r))
+    prefill_proc.kill()
+    prefill_proc.wait()
+    body2 = {**body, "messages": [{"role": "user", "content": prompt + " again"}]}
+    status, r = call(router + "/v1/chat/completions", body2)
+    check("decode computes when prefill is down", status == 200 and r["usage"]["completion_tokens"] == 12, (status, r))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="target/release/insystem")
@@ -336,6 +361,12 @@ def main():
     sml = subprocess.Popen([a.bin, "serve", "--model", model, "--addr", f"127.0.0.1:{sp}", "--max-model-len", "8192", "--kv-cache-gb", "0.5",
                             "--max-num-seqs", "1", "--max-queued-requests", "0", "--request-timeout-s", "1"], stdout=log, stderr=log)
     srtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{srp}", "--engine", small], stdout=log, stderr=log)
+    pp, dp, drp = free_port(), free_port(), free_port()
+    pre, dec, drouter = f"http://127.0.0.1:{pp}", f"http://127.0.0.1:{dp}", f"http://127.0.0.1:{drp}"
+    common = ["--model", model, "--max-model-len", "2048", "--kv-cache-gb", "0.25", "--kv-store-gb", "0.1"]
+    prep = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{pp}", "--role", "prefill"], stdout=log, stderr=log)
+    decp = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{dp}", "--kv-peer", pre], stdout=log, stderr=log)
+    drtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{drp}", "--engine", dec, "--prefill", pre], stdout=log, stderr=log)
     try:
         wait_ready(engine, eng)
         for _ in range(100):
@@ -348,8 +379,11 @@ def main():
         drain(engine, eng)
         wait_ready(small, sml)
         overload(small, small_router)
+        wait_ready(pre, prep)
+        wait_ready(dec, decp)
+        disagg(pre, dec, drouter, prep)
     finally:
-        for p in (eng, rtr, sml, srtr):
+        for p in (eng, rtr, sml, srtr, prep, decp, drtr):
             if p.poll() is None:
                 p.kill()
         log.close()

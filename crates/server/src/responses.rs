@@ -267,6 +267,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
+    crate::transfer::fetch_prefix(&app, &headers, &prompt, None).await;
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let n_prompt = prompt.len();
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();

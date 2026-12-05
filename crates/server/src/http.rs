@@ -44,6 +44,9 @@ pub(crate) struct App {
     pub(crate) next_id: AtomicU64,
     pub(crate) model: String,
     pub(crate) draining: AtomicBool,
+    /// Prefill engines this engine fetches KV from.
+    pub(crate) kv_peers: Vec<String>,
+    pub(crate) client: reqwest::Client,
 }
 
 pub(crate) type Shared = Arc<App>;
@@ -77,7 +80,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     let adapt = (args.adapt_every_s > 0).then(|| std::time::Duration::from_secs(args.adapt_every_s));
     let stall = (args.stall_timeout_s > 0).then(|| std::time::Duration::from_secs(args.stall_timeout_s));
     let tx = engine_thread::spawn(engine, adapt, stall);
-    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
+    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false), kv_peers: args.kv_peers.iter().map(|p| p.trim_end_matches('/').to_string()).collect(), client: reqwest::Client::builder().no_proxy().connect_timeout(std::time::Duration::from_secs(2)).build()? });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
         let router = Router::new()
@@ -93,6 +96,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
             .route("/admin/plan", get(get_plan).post(set_plan))
             .route("/kv/events", get(kv_events))
             .route("/kv/info", get(kv_info))
+            .route("/kv/blocks", post(crate::transfer::kv_blocks))
             .layer(axum::middleware::from_fn_with_state(app.clone(), count_responses))
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -314,7 +318,7 @@ async fn completions(State(app): State<Shared>, headers: HeaderMap, Json(body): 
         Ok(s) => s,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    run(app, body, prompt, setups, crate::router::session_of(&headers)).await
+    run(app, body, prompt, setups, headers).await
 }
 
 /// A message's text: a string, or the concatenation of a list of `{"type": "text"}` parts.
@@ -392,7 +396,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Va
         Ok(s) => s,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    run(app, body, prompt, setups, crate::router::session_of(&headers)).await
+    run(app, body, prompt, setups, headers).await
 }
 
 /// The grammar a request's `response_format` or `tool_choice` holds its reply to, for a reply
@@ -456,7 +460,8 @@ pub struct ChoiceSetup {
 
 /// Runs a request's choices and answers them: as a completion, or as a chat completion when
 /// they have parsers.
-async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup>, session: Option<String>) -> Response {
+async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup>, headers: HeaderMap) -> Response {
+    let session = crate::router::session_of(&headers);
     let is_chat = setups[0].parser.is_some();
     let n = setups.len();
     let id0 = app.next_id.fetch_add(n as u64, Ordering::Relaxed);
@@ -474,6 +479,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let want_logprobs = params.top_logprobs > 0 || body.get("logprobs").is_some_and(|v| v.as_bool() == Some(true) || v.as_u64().is_some());
     let n_prompt = prompt.len();
     let cache_salt = body.get("cache_salt").and_then(Value::as_str).map(String::from);
+    crate::transfer::fetch_prefix(&app, &headers, &prompt, cache_salt.as_deref()).await;
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
     let mut choices = Vec::with_capacity(n);
     for (i, setup) in setups.into_iter().enumerate() {

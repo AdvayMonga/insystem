@@ -121,4 +121,12 @@ pub trait Executor {
     fn cache_spec(&self) -> CacheSpec;
     fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()>;
     fn wait(&mut self) -> anyhow::Result<StepResult>;
+
+    /// A block store entry's bytes in `group`, for another engine to import.
+    fn store_read(&self, _hash: &BlockHash, _group: u32) -> Option<Vec<u16>> {
+        None
+    }
+
+    /// Puts bytes another engine exported into the block store.
+    fn store_write(&mut self, _hash: BlockHash, _group: u32, _data: Vec<u16>) {}
 }

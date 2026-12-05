@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use insystem_core::{Engine, KvEvent, Plan, Request, RequestId, RequestOutput, WorkloadProfile};
+use insystem_core::{Engine, ExportedBlock, KvEvent, Plan, Request, RequestId, RequestOutput, WorkloadProfile};
+use insystem_kvkey::BlockHash;
 use insystem_kernels::KernelSet;
 use crate::device::Device;
 use tokio::sync::{mpsc as amp, oneshot};
@@ -20,6 +21,12 @@ pub enum Cmd {
     KvInfo(oneshot::Sender<serde_json::Value>),
     GetPlan(oneshot::Sender<serde_json::Value>),
     SetPlan { plan: Plan, reply: oneshot::Sender<Result<Plan, String>> },
+    /// A prompt's block hashes, and how many leading ones this engine holds.
+    Held { prompt: Vec<u32>, salt: Option<String>, reply: oneshot::Sender<(Vec<BlockHash>, usize)> },
+    /// The block store's entries for these hashes, up to the first it lacks.
+    Export { hashes: Vec<BlockHash>, reply: oneshot::Sender<Vec<ExportedBlock>> },
+    /// Blocks another engine exported, into the block store.
+    Import(Vec<ExportedBlock>),
 }
 
 /// Puts `next` into effect: its kernels, if it names any, only once they pass the probe check.
@@ -171,6 +178,15 @@ fn serve(mut engine: Engine<Device>, adapt: Option<Duration>, rx: mpsc::Receiver
                     }
                 }
                 Cmd::Abort(id) => engine.abort(id),
+            Cmd::Held { prompt, salt, reply } => {
+                let hashes = engine.sched.prompt_hashes(&prompt, salt.as_deref());
+                let held = engine.sched.held_prefix_len(&hashes);
+                let _ = reply.send((hashes, held));
+            }
+            Cmd::Export { hashes, reply } => {
+                let _ = reply.send(engine.export(&hashes));
+            }
+            Cmd::Import(blocks) => engine.import(blocks),
                 Cmd::SwapKernels { matmul, attention, tol, reply } => {
                     let r = KernelSet::by_names(&matmul, &attention).and_then(|ks| engine.exec.swap_kernels(ks, tol).map_err(|e| e.to_string()));
                     let _ = reply.send(r);
@@ -193,7 +209,7 @@ fn serve(mut engine: Engine<Device>, adapt: Option<Duration>, rx: mpsc::Receiver
                         "block_size": spec.block_size,
                         "groups": spec.groups,
                         "store_blocks": spec.store_blocks,
-                        "role": "prefill_and_decode",
+                        "role": if engine.sched.cfg.save_finished { "prefill" } else { "prefill_and_decode" },
                     }));
                 }
                 Cmd::Stats(reply) => {
