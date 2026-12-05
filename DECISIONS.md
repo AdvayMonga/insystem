@@ -536,7 +536,12 @@ the slots.
 - The KV cache takes `--gpu-memory-utilization` (0.9) of the GPU, counting only this process's
   memory, less the weights, scratch, the shared store and 1 GiB for cuBLAS and the graphs.
 - `tools/gpu-golden.sh` holds every mode (eager or graphs, depth 1 or 2, chunked, preempted,
-  store hits) to the transformers equivalence check of D40.
+  store hits, drafts) to the transformers equivalence check of D40; on an H200 with gpt-oss-20b
+  every mode drifts 0.009 to 0.010 on average, as eager does.
+- Measured there, graphs and overlap together add ~3% (50.2 to 51.8 tok/s for one stream, none at
+  16): today's reference kernels keep the GPU busy long enough to hide launches and host work.
+  The plumbing is there for when the kernels are fast.
+- Sampling buffers hold every row of a step: verifying drafts samples each of them.
 
 **D56. A decode engine reads a prefill engine on its machine in place.** Moving a prompt's KV
 as HTTP bytes costs more than computing it for long prompts (gpt-oss-120b holds ~74 KB per
@@ -548,8 +553,10 @@ and locates them again, keeping only the leading blocks whose slots were not rew
 meanwhile. No pins, leases or cleanup across processes: a slot's generation changes on every
 write and free. Peers on other machines, or of another device kind, get bytes (D53). A peer
 whose KV layout fingerprint differs is not used.
-- The decode engine still copies into its own host store and loads from there, so the store
-  stays the one admission path; copying straight into the decode engine's KV cache is the next
-  step, measured on the GPU.
+- A GPU decode engine copies a GPU peer's entries device to device into its own store (the
+  CUDA store is device memory) and indexes them only once they are found still in place, so the
+  store stays the one admission path. Measured on one H200 with gpt-oss-20b: 160 MB of KV (6.5K
+  tokens) in 6 ms, against 255 ms through host memory; the router's whole request fell from 0.95
+  to 0.61 s. A CPU engine, or a reader of a CPU peer, copies out of the mapping on the host.
 - The CPU file is unlinked at creation and read through `/proc/<pid>/fd`, so it goes away with
   the process however it ends.
