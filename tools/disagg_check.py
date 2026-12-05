@@ -65,11 +65,20 @@ def main():
     try:
         for i in range(a.prompts):
             text = " ".join(f"step {j} of task {i}: read the file, run the tests, fix the failure." for j in range(40 * (i + 1)))
-            body = {"messages": [{"role": "user", "content": text}], "max_tokens": 16, "temperature": 0, "ignore_eos": True}
+            body = {"messages": [{"role": "user", "content": text}], "max_tokens": 16, "temperature": 0, "ignore_eos": True, "logprobs": True, "top_logprobs": 2}
             want = call(pre + "/v1/chat/completions", body)
             t0 = time.time()
             got = call(rtr + "/v1/chat/completions", body)
             same = got["choices"][0]["message"] == want["choices"][0]["message"]
+            if not same:
+                # A divergence where the reference's top two were within bf16 noise is a near-tie.
+                for w, g in zip(want["choices"][0]["logprobs"]["content"], got["choices"][0]["logprobs"]["content"]):
+                    if w["token"] != g["token"]:
+                        top = w["top_logprobs"]
+                        margin = top[0]["logprob"] - top[1]["logprob"] if len(top) > 1 else float("inf")
+                        print(f"  first difference {w['token']!r} vs {g['token']!r}, margin {margin:.3f}")
+                        same = margin < 0.1
+                        break
             cached = got["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
             print(f"{'ok  ' if same else 'FAIL'} prompt {i}: {got['usage']['prompt_tokens']} tokens, {cached} from the prefill engine, {time.time() - t0:.2f}s")
             if not same:
