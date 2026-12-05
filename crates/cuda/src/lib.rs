@@ -223,7 +223,8 @@ impl CudaExecutor {
         let a0 = &spec.layers[0].attn;
         ensure!(spec.layers.iter().all(|l| l.attn.head_dim == a0.head_dim && l.attn.head_dim <= 128 && l.attn.n_heads == a0.n_heads && l.attn.n_kv_heads == a0.n_kv_heads), "the CUDA executor needs one attention shape with head_dim <= 128");
         let t = cfg.max_num_batched_tokens;
-        let max_sampled = cfg.max_num_seqs.min(t);
+        // Every row of a step can be sampled: drafts are verified by sampling each of them.
+        let max_sampled = t;
         let h = spec.hidden;
         let qkv_n = (a0.n_heads + 2 * a0.n_kv_heads) * a0.head_dim;
         let Some(Ffn::Moe { n_experts, top_k, inter, .. }) = w.layers.first().map(|l| &l.ffn) else { bail!("no MoE layer") };
@@ -357,7 +358,7 @@ impl CudaExecutor {
     /// Captures one decode graph per batch size, each after an eager run of the same size, with
     /// inputs that write no KV.
     fn capture_graphs(&mut self) -> anyhow::Result<()> {
-        let max = self.max_sampled.min(self.max_tokens);
+        let max = self.cfg.max_num_seqs.min(self.max_tokens);
         let sizes = graph_sizes(max);
         self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.s.fill_src)?;
         for g in 0..self.groups.len() {
