@@ -2,11 +2,10 @@
 //!
 //! Each step every running sequence wants its next input computed: the rest of its known tokens
 //! (a prefill, chunked to the budget), else one decode step on the token its last in-flight step
-//! will sample. Running sequences are served first, by priority and then admission order, then
-//! waiting sequences are admitted, by priority and then arrival, while the budget and the
-//! sequence cap allow. When the cache cannot grow a running sequence, the last in that order
-//! (lowest priority, most recently admitted) is preempted: the executor drops it and it is
-//! recomputed later from its tokens, ahead of waiting sequences of its priority.
+//! will sample. Running sequences are served first, in admission order, then waiting sequences
+//! are admitted while the budget and the sequence cap allow. When the cache cannot grow a running
+//! sequence, the most recently admitted one is preempted: the executor drops it and it is
+//! recomputed later from its tokens.
 //!
 //! Steps are pipelined: a step can be scheduled while earlier ones are still running, so a
 //! sequence's tokens are known only up to its last returned step. The scheduler therefore counts
@@ -45,8 +44,6 @@ pub struct SchedulerConfig {
 }
 
 struct Seq {
-    /// Lower runs first.
-    priority: i32,
     id: RequestId,
     epoch: u32,
     /// Tokens known to the core: the prompt, then every returned output token.
@@ -173,8 +170,7 @@ impl Scheduler {
         anyhow::ensure!(req.prompt.len() < self.kv.max_tokens(), "prompt does not fit the KV cache");
         let p = &req.params;
         let sampling = Sampling { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, seed: p.seed.unwrap_or(req.id), top_logprobs: p.top_logprobs };
-        let seq = Seq {
-            priority: req.priority,
+        self.waiting.push_back(Seq {
             id: req.id,
             epoch: 0,
             num_prompt: req.prompt.len(),
@@ -196,8 +192,7 @@ impl Scheduler {
             num_cached_tokens: 0,
             reported_cached: false,
             use_store: true,
-        };
-        self.enqueue(seq, false);
+        });
         Ok(())
     }
 
@@ -306,18 +301,6 @@ impl Scheduler {
         }
     }
 
-    /// Queues `s` behind the waiting sequences of higher or, unless `ahead`, equal priority.
-    fn enqueue(&mut self, s: Seq, ahead: bool) {
-        let at = self.waiting.iter().position(|w| w.priority > s.priority || (ahead && w.priority == s.priority)).unwrap_or(self.waiting.len());
-        self.waiting.insert(at, s);
-    }
-
-    /// Adds `s` to the running sequences, after those of its priority.
-    fn run(&mut self, s: Seq) {
-        let at = self.running.iter().position(|r| r.priority > s.priority).unwrap_or(self.running.len());
-        self.running.insert(at, s);
-    }
-
     fn preempt_last(&mut self) {
         // Work already scheduled will be computed before any later step reads it: keep it.
         let last = self.running.len() - 1;
@@ -326,7 +309,7 @@ impl Scheduler {
         let mut s = self.running.pop().expect("preempt with nothing running");
         self.retire(&mut s);
         self.num_preemptions += 1;
-        self.enqueue(s, true);
+        self.waiting.push_front(s);
     }
 
     /// Registers the full blocks of running sequence `i` below position `upto` in the prefix
@@ -502,7 +485,7 @@ impl Scheduler {
             let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
             steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: 0, new_blocks: self.kv.empty_tables(), mask });
             record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts: 0, samples });
-            self.run(s);
+            self.running.push(s);
             budget -= n;
         }
 
@@ -553,14 +536,14 @@ impl Scheduler {
                 s.num_scheduled = 0;
                 s.num_cached_tokens = 0;
                 s.use_store = false;
-                self.enqueue(s, true);
+                self.waiting.push_front(s);
                 continue;
             }
             // The loaded blocks now serve prefix hits from the cache too.
             for k in 0..s.hashes.len() {
                 self.kv.register(&s.blocks, k, s.hashes[k], k.checked_sub(1).map(|p| s.hashes[p]));
             }
-            self.run(s);
+            self.running.push(s);
         }
         let mut results = std::mem::take(&mut self.aborted);
         let mut finished_idx = Vec::new();
@@ -647,7 +630,7 @@ mod tests {
     }
 
     fn req(id: u64, n: usize, max_tokens: u32) -> Request {
-        Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, constraint: None, priority: 0, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
+        Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
     }
 
     /// An executor whose model's next token is a fixed function of the current one. It keeps
@@ -768,29 +751,6 @@ mod tests {
         let d = s.schedule();
         assert_eq!(d.seqs[0].num_tokens, 8);
         assert_eq!(d.new_seqs[0].tokens.len(), 20);
-    }
-
-    /// Waiting requests are admitted by priority, then arrival; the last running one by that
-    /// order is preempted first.
-    #[test]
-    fn priority_orders_admission_and_preemption() {
-        let mut s = sched(64, 8, 0);
-        for (id, p) in [(1, 0), (2, 1), (3, -1), (4, 0)] {
-            s.add(Request { priority: p, ..req(id, 8, 2) }).unwrap();
-        }
-        let order: Vec<u64> = s.waiting.iter().map(|w| w.id).collect();
-        assert_eq!(order, [3, 1, 4, 2]);
-        let d = s.schedule();
-        assert_eq!(d.seqs[0].id, 3);
-        let low = s.waiting.pop_back().unwrap();
-        s.run(low);
-        let mid = s.waiting.pop_front().unwrap();
-        s.run(mid);
-        let running: Vec<u64> = s.running.iter().map(|r| r.id).collect();
-        assert_eq!(running, [3, 1, 2]);
-        s.preempt_last();
-        let order: Vec<u64> = s.waiting.iter().map(|w| w.id).collect();
-        assert_eq!(order, [4, 2]);
     }
 
     #[test]
@@ -949,13 +909,13 @@ mod tests {
             let turn1 = tokens_of(&run(&mut s, &mut x, depth), 1);
             // Unrelated requests take over the cache.
             for id in 2..6 {
-                s.add(Request { id, prompt: (100..140).map(|t| t + id as u32 * 50).collect(), cache_salt: None, constraint: None, priority: 0, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
+                s.add(Request { id, prompt: (100..140).map(|t| t + id as u32 * 50).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
             }
             run(&mut s, &mut x, depth);
             let mut prompt: Vec<u32> = (1..=40).collect();
             prompt.extend(&turn1);
             prompt.extend(200..210);
-            s.add(Request { id: 9, prompt, cache_salt: None, constraint: None, priority: 0, params: SamplingParams { max_tokens: 4, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 9, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 4, ignore_eos: true, ..Default::default() } }).unwrap();
             let outs = run(&mut s, &mut x, depth);
             assert_eq!(tokens_of(&outs, 9).len(), 4);
             // Turn 1 left 47 tokens with computed KV: 11 full blocks.
@@ -979,7 +939,7 @@ mod tests {
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             s.add(req(1, 60, 60)).unwrap();
-            s.add(Request { id: 2, prompt: (500..600).collect(), cache_salt: None, constraint: None, priority: 0, params: SamplingParams { max_tokens: 10, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 2, prompt: (500..600).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 10, ignore_eos: true, ..Default::default() } }).unwrap();
             let outs = run(&mut s, &mut x, depth);
             assert_eq!((tokens_of(&outs, 1).len(), tokens_of(&outs, 2).len()), (60, 10), "depth {depth}");
             assert!(s.kv.all_free());
@@ -998,7 +958,7 @@ mod tests {
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             for id in 1..=3 {
-                s.add(Request { id, prompt: (id as u32 * 100..id as u32 * 100 + 60).collect(), cache_salt: None, constraint: None, priority: 0, params: SamplingParams { max_tokens: 20, ignore_eos: true, ..Default::default() } }).unwrap();
+                s.add(Request { id, prompt: (id as u32 * 100..id as u32 * 100 + 60).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 20, ignore_eos: true, ..Default::default() } }).unwrap();
             }
             let outs = run(&mut s, &mut x, 1);
             assert!((1..=3).all(|id| tokens_of(&outs, id).len() == 20));

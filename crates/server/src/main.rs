@@ -13,7 +13,6 @@ mod log;
 mod metrics;
 mod reply;
 mod router;
-mod tenants;
 mod text;
 
 use std::path::PathBuf;
@@ -97,9 +96,6 @@ pub struct EngineArgs {
     /// Seconds a request may take before it is aborted and answered 504 (serve only; 0 = none).
     #[arg(long, default_value_t = 0)]
     pub request_timeout_s: u64,
-    /// API keys and per-tenant limits, TOML (serve only); without it requests need no key.
-    #[arg(long)]
-    pub api_keys: Option<PathBuf>,
     /// Seconds the engine may stay busy without finishing a step before the process exits
     /// (serve only; 0 = never).
     #[arg(long, default_value_t = 300)]
@@ -253,7 +249,7 @@ fn main() -> anyhow::Result<()> {
             let prompt_text = if chat { tok.chat_prompt(&[serde_json::json!({"role": "user", "content": prompt})], None, &Default::default())? } else { prompt };
             let ids = tok.encode(&prompt_text)?;
             let params = insystem_core::SamplingParams { temperature, max_tokens, ..Default::default() };
-            eng.add_request(insystem_core::Request { id: 1, prompt: ids, params, cache_salt: None, constraint: None, priority: 0 })?;
+            eng.add_request(insystem_core::Request { id: 1, prompt: ids, params, cache_salt: None, constraint: None })?;
             let t0 = std::time::Instant::now();
             let mut out = Vec::new();
             while eng.has_work() {

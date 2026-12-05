@@ -368,7 +368,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             let id = next_id;
             next_id += 1;
             let n = prompt.len();
-            let req = Request { id, prompt, cache_salt: None, constraint: None, priority: 0, params: SamplingParams { max_tokens: r.out, ignore_eos: true, ..Default::default() } };
+            let req = Request { id, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: r.out, ignore_eos: true, ..Default::default() } };
             match eng.add_request(req) {
                 Ok(()) => {
                     prompt_tokens += n as u64;

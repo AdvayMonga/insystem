@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use insystem_core::{Constraint, Plan, Request, RequestOutput, SamplingParams};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc as amp, oneshot};
@@ -28,7 +28,6 @@ use crate::grammar::{self, Grammars};
 use crate::reply::{Delta, Format, Parser};
 use crate::log;
 use crate::metrics::{Metrics, Tracker};
-use crate::tenants::{Grant, Tenants};
 use crate::text::TextCodec;
 use crate::EngineArgs;
 
@@ -45,7 +44,6 @@ pub(crate) struct App {
     pub(crate) next_id: AtomicU64,
     pub(crate) model: String,
     pub(crate) draining: AtomicBool,
-    pub(crate) tenants: Option<Tenants>,
 }
 
 pub(crate) type Shared = Arc<App>;
@@ -62,7 +60,6 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
             None
         }
     };
-    let tenants = args.api_keys.as_deref().map(Tenants::load).transpose()?;
     let model = args.model.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
     let mut engine = crate::build_engine(&args)?;
     let max_model_len = engine.sched.cfg.max_model_len;
@@ -80,7 +77,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     let adapt = (args.adapt_every_s > 0).then(|| std::time::Duration::from_secs(args.adapt_every_s));
     let stall = (args.stall_timeout_s > 0).then(|| std::time::Duration::from_secs(args.stall_timeout_s));
     let tx = engine_thread::spawn(engine, adapt, stall);
-    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false), tenants });
+    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false) });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
         let router = Router::new()
@@ -96,7 +93,6 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
             .route("/admin/plan", get(get_plan).post(set_plan))
             .route("/kv/events", get(kv_events))
             .route("/kv/info", get(kv_info))
-            .layer(axum::middleware::from_fn_with_state(app.clone(), auth))
             .layer(axum::middleware::from_fn_with_state(app.clone(), count_responses))
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -180,37 +176,6 @@ async fn count_responses(State(app): State<Shared>, req: axum::extract::Request,
     let r = next.run(req).await;
     app.metrics.http(&path, r.status().as_u16());
     r
-}
-
-/// With `--api-keys`: every route but health, readiness, metrics, stats and the router
-/// interface needs a tenant's key, `/admin/*` an admin tenant's, and generation requests are
-/// admitted against the tenant's limits; the grant rides on the request to its handler.
-async fn auth(State(app): State<Shared>, mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let Some(tenants) = &app.tenants else { return next.run(req).await };
-    let path = req.uri().path();
-    if matches!(path, "/health" | "/ready" | "/metrics" | "/stats") || path.starts_with("/kv/") {
-        return next.run(req).await;
-    }
-    let header = req.headers().get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let Some(t) = tenants.of_header(header) else {
-        return (StatusCode::UNAUTHORIZED, [(axum::http::header::WWW_AUTHENTICATE, "Bearer")], Json(json!({"error": {"message": "a valid API key is required"}}))).into_response();
-    };
-    if path.starts_with("/admin/") && !t.admin {
-        return err(StatusCode::FORBIDDEN, "this key may not call /admin");
-    }
-    if req.method() == axum::http::Method::POST && path.starts_with("/v1/") {
-        match t.admit(std::time::Instant::now()) {
-            Ok(g) => {
-                req.extensions_mut().insert(Arc::new(g));
-            }
-            Err(r) => {
-                app.metrics.rejected(&t.name, r.reason);
-                let msg = format!("rate limit: {}", r.reason);
-                return (StatusCode::TOO_MANY_REQUESTS, [(axum::http::header::RETRY_AFTER, r.retry_after_s.to_string())], Json(json!({"error": {"message": msg}}))).into_response();
-            }
-        }
-    }
-    next.run(req).await
 }
 
 /// `GET /kv/events?after=N`: prefix changes numbered above N (vLLM's event shapes), for routers.
@@ -325,7 +290,7 @@ fn stop_strings(b: &Value) -> Result<Vec<String>, String> {
 }
 
 /// Turns streamed token ids into text deltas, holding back incomplete UTF-8.
-async fn completions(State(app): State<Shared>, headers: HeaderMap, grant: Option<Extension<Arc<Grant>>>, Json(body): Json<Value>) -> Response {
+async fn completions(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if let Some(r) = refuse(&app) {
         return r;
     }
@@ -349,7 +314,7 @@ async fn completions(State(app): State<Shared>, headers: HeaderMap, grant: Optio
         Ok(s) => s,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    run(app, body, prompt, setups, crate::router::session_of(&headers), grant.map(|g| g.0)).await
+    run(app, body, prompt, setups, crate::router::session_of(&headers)).await
 }
 
 /// A message's text: a string, or the concatenation of a list of `{"type": "text"}` parts.
@@ -406,7 +371,7 @@ pub fn render_chat(codec: &TextCodec, body: &Value) -> Result<String, String> {
     codec.chat_prompt(&msgs, tools, &kwargs).map_err(|e| e.to_string())
 }
 
-async fn chat(State(app): State<Shared>, headers: HeaderMap, grant: Option<Extension<Arc<Grant>>>, Json(body): Json<Value>) -> Response {
+async fn chat(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if let Some(r) = refuse(&app) {
         return r;
     }
@@ -427,7 +392,7 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, grant: Option<Exten
         Ok(s) => s,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    run(app, body, prompt, setups, crate::router::session_of(&headers), grant.map(|g| g.0)).await
+    run(app, body, prompt, setups, crate::router::session_of(&headers)).await
 }
 
 /// The grammar a request's `response_format` or `tool_choice` holds its reply to, for a reply
@@ -491,7 +456,7 @@ pub struct ChoiceSetup {
 
 /// Runs a request's choices and answers them: as a completion, or as a chat completion when
 /// they have parsers.
-async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup>, session: Option<String>, grant: Option<Arc<Grant>>) -> Response {
+async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup>, session: Option<String>) -> Response {
     let is_chat = setups[0].parser.is_some();
     let n = setups.len();
     let id0 = app.next_id.fetch_add(n as u64, Ordering::Relaxed);
@@ -516,7 +481,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
         let mut params = params.clone();
         // Each choice draws its own tokens; with a seed, choice i uses seed + i.
         params.seed = params.seed.map(|s| s.wrapping_add(i as u64));
-        let req = Request { id, prompt: prompt.clone(), params, cache_salt: cache_salt.clone(), constraint: setup.constraint, priority: grant.as_ref().map_or(0, |g| g.0.priority) };
+        let req = Request { id, prompt: prompt.clone(), params, cache_salt: cache_salt.clone(), constraint: setup.constraint };
         if app.tx.send(Cmd::Add { req, tx: tx.clone() }).is_err() {
             return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
         }
@@ -532,7 +497,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let rid = format!("{}-{id0}", if is_chat { "chatcmpl" } else { "cmpl" });
     let call_ids: Vec<String> = (0..n).map(|i| if i == 0 { rid.clone() } else { format!("{rid}-{i}") }).collect();
     let model = app.model.clone();
-    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), session, n_prompt, grant);
+    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), session, n_prompt);
     let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
     let timeout_msg = format!("request timed out after {}s", app.timeout.map_or(0, |t| t.as_secs()));
     let usage = move |choices: &[Choice]| {

@@ -59,9 +59,6 @@ spec:
             - --addr=0.0.0.0:8000
             - --log-json
             - --model=/model
-            {{- with .Values.engine.apiKeysSecret }}
-            - --api-keys=/etc/insystem-keys/keys.toml
-            {{- end }}
             {{- if eq .Values.device "cuda" }}
             - --device=cuda
             - --kernels=/opt/insystem/kernels
@@ -98,11 +95,6 @@ spec:
               mountPath: /etc/insystem
             - name: shm
               mountPath: /dev/shm
-            {{- with .Values.engine.apiKeysSecret }}
-            - name: api-keys
-              mountPath: /etc/insystem-keys
-              readOnly: true
-            {{- end }}
       volumes:
         - name: model
           {{- if .Values.model.pvc }}
@@ -122,11 +114,6 @@ spec:
         - name: shm
           emptyDir:
             medium: Memory
-        {{- with .Values.engine.apiKeysSecret }}
-        - name: api-keys
-          secret:
-            secretName: {{ . }}
-        {{- end }}
       {{- with .Values.engine.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
       {{- end }}

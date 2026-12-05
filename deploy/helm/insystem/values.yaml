@@ -19,8 +19,6 @@ engine:
   #   kv-store-gb: 200
   #   max-num-seqs: 64
   config: {}
-  # A Secret with `keys.toml` (API keys and per-tenant limits); empty: no keys needed.
-  apiKeysSecret: ""
   # Extra engine flags; they override `config`.
   args: []
   resources: {}

@@ -466,23 +466,7 @@ length, so a chat request without `max_tokens` may run to `--max-model-len`; com
 the OpenAI default of 16. A prompt that already fills the context is a 400, not a request that
 ends at once.
 
-**D51. Tenants are keys with a priority and limits, enforced by each engine.** `--api-keys`
-names tenants, each with keys, a scheduling priority, and optional requests per minute, tokens
-per minute and requests at once. Rate limits are token buckets holding a minute's worth; tokens
-are charged as they are used, so a long answer can overdraw the bucket and the tenant waits it
-out. A refused request is a 429 whose `Retry-After` is the wait. Health, readiness, metrics,
-stats and the router interface stay open (they serve the cluster, not tenants); `/admin/*` needs
-an admin tenant. Limits are per engine: with N engines behind the router a tenant gets N times
-its limits, which is simple and needs no shared state; limits in the router come when that
-matters. Keys are plain text in a file meant to be mounted from a secret.
-
-**D52. Priority orders admission and preemption, nothing else.** Waiting requests are admitted
-by priority, then arrival; running ones are served and kept in that order, so the cache
-preempts the lowest-priority, newest sequence first, and it rejoins the queue ahead of its own
-priority. A high-priority arrival does not preempt running work: it waits for the next free
-slot, so priorities cost no recomputation.
-
-**D54. A sick engine exits; the orchestrator restarts it.** The engine thread is the one place
+**D51. A sick engine exits; the orchestrator restarts it.** The engine thread is the one place
 work happens, so its failures end the process: a failed step (already), a panic on that thread,
 and a stall, where it has been busy for `--stall-timeout-s` (300) without finishing a step or
 command, as with a hung device or a deadlock. Exiting (code 70) loses the requests in flight,
@@ -490,7 +474,7 @@ which a stuck engine had lost anyway, and lets Kubernetes or systemd restart it 
 send its sessions elsewhere; an engine that kept answering HTTP while its thread was dead would
 hold requests forever.
 
-**D55. Soak and chaos run in CI, a minute long.** `tools/soak.py` sends mixed agent-like
+**D52. Soak and chaos run in CI, a minute long.** `tools/soak.py` sends mixed agent-like
 traffic (streams, clients leaving mid-answer, `n`, forced tool calls, stop strings, long and bad
 prompts) through the router to two engines and kills one every 20 s. Only streams the killed
 engine was answering may fail; afterwards both engines must hold nothing and the survivor's

@@ -5,14 +5,13 @@
 
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
+use axum::Json;
 use insystem_core::{Request, RequestOutput};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc as amp;
@@ -24,7 +23,6 @@ use crate::engine_thread::Cmd;
 use crate::http::{constraint, err, recv_until, refuse, render_chat, sampling_params, Shared};
 use crate::metrics::Tracker;
 use crate::reply::{Delta, Parser};
-use crate::tenants::Grant;
 
 /// A message's text from a string or a list of `input_text`/`output_text`/`text` parts.
 fn item_text(content: Option<&Value>) -> Result<String, String> {
@@ -240,8 +238,7 @@ impl Items {
     }
 }
 
-pub async fn responses(State(app): State<Shared>, headers: HeaderMap, grant: Option<Extension<Arc<Grant>>>, Json(body): Json<Value>) -> Response {
-    let grant = grant.map(|g| g.0);
+pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if let Some(r) = refuse(&app) {
         return r;
     }
@@ -273,12 +270,12 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, grant: Opt
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let n_prompt = prompt.len();
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
-    if app.tx.send(Cmd::Add { req: Request { id, prompt, params, cache_salt: None, constraint: c, priority: grant.as_ref().map_or(0, |g| g.0.priority) }, tx }).is_err() {
+    if app.tx.send(Cmd::Add { req: Request { id, prompt, params, cache_salt: None, constraint: c }, tx }).is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let mut choice = Choice::new(0, id, Some(Parser::new(format, &text, codec.harmony_tokens())), vec![], false);
     let rid = format!("resp_{id}");
-    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::router::session_of(&headers), n_prompt, grant);
+    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::router::session_of(&headers), n_prompt);
     let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let base = json!({"id": rid, "object": "response", "created_at": created, "model": app.model, "output": [], "status": "in_progress",

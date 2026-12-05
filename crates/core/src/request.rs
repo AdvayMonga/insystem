@@ -34,8 +34,6 @@ pub struct Request {
     pub cache_salt: Option<String>,
     /// A grammar the output must follow.
     pub constraint: Option<Constraint>,
-    /// Scheduling order: lower runs first and is preempted last.
-    pub priority: i32,
 }
 
 /// A grammar over a request's output tokens, such as a JSON schema, kept by whatever engine

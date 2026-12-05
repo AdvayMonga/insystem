@@ -319,43 +319,6 @@ def overload(engine, router):
     check("timeouts counted", 'insystem_requests_finished_total{reason="timeout"} 2' in str(m), str(m)[:300])
 
 
-KEYS = """
-[tenants.ops]
-keys = ["sk-ops-000001"]
-admin = true
-[tenants.slow]
-keys = ["sk-slow-00001"]
-priority = 1
-requests_per_minute = 2
-"""
-
-
-def tenants(engine):
-    """API keys: open health routes, 401 without a key, 403 on /admin for a non-admin tenant, a
-    tenant's requests per minute, and per-tenant metrics."""
-    auth = lambda k: {"authorization": f"Bearer {k}"}
-    body = {"prompt": "x", "max_tokens": 1}
-    check("health needs no key", call(engine + "/health")[0] == 200)
-    status, r = call(engine + "/v1/completions", body)
-    check("401 without a key", status == 401, (status, r))
-    check("401 with a wrong key", call(engine + "/v1/completions", body, headers=auth("sk-nope-00000"))[0] == 401)
-    check("403 on admin for a tenant", call(engine + "/admin/plan", headers=auth("sk-slow-00001"))[0] == 403)
-    check("admin tenant reaches admin", call(engine + "/admin/plan", headers=auth("sk-ops-000001"))[0] == 200)
-    codes = [call(engine + "/v1/completions", body, headers=auth("sk-slow-00001"))[0] for _ in range(3)]
-    check("requests per minute", codes == [200, 200, 429], codes)
-    req = urllib.request.Request(engine + "/v1/completions", json.dumps(body).encode(), {"content-type": "application/json", **auth("sk-slow-00001")})
-    try:
-        urllib.request.urlopen(req, timeout=30)
-        retry = None
-    except urllib.error.HTTPError as e:
-        retry = e.headers.get("retry-after")
-    check("retry-after is the wait", retry is not None and 1 <= int(retry) <= 30, retry)
-    check("other tenants unaffected", call(engine + "/v1/completions", body, headers=auth("sk-ops-000001"))[0] == 200)
-    m = str(call(engine + "/metrics")[1])
-    ok = 'insystem_tenant_requests_total{tenant="slow"} 2' in m and 'insystem_tenant_rejected_total{tenant="slow",limit="requests_per_minute"} 2' in m
-    check("tenant metrics", ok, [l for l in m.splitlines() if "tenant" in l])
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="target/release/insystem")
@@ -364,7 +327,7 @@ def main():
     work = tempfile.mkdtemp()
     model = os.path.join(work, "tiny-chat")
     make_model(a.tokenizer, model)
-    ep, rp, sp, srp, tp = free_port(), free_port(), free_port(), free_port(), free_port()
+    ep, rp, sp, srp = free_port(), free_port(), free_port(), free_port()
     engine, router = f"http://127.0.0.1:{ep}", f"http://127.0.0.1:{rp}"
     log = open(os.path.join(work, "engine.log"), "w")
     eng = subprocess.Popen([a.bin, "serve", "--model", model, "--addr", f"127.0.0.1:{ep}", "--max-model-len", "2048", "--kv-cache-gb", "0.5"], stdout=log, stderr=log)
@@ -373,10 +336,6 @@ def main():
     sml = subprocess.Popen([a.bin, "serve", "--model", model, "--addr", f"127.0.0.1:{sp}", "--max-model-len", "8192", "--kv-cache-gb", "0.5",
                             "--max-num-seqs", "1", "--max-queued-requests", "0", "--request-timeout-s", "1"], stdout=log, stderr=log)
     srtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{srp}", "--engine", small], stdout=log, stderr=log)
-    keys = os.path.join(work, "keys.toml")
-    open(keys, "w").write(KEYS)
-    keyed = f"http://127.0.0.1:{tp}"
-    ten = subprocess.Popen([a.bin, "serve", "--model", model, "--addr", f"127.0.0.1:{tp}", "--max-model-len", "2048", "--kv-cache-gb", "0.5", "--api-keys", keys], stdout=log, stderr=log)
     try:
         wait_ready(engine, eng)
         for _ in range(100):
@@ -389,10 +348,8 @@ def main():
         drain(engine, eng)
         wait_ready(small, sml)
         overload(small, small_router)
-        wait_ready(keyed, ten)
-        tenants(keyed)
     finally:
-        for p in (eng, rtr, sml, srtr, ten):
+        for p in (eng, rtr, sml, srtr):
             if p.poll() is None:
                 p.kill()
         log.close()
