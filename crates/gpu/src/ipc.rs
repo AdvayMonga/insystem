@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-use cudarc::driver::{result, sys, CudaContext, CudaStream};
-
-use crate::HostBuf;
+use cudarc::driver::{result, sys, CudaContext};
 
 /// Device memory another process can map with its handle.
 pub struct SharedAlloc {
@@ -52,16 +50,14 @@ impl Drop for SharedAlloc {
 /// Another process's [`SharedAlloc`], mapped into this one.
 pub struct Mapped {
     ctx: Arc<CudaContext>,
-    stream: Arc<CudaStream>,
     ptr: sys::CUdeviceptr,
-    bytes: usize,
 }
 
 unsafe impl Send for Mapped {}
 unsafe impl Sync for Mapped {}
 
 impl Mapped {
-    pub fn open(ctx: &Arc<CudaContext>, handle: &str, bytes: usize) -> anyhow::Result<Self> {
+    pub fn open(ctx: &Arc<CudaContext>, handle: &str) -> anyhow::Result<Self> {
         anyhow::ensure!(handle.len() == 128, "IPC handle of {} hex digits", handle.len());
         let mut h = sys::CUipcMemHandle { reserved: [0; 64] };
         for (i, b) in h.reserved.iter_mut().enumerate() {
@@ -70,34 +66,11 @@ impl Mapped {
         ctx.bind_to_thread()?;
         let mut ptr: sys::CUdeviceptr = 0;
         unsafe { sys::cuIpcOpenMemHandle_v2(&mut ptr, h, sys::CUipcMem_flags::CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS as u32) }.result()?;
-        Ok(Self { ctx: ctx.clone(), stream: ctx.new_stream()?, ptr, bytes })
+        Ok(Self { ctx: ctx.clone(), ptr })
     }
 
     pub fn ptr(&self) -> sys::CUdeviceptr {
         self.ptr
-    }
-
-    /// For each `(offset, len)`, `len` u16 values from byte `offset`, copied on this mapping's
-    /// own stream.
-    pub fn read(&self, spans: &[(usize, usize)]) -> anyhow::Result<Vec<Vec<u16>>> {
-        let total: usize = spans.iter().map(|s| s.1).sum();
-        let mut host = HostBuf::<u16>::new(&self.ctx, total)?;
-        let mut at = 0;
-        for &(off, len) in spans {
-            anyhow::ensure!(off + 2 * len <= self.bytes, "span {off}+{len} past the mapping's {} bytes", self.bytes);
-            let dst = &mut host.host()[at..at + len];
-            unsafe { result::memcpy_dtoh_async(dst, self.ptr + off as u64, self.stream.cu_stream()) }?;
-            at += len;
-        }
-        self.stream.synchronize()?;
-        let v = host.view();
-        let mut out = Vec::with_capacity(spans.len());
-        let mut at = 0;
-        for &(_, len) in spans {
-            out.push(v[at..at + len].to_vec());
-            at += len;
-        }
-        Ok(out)
     }
 }
 

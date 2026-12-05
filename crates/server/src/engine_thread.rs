@@ -5,39 +5,157 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use insystem_core::{Engine, ExportedBlock, KvEvent, Plan, Request, RequestId, RequestOutput, WorkloadProfile};
+use insystem_core::{Engine, ExportedBlock, GroupSpec, KvEvent, Located, Plan, Request, RequestId, RequestOutput, SharedStore, WorkloadProfile};
 use insystem_kvkey::BlockHash;
+use insystem_core::Executor;
 use insystem_kernels::KernelSet;
-use crate::device::Device;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{mpsc as amp, oneshot};
 
-pub enum Cmd {
-    Add { req: Request, tx: amp::UnboundedSender<RequestOutput> },
+use crate::device::Device;
+
+/// The engine the server runs.
+pub type ServerEngine = Engine<Box<dyn Device>>;
+
+/// What this engine computes, as `/kv/info` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvRole {
+    PrefillAndDecode,
+    /// Keeps each finished request's blocks in its store for decode engines.
+    Prefill,
+}
+
+/// `GET /kv/info`: what a router needs to compute this engine's block hashes, and what a peer
+/// needs to fetch its KV.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KvInfo {
+    pub hash: String,
+    pub root: BlockHash,
+    pub block_size: usize,
+    pub groups: Vec<GroupSpec>,
+    pub store_blocks: usize,
+    pub role: KvRole,
+    /// Names everything that determines the KV bytes; engines share KV only when it matches.
+    pub fingerprint: String,
+    pub shared_store: Option<SharedStore>,
+}
+
+/// The engine thread is gone.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("engine stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+impl axum::response::IntoResponse for Stopped {
+    fn into_response(self) -> axum::response::Response {
+        crate::http::err(axum::http::StatusCode::SERVICE_UNAVAILABLE, self)
+    }
+}
+
+/// The engine thread, as async calls. Calls run on the thread in the order they are made.
+#[derive(Clone)]
+pub struct EngineHandle(mpsc::Sender<Cmd>);
+
+impl EngineHandle {
+    async fn ask<T>(&self, cmd: impl FnOnce(oneshot::Sender<T>) -> Cmd) -> Result<T, Stopped> {
+        let (tx, rx) = oneshot::channel();
+        self.0.send(cmd(tx)).map_err(|_| Stopped)?;
+        rx.await.map_err(|_| Stopped)
+    }
+
+    /// Queues a request; its outputs go to `out`.
+    pub fn add(&self, req: Request, out: amp::UnboundedSender<RequestOutput>) -> Result<(), Stopped> {
+        self.0.send(Cmd::Add { req, out }).map_err(|_| Stopped)
+    }
+
+    pub fn abort(&self, id: RequestId) {
+        let _ = self.0.send(Cmd::Abort(id));
+    }
+
+    /// The engine's counters and gauges.
+    pub async fn stats(&self) -> Result<Value, Stopped> {
+        self.ask(Cmd::Stats).await
+    }
+
+    /// KV events numbered above `after`.
+    pub async fn kv_events(&self, after: u64) -> Result<Value, Stopped> {
+        self.ask(|reply| Cmd::KvEvents { after, reply }).await
+    }
+
+    pub async fn kv_info(&self) -> Result<KvInfo, Stopped> {
+        self.ask(Cmd::KvInfo).await
+    }
+
+    pub async fn plan(&self) -> Result<Value, Stopped> {
+        self.ask(Cmd::GetPlan).await
+    }
+
+    pub async fn set_plan(&self, plan: Plan) -> Result<Result<Plan, String>, Stopped> {
+        self.ask(|reply| Cmd::SetPlan { plan, reply }).await
+    }
+
+    pub async fn swap_kernels(&self, matmul: String, attention: String, tol: f32) -> Result<Result<f32, String>, Stopped> {
+        self.ask(|reply| Cmd::SwapKernels { matmul, attention, tol, reply }).await
+    }
+
+    /// A prompt's block hashes, and how many leading ones this engine holds.
+    pub async fn held(&self, prompt: Vec<u32>, salt: Option<String>) -> Result<(Vec<BlockHash>, usize), Stopped> {
+        self.ask(|reply| Cmd::Held { prompt, salt, reply }).await
+    }
+
+    /// The store's entries for the prefix `hashes`, up to the first it lacks.
+    pub async fn export(&self, hashes: Vec<BlockHash>) -> Result<anyhow::Result<Vec<ExportedBlock>>, Stopped> {
+        self.ask(|reply| Cmd::Export { hashes, reply }).await
+    }
+
+    /// Where the store holds the prefix `hashes`, up to the first it lacks.
+    pub async fn locate(&self, hashes: Vec<BlockHash>) -> Result<anyhow::Result<Vec<Located>>, Stopped> {
+        self.ask(|reply| Cmd::Locate { hashes, reply }).await
+    }
+
+    /// Writes and indexes entries another engine exported.
+    pub async fn import(&self, blocks: Vec<ExportedBlock>) -> Result<anyhow::Result<()>, Stopped> {
+        self.ask(|reply| Cmd::Import { blocks, reply }).await
+    }
+
+    /// Copies a same-machine peer's entries into the store, unindexed until `commit`.
+    pub async fn copy_from(&self, peer: SharedStore, entries: Vec<Located>) -> Result<anyhow::Result<()>, Stopped> {
+        self.ask(|reply| Cmd::CopyFrom { peer, entries, reply }).await
+    }
+
+    /// Indexes the first `keep` of `entries` and drops the rest from the store.
+    pub async fn commit(&self, entries: Vec<(BlockHash, u32)>, keep: usize) -> Result<(), Stopped> {
+        self.ask(|reply| Cmd::Commit { entries, keep, reply }).await
+    }
+}
+
+enum Cmd {
+    Add { req: Request, out: amp::UnboundedSender<RequestOutput> },
     Abort(RequestId),
     SwapKernels { matmul: String, attention: String, tol: f32, reply: oneshot::Sender<Result<f32, String>> },
-    Stats(oneshot::Sender<serde_json::Value>),
-    /// KV events numbered above `after`.
-    KvEvents { after: u64, reply: oneshot::Sender<serde_json::Value> },
-    KvInfo(oneshot::Sender<serde_json::Value>),
-    GetPlan(oneshot::Sender<serde_json::Value>),
+    Stats(oneshot::Sender<Value>),
+    KvEvents { after: u64, reply: oneshot::Sender<Value> },
+    KvInfo(oneshot::Sender<KvInfo>),
+    GetPlan(oneshot::Sender<Value>),
     SetPlan { plan: Plan, reply: oneshot::Sender<Result<Plan, String>> },
-    /// A prompt's block hashes, and how many leading ones this engine holds.
     Held { prompt: Vec<u32>, salt: Option<String>, reply: oneshot::Sender<(Vec<BlockHash>, usize)> },
-    /// The block store's entries for these hashes, up to the first it lacks.
-    Export { hashes: Vec<BlockHash>, reply: oneshot::Sender<Vec<ExportedBlock>> },
-    /// Blocks another engine exported, into the block store.
-    Import(Vec<ExportedBlock>),
-    /// Copies a mapped peer store's entries into the block store unindexed; replies whether
-    /// this store can.
-    CopyFrom { src: u64, slot_bytes: usize, entries: Vec<insystem_core::Located>, reply: oneshot::Sender<anyhow::Result<bool>> },
-    /// Indexes the first `keep` copied entries and drops the rest.
-    Commit { entries: Vec<insystem_core::Located>, keep: usize },
-    /// Where the shared store holds these hashes' entries, up to the first it lacks.
-    Locate { hashes: Vec<BlockHash>, reply: oneshot::Sender<Vec<insystem_core::Located>> },
+    Export { hashes: Vec<BlockHash>, reply: oneshot::Sender<anyhow::Result<Vec<ExportedBlock>>> },
+    Locate { hashes: Vec<BlockHash>, reply: oneshot::Sender<anyhow::Result<Vec<Located>>> },
+    Import { blocks: Vec<ExportedBlock>, reply: oneshot::Sender<anyhow::Result<()>> },
+    CopyFrom { peer: SharedStore, entries: Vec<Located>, reply: oneshot::Sender<anyhow::Result<()>> },
+    Commit { entries: Vec<(BlockHash, u32)>, keep: usize, reply: oneshot::Sender<()> },
 }
 
 /// Puts `next` into effect: its kernels, if it names any, only once they pass the probe check.
-fn apply(engine: &mut Engine<Device>, current: &mut Plan, mut next: Plan) -> Result<Plan, String> {
+fn apply(engine: &mut ServerEngine, current: &mut Plan, mut next: Plan) -> Result<Plan, String> {
     if next.matmul.is_some() || next.attention.is_some() {
         let cur = engine.exec.kernels();
         let name = |k: &Option<String>, field: &str| k.clone().or_else(|| cur.get(field).and_then(|v| v.as_str()).map(String::from)).unwrap_or_else(|| "auto".into());
@@ -120,11 +238,11 @@ fn watch(hb: Arc<Heartbeat>, limit: Duration) {
     spawned.expect("spawn watchdog thread");
 }
 
-/// Runs `engine` on its own thread, fed by the returned sender. With `adapt`, every that often
+/// Runs `engine` on its own thread, called through the returned handle. With `adapt`, every that often
 /// it makes a plan from the workload measured since the last one, and applies it when it
 /// differs. A panic on that thread, a failed step, or (with `stall_limit`) no progress for that
 /// long while busy exits the process.
-pub fn spawn(engine: Engine<Device>, adapt: Option<Duration>, stall_limit: Option<Duration>) -> mpsc::Sender<Cmd> {
+pub fn spawn(engine: ServerEngine, adapt: Option<Duration>, stall_limit: Option<Duration>) -> EngineHandle {
     let (tx, rx) = mpsc::channel::<Cmd>();
     let hb = Arc::new(Heartbeat::new());
     if let Some(limit) = stall_limit {
@@ -141,10 +259,10 @@ pub fn spawn(engine: Engine<Device>, adapt: Option<Duration>, stall_limit: Optio
             }
         })
         .expect("spawn engine thread");
-    tx
+    EngineHandle(tx)
 }
 
-fn serve(mut engine: Engine<Device>, adapt: Option<Duration>, rx: mpsc::Receiver<Cmd>, hb: &Heartbeat) {
+fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<Cmd>, hb: &Heartbeat) {
     let mut streams: HashMap<RequestId, amp::UnboundedSender<RequestOutput>> = HashMap::new();
     let mut log = EventLog { events: VecDeque::new(), next: 0 };
     let mut plan = Plan { version: 0, num_speculative_tokens: engine.sched.cfg.num_speculative_tokens, matmul: None, attention: None, expected: None };
@@ -172,35 +290,40 @@ fn serve(mut engine: Engine<Device>, adapt: Option<Duration>, rx: mpsc::Receiver
         }
         for c in cmds {
             match c {
-                Cmd::Add { req, tx } => {
+                Cmd::Add { req, out } => {
                     let id = req.id;
                     match engine.add_request(req) {
                         Ok(()) => {
-                            streams.insert(id, tx);
+                            streams.insert(id, out);
                         }
                         Err(e) => {
                             crate::log::warn("rejected request", serde_json::json!({"id": id, "error": e.to_string()}));
-                            let _ = tx.send(RequestOutput { id, new_tokens: vec![], logprobs: vec![], top_logprobs: vec![], finished: Some(insystem_core::FinishReason::Abort), num_prompt_tokens: 0, num_cached_tokens: 0 });
+                            let _ = out.send(RequestOutput { id, new_tokens: vec![], logprobs: vec![], top_logprobs: vec![], finished: Some(insystem_core::FinishReason::Abort), num_prompt_tokens: 0, num_cached_tokens: 0 });
                         }
                     }
                 }
                 Cmd::Abort(id) => engine.abort(id),
-            Cmd::Held { prompt, salt, reply } => {
-                let hashes = engine.sched.prompt_hashes(&prompt, salt.as_deref());
-                let held = engine.sched.held_prefix_len(&hashes);
-                let _ = reply.send((hashes, held));
-            }
-            Cmd::Export { hashes, reply } => {
-                let _ = reply.send(engine.export(&hashes));
-            }
-            Cmd::Import(blocks) => engine.import(blocks),
-            Cmd::CopyFrom { src, slot_bytes, entries, reply } => {
-                let _ = reply.send(insystem_core::Executor::store_copy_from(&mut engine.exec, src, slot_bytes, &entries));
-            }
-            Cmd::Commit { entries, keep } => engine.commit_copied(&entries, keep),
-            Cmd::Locate { hashes, reply } => {
-                let _ = reply.send(engine.locate(&hashes));
-            }
+                Cmd::Held { prompt, salt, reply } => {
+                    let hashes = engine.sched.prompt_hashes(&prompt, salt.as_deref());
+                    let held = engine.sched.held_prefix_len(&hashes);
+                    let _ = reply.send((hashes, held));
+                }
+                Cmd::Export { hashes, reply } => {
+                    let _ = reply.send(engine.export(&hashes));
+                }
+                Cmd::Locate { hashes, reply } => {
+                    let _ = reply.send(engine.locate(&hashes));
+                }
+                Cmd::Import { blocks, reply } => {
+                    let _ = reply.send(engine.import(&blocks));
+                }
+                Cmd::CopyFrom { peer, entries, reply } => {
+                    let _ = reply.send(engine.copy_from(&peer, &entries));
+                }
+                Cmd::Commit { entries, keep, reply } => {
+                    engine.commit(&entries, keep);
+                    let _ = reply.send(());
+                }
                 Cmd::SwapKernels { matmul, attention, tol, reply } => {
                     let r = KernelSet::by_names(&matmul, &attention).and_then(|ks| engine.exec.swap_kernels(ks, tol).map_err(|e| e.to_string()));
                     let _ = reply.send(r);
@@ -216,17 +339,17 @@ fn serve(mut engine: Engine<Device>, adapt: Option<Duration>, rx: mpsc::Receiver
                     let _ = reply.send(log.since(after));
                 }
                 Cmd::KvInfo(reply) => {
-                    let spec = insystem_core::Executor::cache_spec(&engine.exec);
-                    let _ = reply.send(serde_json::json!({
-                        "hash": "xxh3-128 chained, see insystem-kvkey",
-                        "root": engine.sched.cfg.kv_root,
-                        "block_size": spec.block_size,
-                        "groups": spec.groups,
-                        "store_blocks": spec.store_blocks,
-                        "role": if engine.sched.cfg.save_finished { "prefill" } else { "prefill_and_decode" },
-                        "fingerprint": spec.fingerprint,
-                        "shared_store": insystem_core::Executor::shared_store(&engine.exec),
-                    }));
+                    let spec = engine.exec.cache_spec();
+                    let _ = reply.send(KvInfo {
+                        hash: "xxh3-128 chained, see insystem-kvkey".into(),
+                        root: engine.sched.cfg.kv_root,
+                        block_size: spec.block_size,
+                        groups: spec.groups,
+                        store_blocks: spec.store_blocks,
+                        role: if engine.sched.cfg.save_finished { KvRole::Prefill } else { KvRole::PrefillAndDecode },
+                        fingerprint: spec.fingerprint,
+                        shared_store: engine.shared_store(),
+                    });
                 }
                 Cmd::Stats(reply) => {
                     let s = &engine.stats;
@@ -243,7 +366,7 @@ fn serve(mut engine: Engine<Device>, adapt: Option<Duration>, rx: mpsc::Receiver
                         "waiting": engine.sched.num_waiting(),
                         "preemptions": engine.sched.num_preemptions,
                         "kv_free_blocks": engine.sched.kv.num_free(),
-                        "kv_total_blocks": insystem_core::Executor::cache_spec(&engine.exec).groups.iter().map(|g| g.num_blocks).collect::<Vec<_>>(),
+                        "kv_total_blocks": engine.exec.cache_spec().groups.iter().map(|g| g.num_blocks).collect::<Vec<_>>(),
                         "spec_proposed": engine.sched.spec_proposed,
                         "spec_accepted": engine.sched.spec_accepted,
                         "plan": plan,

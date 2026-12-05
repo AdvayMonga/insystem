@@ -1,6 +1,6 @@
 """Disaggregated serving on one machine: a prefill engine, a decode engine and a router, each
 answer compared with the prefill engine's own, and the decode engine's KV reads checked to be
-in place (`path=shared`, or `path=device` between GPUs).
+store to store (`path=store`).
 
     python tools/disagg_check.py --bin target/release/insystem --model DIR -- ENGINE_ARGS...
 """
@@ -87,10 +87,10 @@ def main():
             failed += not same
         out.flush()
         fetched = [l.strip() for l in open(log) if l.startswith("kv fetched")]
-        shared = [l for l in fetched if " path=shared " in l or " path=device " in l]
+        shared = [l for l in fetched if " path=store " in l]
         print("\n".join(fetched[-3:]))
         if len(shared) < a.prompts:
-            print(f"FAIL only {len(shared)} of {a.prompts} fetches read in place")
+            print(f"FAIL only {len(shared)} of {a.prompts} fetches copied store to store")
             failed += 1
     finally:
         for p in procs:

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -18,11 +18,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use insystem_core::{Constraint, Plan, Request, RequestOutput, SamplingParams};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc as amp, oneshot};
+use tokio::sync::mpsc as amp;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
-use crate::engine_thread::{self, Cmd};
+use crate::engine_thread::{self, EngineHandle, Stopped};
+use crate::transfer::Transfer;
 use crate::answer::{self, Choice, Piece};
 use crate::grammar::{self, Grammars};
 use crate::reply::{Delta, Format, Parser};
@@ -32,7 +33,7 @@ use crate::text::TextCodec;
 use crate::EngineArgs;
 
 pub(crate) struct App {
-    pub(crate) tx: mpsc::Sender<Cmd>,
+    pub(crate) engine: EngineHandle,
     pub(crate) codec: Option<TextCodec>,
     pub(crate) grammars: Option<Grammars>,
     pub(crate) metrics: Arc<Metrics>,
@@ -44,14 +45,7 @@ pub(crate) struct App {
     pub(crate) next_id: AtomicU64,
     pub(crate) model: String,
     pub(crate) draining: AtomicBool,
-    /// Prefill engines this engine fetches KV from.
-    pub(crate) kv_peers: Vec<String>,
-    pub(crate) client: reqwest::Client,
-    pub(crate) peers: crate::transfer::Peers,
-    /// This engine's KV layout; peers must have the same.
-    pub(crate) kv_fingerprint: String,
-    /// Maps a peer's GPU store, on a CUDA engine.
-    pub(crate) open_store: Option<crate::transfer::OpenStore>,
+    pub(crate) transfer: Transfer,
 }
 
 pub(crate) type Shared = Arc<App>;
@@ -69,7 +63,8 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
         }
     };
     let model = args.model.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
-    let mut engine = crate::build_engine(&args)?;
+    // The server publishes prefix changes at /kv/events.
+    let engine = crate::build_engine(&args, true)?;
     let max_model_len = engine.sched.cfg.max_model_len;
     let spec = engine.exec.spec();
     let grammars = match codec.as_ref().map(|_| Grammars::new(&args.model.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids)) {
@@ -80,18 +75,12 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
         }
         None => None,
     };
-    // The server publishes prefix changes at /kv/events.
-    engine.sched.kv.publish_events = true;
     let adapt = (args.adapt_every_s > 0).then(|| std::time::Duration::from_secs(args.adapt_every_s));
     let stall = (args.stall_timeout_s > 0).then(|| std::time::Duration::from_secs(args.stall_timeout_s));
-    let kv_fingerprint = insystem_core::Executor::cache_spec(&engine.exec).fingerprint;
-    let open_store = match &engine.exec {
-        crate::device::Device::Cuda(e) => Some(e.store_opener()),
-        _ => None,
-    };
-    let tx = engine_thread::spawn(engine, adapt, stall);
-    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false), kv_peers: args.kv_peers.iter().map(|p| p.trim_end_matches('/').to_string()).collect(), client: reqwest::Client::builder().no_proxy().connect_timeout(std::time::Duration::from_secs(2)).build()?, peers: Default::default(), kv_fingerprint, open_store });
+    let engine = engine_thread::spawn(engine, adapt, stall);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?)?;
+    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false), transfer });
     rt.block_on(async move {
         let router = Router::new()
             .route("/health", get(|| async { "ok" }))
@@ -121,8 +110,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
                 // then the server stops accepting and waits for responses still being written.
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    let (reply, rx) = oneshot::channel();
-                    let idle = app.tx.send(Cmd::Stats(reply)).is_err() || rx.await.map_or(true, |s| s["running"] == 0 && s["waiting"] == 0);
+                    let idle = app.engine.stats().await.map_or(true, |s| s["running"] == 0 && s["waiting"] == 0);
                     if idle {
                         break;
                     }
@@ -175,13 +163,12 @@ async fn models(State(app): State<Shared>) -> Json<Value> {
 
 /// The engine's counters and gauges as JSON.
 async fn stats(State(app): State<Shared>) -> Response {
-    ask(&app, Cmd::Stats).await
+    reply(app.engine.stats().await)
 }
 
 /// Request and engine metrics in the Prometheus text format.
 async fn metrics(State(app): State<Shared>) -> Response {
-    let (reply, rx) = oneshot::channel();
-    let stats = if app.tx.send(Cmd::Stats(reply)).is_ok() { rx.await.unwrap_or(Value::Null) } else { Value::Null };
+    let stats = app.engine.stats().await.unwrap_or(Value::Null);
     ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], app.metrics.render(&stats)).into_response()
 }
 
@@ -196,22 +183,19 @@ async fn count_responses(State(app): State<Shared>, req: axum::extract::Request,
 /// `GET /kv/events?after=N`: prefix changes numbered above N (vLLM's event shapes), for routers.
 async fn kv_events(State(app): State<Shared>, axum::extract::Query(q): axum::extract::Query<HashMap<String, u64>>) -> Response {
     let after = q.get("after").copied().unwrap_or(0);
-    ask(&app, |reply| Cmd::KvEvents { after, reply }).await
+    reply(app.engine.kv_events(after).await)
 }
 
 /// `GET /kv/info`: what a router needs to compute this engine's block hashes.
 async fn kv_info(State(app): State<Shared>) -> Response {
-    ask(&app, Cmd::KvInfo).await
+    reply(app.engine.kv_info().await)
 }
 
-async fn ask(app: &Shared, cmd: impl FnOnce(oneshot::Sender<Value>) -> Cmd) -> Response {
-    let (tx, rx) = oneshot::channel();
-    if app.tx.send(cmd(tx)).is_err() {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
-    }
-    match rx.await {
+/// An engine call's answer as JSON.
+fn reply<T: serde::Serialize>(r: Result<T, Stopped>) -> Response {
+    match r {
         Ok(v) => Json(v).into_response(),
-        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
+        Err(stopped) => stopped.into_response(),
     }
 }
 
@@ -221,27 +205,16 @@ async fn swap_kernels(State(app): State<Shared>, Json(body): Json<Value>) -> Res
         return err(StatusCode::BAD_REQUEST, "need `matmul` and `attention`");
     };
     let tol = body.get("tolerance").and_then(Value::as_f64).unwrap_or(1e-2) as f32;
-    let (tx, rx) = oneshot::channel();
-    if app.tx.send(Cmd::SwapKernels { matmul, attention, tol, reply: tx }).is_err() {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
-    }
-    match rx.await {
+    match app.engine.swap_kernels(matmul, attention, tol).await {
         Ok(Ok(e)) => Json(json!({"ok": true, "probe_rel_error": e})).into_response(),
         Ok(Err(e)) => err(StatusCode::UNPROCESSABLE_ENTITY, e),
-        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
+        Err(stopped) => stopped.into_response(),
     }
 }
 
 /// The plan the engine runs and the workload profile the next plan will be made from.
 async fn get_plan(State(app): State<Shared>) -> Response {
-    let (tx, rx) = oneshot::channel();
-    if app.tx.send(Cmd::GetPlan(tx)).is_err() {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
-    }
-    match rx.await {
-        Ok(v) => Json(v).into_response(),
-        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
-    }
+    reply(app.engine.plan().await)
 }
 
 /// Applies a plan; kernels in it are checked on a probe batch first.
@@ -250,14 +223,10 @@ async fn set_plan(State(app): State<Shared>, Json(body): Json<Value>) -> Respons
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let (tx, rx) = oneshot::channel();
-    if app.tx.send(Cmd::SetPlan { plan, reply: tx }).is_err() {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
-    }
-    match rx.await {
+    match app.engine.set_plan(plan).await {
         Ok(Ok(p)) => Json(p).into_response(),
         Ok(Err(e)) => err(StatusCode::UNPROCESSABLE_ENTITY, e),
-        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
+        Err(stopped) => stopped.into_response(),
     }
 }
 
@@ -490,7 +459,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let want_logprobs = params.top_logprobs > 0 || body.get("logprobs").is_some_and(|v| v.as_bool() == Some(true) || v.as_u64().is_some());
     let n_prompt = prompt.len();
     let cache_salt = body.get("cache_salt").and_then(Value::as_str).map(String::from);
-    crate::transfer::fetch_prefix(&app, &headers, &prompt, cache_salt.as_deref()).await;
+    app.transfer.fetch_prefix(&app.engine, &headers, &prompt, cache_salt.as_deref()).await;
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
     let mut choices = Vec::with_capacity(n);
     for (i, setup) in setups.into_iter().enumerate() {
@@ -499,7 +468,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
         // Each choice draws its own tokens; with a seed, choice i uses seed + i.
         params.seed = params.seed.map(|s| s.wrapping_add(i as u64));
         let req = Request { id, prompt: prompt.clone(), params, cache_salt: cache_salt.clone(), constraint: setup.constraint };
-        if app.tx.send(Cmd::Add { req, tx: tx.clone() }).is_err() {
+        if app.engine.add(req, tx.clone()).is_err() {
             return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
         }
         choices.push(Choice::new(i, id, setup.parser, stops.clone(), want_logprobs));
@@ -507,7 +476,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     drop(tx);
     let abort_all = |app: &App, choices: &[Choice]| {
         for c in choices.iter().filter(|c| c.finish.is_none()) {
-            let _ = app.tx.send(Cmd::Abort(c.id));
+            app.engine.abort(c.id);
         }
     };
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -536,7 +505,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
             track.tokens(o.new_tokens.len(), o.num_cached_tokens);
             let p = c.push(&o, &decode);
             if p.finish.is_some() && o.finished.is_none() {
-                let _ = app.tx.send(Cmd::Abort(c.id));
+                app.engine.abort(c.id);
             }
             pieces[c.index].push(p);
         }
@@ -586,7 +555,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
             track.tokens(o.new_tokens.len(), o.num_cached_tokens);
             let p = c.push(&o, &decode);
             if p.finish.is_some() && o.finished.is_none() {
-                let _ = app2.tx.send(Cmd::Abort(c.id));
+                app2.engine.abort(c.id);
             }
             let i = c.index;
             let mut choice = if is_chat {

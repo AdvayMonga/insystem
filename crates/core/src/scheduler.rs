@@ -569,6 +569,18 @@ impl Scheduler {
         }
     }
 
+    /// A step of only the store traffic held for the next step (saves and evictions), or
+    /// `None` when there is none.
+    pub fn schedule_store(&mut self) -> Option<StepDelta> {
+        if self.saves.is_empty() && self.evicts.is_empty() {
+            return None;
+        }
+        let step = self.next_step;
+        self.next_step += 1;
+        self.inflight.push_back(Submitted { step, seqs: Vec::new(), loading: Vec::new() });
+        Some(StepDelta { step, evicts: std::mem::take(&mut self.evicts), saves: std::mem::take(&mut self.saves), ..Default::default() })
+    }
+
     /// Applies the result of the oldest in-flight step.
     pub fn update(&mut self, res: &StepResult) -> anyhow::Result<Vec<RequestOutput>> {
         let Submitted { step, seqs: record, loading } = self.inflight.pop_front().ok_or_else(|| anyhow::anyhow!("result for step {} with none in flight", res.step))?;
@@ -1049,6 +1061,35 @@ mod tests {
             assert_eq!(x.num_loads, 13, "depth {depth} fail {fail}");
             assert!(s.kv.all_free());
         }
+    }
+
+    /// When a request finishes, its saves wait for the next step; `schedule_store` sends them
+    /// at once, so the store holds every entry the index lists before a peer reads it.
+    #[test]
+    fn saves_of_a_finished_request_go_out_with_schedule_store() {
+        let kinds = [KvKind::Full];
+        let groups = vec![GroupSpec { kind: KvKind::Full, num_blocks: 40 }];
+        let mut s = Scheduler::new(
+            SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 64, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: true },
+            KvCache::new(4, &groups, true),
+            StoreIndex::handle(64),
+        );
+        let mut x = FakeExec::new(&s, &kinds);
+        let prompt: Vec<u32> = (1..=40).collect();
+        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        let d = s.schedule();
+        x.submit(&d);
+        let outs = s.update(&x.wait()).unwrap();
+        assert!(outs.iter().any(|o| o.id == 1 && o.finished.is_some()));
+        let hashes = s.prompt_hashes(&prompt, None);
+        assert!(hashes.iter().all(|h| s.store.lock().unwrap().has_hash(h)), "indexed at finish");
+        assert!(hashes.iter().all(|h| !x.store.contains_key(&(*h, 0))), "not yet written");
+        let d = s.schedule_store().expect("saves held");
+        assert!(d.seqs.is_empty() && d.new_seqs.is_empty() && d.loads.is_empty());
+        x.submit(&d);
+        s.update(&x.wait()).unwrap();
+        assert!(hashes.iter().all(|h| x.store.contains_key(&(*h, 0))), "written");
+        assert!(s.schedule_store().is_none() && !s.has_work());
     }
 
     /// A prefill engine keeps a finished prompt's blocks in its store; a decode engine that

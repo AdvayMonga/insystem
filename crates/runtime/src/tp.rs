@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use anyhow::Context;
-use insystem_core::{CacheSpec, Executor, StepDelta, StepResult};
+use insystem_core::{BlockStore, CacheSpec, Executor, Located, SharedStore, StepDelta, StepResult};
 use insystem_kvkey::BlockHash;
 use insystem_model::{ModelSpec, WeightStore};
 
@@ -16,7 +16,8 @@ use crate::executor::{CpuExecutor, ExecutorConfig};
 enum Msg {
     Step(StepDelta),
     Read(BlockHash, u32, Sender<Option<Vec<u16>>>),
-    Write(BlockHash, u32, Vec<u16>),
+    Write(BlockHash, u32, Vec<u16>, Sender<anyhow::Result<()>>),
+    Forget(BlockHash),
 }
 
 struct RankLink {
@@ -65,9 +66,16 @@ impl TpExecutor {
                             }
                         }
                         Msg::Read(h, g, reply) => {
-                            let _ = reply.send(exec.store_read(&h, g));
+                            let _ = reply.send(exec.store().and_then(|s| s.read(&h, g)));
                         }
-                        Msg::Write(h, g, data) => exec.store_write(h, g, data),
+                        Msg::Write(h, g, data, reply) => {
+                            let _ = reply.send(exec.store_mut().context("no block store").and_then(|s| s.write(h, g, &data)));
+                        }
+                        Msg::Forget(h) => {
+                            if let Some(s) = exec.store_mut() {
+                                s.forget(&h);
+                            }
+                        }
                     }
                 }
             })?;
@@ -112,8 +120,27 @@ impl Executor for TpExecutor {
         first.context("no ranks")
     }
 
-    /// The entry's bytes on every rank, in rank order.
-    fn store_read(&self, hash: &BlockHash, group: u32) -> Option<Vec<u16>> {
+    fn store(&self) -> Option<&dyn BlockStore> {
+        (self.cache.store_blocks > 0).then_some(self as &dyn BlockStore)
+    }
+
+    fn store_mut(&mut self) -> Option<&mut dyn BlockStore> {
+        (self.cache.store_blocks > 0).then_some(self as &mut dyn BlockStore)
+    }
+}
+
+/// The ranks' stores together: an entry is every rank's entry, in rank order. Other processes
+/// cannot map it.
+impl BlockStore for TpExecutor {
+    fn describe(&self) -> Option<SharedStore> {
+        None
+    }
+
+    fn locate(&self, _hash: &BlockHash, _group: u32) -> Option<Located> {
+        None
+    }
+
+    fn read(&self, hash: &BlockHash, group: u32) -> Option<Vec<u16>> {
         let mut out = Vec::new();
         for r in &self.ranks {
             let (tx, rx) = channel();
@@ -123,10 +150,27 @@ impl Executor for TpExecutor {
         Some(out)
     }
 
-    fn store_write(&mut self, hash: BlockHash, group: u32, data: Vec<u16>) {
+    fn write(&mut self, hash: BlockHash, group: u32, data: &[u16]) -> anyhow::Result<()> {
         let n = data.len() / self.ranks.len();
+        let mut replies = Vec::new();
         for (r, part) in self.ranks.iter().zip(data.chunks(n.max(1))) {
-            let _ = r.tx.send(Msg::Write(hash, group, part.to_vec()));
+            let (tx, rx) = channel();
+            r.tx.send(Msg::Write(hash, group, part.to_vec(), tx)).context("rank thread exited")?;
+            replies.push(rx);
+        }
+        for rx in replies {
+            rx.recv().context("rank thread exited")??;
+        }
+        Ok(())
+    }
+
+    fn copy_from(&mut self, _peer: &SharedStore, _entries: &[Located]) -> anyhow::Result<()> {
+        anyhow::bail!("a store split over ranks takes entries as bytes only")
+    }
+
+    fn forget(&mut self, hash: &BlockHash) {
+        for r in &self.ranks {
+            let _ = r.tx.send(Msg::Forget(*hash));
         }
     }
 }

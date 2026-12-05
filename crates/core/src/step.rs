@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::blockstore::BlockStore;
 use crate::kvcache::{GroupSpec, Tables};
 use crate::request::RequestId;
 use crate::store::BlockCopy;
@@ -122,31 +123,30 @@ pub trait Executor {
     fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()>;
     fn wait(&mut self) -> anyhow::Result<StepResult>;
 
-    /// A block store entry's bytes in `group`, for another engine to import.
-    fn store_read(&self, _hash: &BlockHash, _group: u32) -> Option<Vec<u16>> {
-        None
+    /// The block store behind the cache; `None` when there is none or the executor keeps no
+    /// KV bytes (a simulator).
+    fn store(&self) -> Option<&dyn BlockStore>;
+    fn store_mut(&mut self) -> Option<&mut dyn BlockStore>;
+}
+
+impl<E: Executor + ?Sized> Executor for Box<E> {
+    fn cache_spec(&self) -> CacheSpec {
+        (**self).cache_spec()
     }
 
-    /// Puts bytes another engine exported into the block store.
-    fn store_write(&mut self, _hash: BlockHash, _group: u32, _data: Vec<u16>) {}
-
-    /// The block store, when other processes on this machine can map it.
-    fn shared_store(&self) -> Option<crate::SharedStore> {
-        None
+    fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()> {
+        (**self).submit(delta)
     }
 
-    /// Copies `entries` of a peer's store, mapped at device address `src` with slots
-    /// `slot_bytes` apart, into this store without indexing them, and waits for the copy. False
-    /// when this store cannot.
-    fn store_copy_from(&mut self, _src: u64, _slot_bytes: usize, _entries: &[crate::Located]) -> anyhow::Result<bool> {
-        Ok(false)
+    fn wait(&mut self) -> anyhow::Result<StepResult> {
+        (**self).wait()
     }
 
-    /// Drops every group's entry of `hash` from the store.
-    fn store_forget(&mut self, _hash: &BlockHash) {}
+    fn store(&self) -> Option<&dyn BlockStore> {
+        (**self).store()
+    }
 
-    /// Where an entry of the shared store is.
-    fn store_locate(&self, _hash: &BlockHash, _group: u32) -> Option<crate::Located> {
-        None
+    fn store_mut(&mut self) -> Option<&mut dyn BlockStore> {
+        (**self).store_mut()
     }
 }

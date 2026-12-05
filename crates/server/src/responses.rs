@@ -19,7 +19,6 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::answer::Choice;
-use crate::engine_thread::Cmd;
 use crate::http::{constraint, err, recv_until, refuse, render_chat, sampling_params, Shared};
 use crate::metrics::Tracker;
 use crate::reply::{Delta, Parser};
@@ -267,11 +266,11 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    crate::transfer::fetch_prefix(&app, &headers, &prompt, None).await;
+    app.transfer.fetch_prefix(&app.engine, &headers, &prompt, None).await;
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let n_prompt = prompt.len();
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
-    if app.tx.send(Cmd::Add { req: Request { id, prompt, params, cache_salt: None, constraint: c }, tx }).is_err() {
+    if app.engine.add(Request { id, prompt, params, cache_salt: None, constraint: c }, tx).is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let mut choice = Choice::new(0, id, Some(Parser::new(format, &text, codec.harmony_tokens())), vec![], false);
@@ -298,7 +297,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
         let decode = |ids: &[u32], keep: bool| app.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
         while choice.finish.is_none() {
             let Ok(next) = recv_until(&mut rx, deadline).await else {
-                let _ = app.tx.send(Cmd::Abort(id));
+                app.engine.abort(id);
                 track.finish("timeout");
                 return err(StatusCode::GATEWAY_TIMEOUT, "request timed out");
             };
@@ -325,7 +324,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
         send(&mut items);
         while choice.finish.is_none() {
             let Ok(next) = recv_until(&mut rx, deadline).await else {
-                let _ = app2.tx.send(Cmd::Abort(id));
+                app2.engine.abort(id);
                 track.finish("timeout");
                 items.event("error", json!({"code": "timeout", "message": "request timed out"}));
                 send(&mut items);
@@ -336,7 +335,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
             let p = choice.push(&o, &decode);
             items.push(&p.deltas);
             if !send(&mut items) {
-                let _ = app2.tx.send(Cmd::Abort(id));
+                app2.engine.abort(id);
                 return;
             }
         }

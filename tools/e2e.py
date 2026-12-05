@@ -347,7 +347,7 @@ def disagg(prefill, decode, router, prefill_proc, log_path):
     info = call(prefill + "/kv/info")[1]
     check("prefill role", info.get("role") == "prefill", info)
     fetched = [l.strip() for l in open(log_path) if l.startswith("kv fetched")]
-    check("same-machine peer read in place", any(" path=shared " in l and " blocks=0 " not in l for l in fetched), fetched)
+    check("same-machine peer copied store to store", any(" path=store " in l and " blocks=0 " not in l for l in fetched), fetched)
     hashes = stored_hashes(prefill)[:4]
     status, located = call(prefill + "/kv/locate", {"hashes": hashes})
     req = urllib.request.Request(prefill + "/kv/blocks", data=json.dumps({"hashes": hashes}).encode(), headers={"content-type": "application/json"})

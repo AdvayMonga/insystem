@@ -557,6 +557,21 @@ whose KV layout fingerprint differs is not used.
   CUDA store is device memory) and indexes them only once they are found still in place, so the
   store stays the one admission path. Measured on one H200 with gpt-oss-20b: 160 MB of KV (6.5K
   tokens) in 6 ms, against 255 ms through host memory; the router's whole request fell from 0.95
-  to 0.61 s. A CPU engine, or a reader of a CPU peer, copies out of the mapping on the host.
+  to 0.61 s. A CPU store copies a CPU peer's entries the same way, out of its mapping.
 - The CPU file is unlinked at creation and read through `/proc/<pid>/fd`, so it goes away with
   the process however it ends.
+- Every store has an id, returned with each locate: a peer that restarted (same URL, perhaps
+  the same pid and fd) is seen as a new store, never read through a stale mapping.
+
+**D57. Each part is reached through one typed interface, so a call can be followed without
+comments.** The block store is its own trait (`BlockStore`: describe, locate, read, write,
+copy_from, forget), which an executor exposes or not; there are no executor methods that
+silently do nothing. The engine owns the KV moves (`export`, `locate`, `import`, then
+`copy_from` and `commit` for store to store). The server holds `Box<dyn Device>` and calls the
+engine thread only through `EngineHandle`'s async methods, so the order of a fetch, its commit
+and the request is explicit. `/kv/info` is a struct both ends share. Two transports: store to
+store on one machine (same memory kind), bytes otherwise. The dynamic dispatch costs one
+indirect call per step.
+- A finished request's saves wait for the next step, while its blocks are already in the store
+  index. `locate` and `export` submit pending store traffic first, so a decode engine asking
+  right after the prefill answer finds the whole prefix instead of computing it.

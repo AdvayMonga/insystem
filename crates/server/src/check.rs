@@ -53,7 +53,7 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
     // Divergences where the reference's top-2 margin is below the tolerance are near-ties:
     // logits off by that much can swap two candidates that close.
     let tol = a.logprob_tol.max(2.0 * r.bf16_floor);
-    let mut eng = build_engine(&a.engine)?;
+    let mut eng = build_engine(&a.engine, false)?;
     let n = r.prompts.len();
     let mut got: Vec<(Vec<u32>, Vec<f32>)> = vec![(vec![], vec![]); n * a.repeat];
     for pass in 0..a.repeat {

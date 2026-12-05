@@ -174,7 +174,8 @@ pub enum DeviceKind {
     Cuda,
 }
 
-pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
+/// The engine `a` describes; with `publish_kv_events` it records prefix changes for routers.
+pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<engine_thread::ServerEngine> {
     anyhow::ensure!(a.role != Role::Prefill || a.kv_store_gb > 0.0, "--role prefill keeps KV in the block store: set --kv-store-gb");
     if a.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global();
@@ -185,7 +186,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
     let max_model_len = a.max_model_len.unwrap_or(limit);
     anyhow::ensure!(max_model_len <= limit, "--max-model-len {max_model_len} exceeds the model's limit of {limit} positions");
     let kv_cache_bytes = a.kv_cache_gb.map(|g| (g * (1u64 << 30) as f64) as usize);
-    let exec = match a.device {
+    let exec: Box<dyn Device> = match a.device {
         DeviceKind::Cpu => {
             let cfg = ExecutorConfig {
                 kv_cache_bytes: kv_cache_bytes.unwrap_or(3 << 30),
@@ -197,17 +198,16 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
                 matmul: a.matmul.clone(),
                 attention: a.attention.clone(),
                 profile: a.profile,
-                shared_store: a.role == Role::Prefill && a.tensor_parallel_size == 1,
             };
             match a.tensor_parallel_size {
-                1 => Device::Cpu(CpuExecutor::load(&a.model, cfg)?),
-                n => Device::CpuTp(insystem_runtime::TpExecutor::load(&a.model, cfg, n)?),
+                1 => Box::new(CpuExecutor::load(&a.model, cfg)?),
+                n => Box::new(insystem_runtime::TpExecutor::load(&a.model, cfg, n)?),
             }
         }
         DeviceKind::Cuda => {
             anyhow::ensure!(a.tensor_parallel_size == 1, "--tensor-parallel-size above 1 runs on the CPU executor only so far");
             let kernels = a.kernels.clone().ok_or_else(|| anyhow::anyhow!("--device cuda needs --kernels DIR"))?;
-            Device::Cuda(CudaExecutor::load(
+            Box::new(CudaExecutor::load(
                 &a.model,
                 CudaConfig {
                     kernels,
@@ -229,12 +229,12 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
             "layers": spec.layers.len(),
             "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
             "kernels": exec.kernels(),
-            "kv_groups": format!("{:?}", insystem_core::Executor::cache_spec(&exec).groups.iter().map(|g| (g.kind, g.num_blocks)).collect::<Vec<_>>()),
+            "kv_groups": format!("{:?}", exec.cache_spec().groups.iter().map(|g| (g.kind, g.num_blocks)).collect::<Vec<_>>()),
             "block_size": a.block_size,
         }),
     );
     // Unless set, the longest sequence is the model's limit or what the KV cache holds, if less.
-    let cache = insystem_core::Executor::cache_spec(&exec);
+    let cache = exec.cache_spec();
     let held = cache.groups.iter().filter(|g| g.kind == insystem_core::KvKind::Full).map(|g| g.num_blocks * cache.block_size).min().unwrap_or(usize::MAX);
     let max_model_len = match a.max_model_len {
         None if held < max_model_len => {
@@ -253,7 +253,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
             eos_token_ids: eos,
             num_speculative_tokens: a.num_speculative_tokens,
             pipeline_depth: a.pipeline_depth.unwrap_or(if a.device == DeviceKind::Cuda { 2 } else { 1 }),
-            publish_kv_events: false,
+            publish_kv_events,
             decode_reserve_tokens: a.decode_reserve_tokens,
             save_finished: a.role == Role::Prefill,
         },
@@ -290,7 +290,7 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Generate { engine, prompt, max_tokens, temperature, chat } => {
             let tok = text::TextCodec::load(&engine.model)?;
-            let mut eng = build_engine(&engine)?;
+            let mut eng = build_engine(&engine, false)?;
             let prompt_text = if chat { tok.chat_prompt(&[serde_json::json!({"role": "user", "content": prompt})], None, &Default::default())? } else { prompt };
             let ids = tok.encode(&prompt_text)?;
             let params = insystem_core::SamplingParams { temperature, max_tokens, ..Default::default() };

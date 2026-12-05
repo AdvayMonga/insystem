@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 use crate::kvcache::{KvCache, KvKind};
 use crate::request::{Request, RequestId, RequestOutput};
 use crate::scheduler::{Scheduler, SchedulerConfig};
-use crate::step::Executor;
+use crate::blockstore::{Located, SharedStore};
+use crate::step::{Executor, StepDelta};
 use crate::store::{StoreHandle, StoreIndex};
 use insystem_kvkey::BlockHash;
 
@@ -96,80 +97,97 @@ impl<E: Executor> Engine<E> {
         Ok(Self { sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth, inflight_rows: Default::default(), last_result: None })
     }
 
-    /// The store's entries for `hashes`, in every group each holds; a hash the store lacks ends
-    /// the list, since a prefix is only usable up to its first gap.
-    pub fn export(&self, hashes: &[BlockHash]) -> Vec<ExportedBlock> {
-        let groups: Vec<u64> = {
-            let store = self.sched.store.lock().expect("store index lock");
-            hashes.iter().map(|h| store.groups(h)).collect()
-        };
-        let mut out = Vec::new();
-        for (h, mask) in hashes.iter().zip(groups) {
-            let blocks: Option<Vec<ExportedBlock>> =
-                (0..64u32).filter(|g| mask & (1 << g) != 0).map(|g| self.exec.store_read(h, g).map(|data| ExportedBlock { hash: *h, group: g, data })).collect();
-            match blocks {
-                Some(b) if !b.is_empty() => out.extend(b),
-                _ => break,
-            }
-        }
-        out
+    /// The store's entries for the prefix `hashes`, up to its first hash the store lacks.
+    pub fn export(&mut self, hashes: &[BlockHash]) -> anyhow::Result<Vec<ExportedBlock>> {
+        self.flush_store()?;
+        let entries = self.prefix_entries(hashes);
+        let Some(store) = self.exec.store() else { return Ok(Vec::new()) };
+        Ok(take_prefix(&entries, |h, g| store.read(h, g).map(|data| ExportedBlock { hash: *h, group: g, data })))
     }
 
-    /// Where the shared store holds each block of the prefix `hashes`, up to the first block it
-    /// lacks in any group.
-    pub fn locate(&self, hashes: &[BlockHash]) -> Vec<crate::Located> {
-        let groups: Vec<u64> = {
-            let store = self.sched.store.lock().expect("store index lock");
-            hashes.iter().map(|h| store.groups(h)).collect()
-        };
-        let mut out = Vec::new();
-        for (h, mask) in hashes.iter().zip(groups) {
-            let found: Option<Vec<crate::Located>> = (0..64u32).filter(|g| mask & (1 << g) != 0).map(|g| self.exec.store_locate(h, g)).collect();
-            match found {
-                Some(f) if !f.is_empty() => out.extend(f),
-                _ => break,
-            }
-        }
-        out
+    /// Where the store holds each entry of the prefix `hashes`, up to its first hash the store
+    /// lacks.
+    pub fn locate(&mut self, hashes: &[BlockHash]) -> anyhow::Result<Vec<Located>> {
+        self.flush_store()?;
+        let entries = self.prefix_entries(hashes);
+        let Some(store) = self.exec.store() else { return Ok(Vec::new()) };
+        Ok(take_prefix(&entries, |h, g| store.locate(h, g)))
     }
 
-    /// Indexes the store entries a peer's `entries` were copied into (`Executor::store_copy_from`),
-    /// the first `keep` of them, in prefix order, and drops the rest.
-    pub fn commit_copied(&mut self, entries: &[crate::Located], keep: usize) {
+    /// The store, described for a process on this machine to map.
+    pub fn shared_store(&self) -> Option<SharedStore> {
+        self.exec.store().and_then(|s| s.describe())
+    }
+
+    /// Writes entries another engine exported, in prefix order, into the store and indexes
+    /// them; later requests over that prefix load them as a store hit.
+    pub fn import(&mut self, blocks: &[ExportedBlock]) -> anyhow::Result<()> {
+        let store = self.exec.store_mut().ok_or_else(|| anyhow::anyhow!("this engine has no block store"))?;
+        for b in blocks {
+            store.write(b.hash, b.group, &b.data)?;
+        }
+        let entries: Vec<(BlockHash, u32)> = blocks.iter().map(|b| (b.hash, b.group)).collect();
+        self.commit(&entries, entries.len());
+        Ok(())
+    }
+
+    /// Copies `entries` of `peer`, a store on this machine, into the store. They stay out of
+    /// the index until [`Engine::commit`].
+    /// A copy that fails leaves none of `entries` in the store.
+    pub fn copy_from(&mut self, peer: &SharedStore, entries: &[Located]) -> anyhow::Result<()> {
+        let store = self.exec.store_mut().ok_or_else(|| anyhow::anyhow!("this engine has no block store"))?;
+        let copied = store.copy_from(peer, entries);
+        if copied.is_err() {
+            for l in entries {
+                store.forget(&l.hash);
+            }
+        }
+        copied
+    }
+
+    /// Indexes the first `keep` of `entries` (in prefix order, a hash's groups together) and
+    /// drops the rest from the store.
+    pub fn commit(&mut self, entries: &[(BlockHash, u32)], keep: usize) {
         let mut parent = None;
         let mut i = 0;
         while i < keep {
-            let h = entries[i].hash;
+            let h = entries[i].0;
             let mut mask = 0u64;
-            while i < keep && entries[i].hash == h {
-                mask |= 1 << entries[i].group;
+            while i < keep && entries[i].0 == h {
+                mask |= 1 << entries[i].1;
                 i += 1;
             }
             self.sched.import(h, mask, parent);
             parent = Some(h);
         }
-        for l in &entries[keep..] {
-            self.exec.store_forget(&l.hash);
+        if let Some(store) = self.exec.store_mut() {
+            for (h, _) in &entries[keep..] {
+                store.forget(h);
+            }
         }
     }
 
-    /// Puts blocks another engine exported into this engine's store, in prefix order; later
-    /// requests over that prefix load them as a store hit.
-    pub fn import(&mut self, blocks: Vec<ExportedBlock>) {
-        let mut parent = None;
-        let mut i = 0;
-        while i < blocks.len() {
-            let h = blocks[i].hash;
-            let mut mask = 0u64;
-            while i < blocks.len() && blocks[i].hash == h {
-                let b = &blocks[i];
-                mask |= 1 << b.group;
-                self.exec.store_write(b.hash, b.group, b.data.clone());
-                i += 1;
-            }
-            self.sched.import(h, mask, parent);
-            parent = Some(h);
+    /// Each hash of `hashes` with the groups the store index lists for it.
+    fn prefix_entries(&self, hashes: &[BlockHash]) -> Vec<(BlockHash, Vec<u32>)> {
+        let index = self.sched.store.lock().expect("store index lock");
+        hashes.iter().map(|h| (*h, (0..64u32).filter(|g| index.groups(h) & (1 << g) != 0).collect())).collect()
+    }
+
+    /// Submits the saves and evictions the scheduler holds, so the store holds every entry its
+    /// index lists.
+    fn flush_store(&mut self) -> anyhow::Result<()> {
+        match self.sched.schedule_store() {
+            Some(delta) => self.submit(delta),
+            None => Ok(()),
         }
+    }
+
+    fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()> {
+        self.stats.steps += 1;
+        self.stats.scheduled_tokens += delta.seqs.iter().map(|s| s.num_tokens as u64).sum::<u64>();
+        self.stats.prefill_tokens += delta.seqs.iter().filter(|s| s.num_tokens > 1).map(|s| s.num_tokens as u64).sum::<u64>();
+        self.inflight_rows.push_back(delta.seqs.iter().map(|s| s.num_tokens as usize).sum());
+        self.exec.submit(delta)
     }
 
     pub fn add_request(&mut self, req: Request) -> anyhow::Result<()> {
@@ -199,11 +217,7 @@ impl<E: Executor> Engine<E> {
             if delta.seqs.is_empty() && delta.loads.is_empty() && delta.saves.is_empty() && delta.evicts.is_empty() {
                 break;
             }
-            self.stats.steps += 1;
-            self.stats.scheduled_tokens += delta.seqs.iter().map(|s| s.num_tokens as u64).sum::<u64>();
-            self.stats.prefill_tokens += delta.seqs.iter().filter(|s| s.num_tokens > 1).map(|s| s.num_tokens as u64).sum::<u64>();
-            self.inflight_rows.push_back(delta.seqs.iter().map(|s| s.num_tokens as usize).sum());
-            self.exec.submit(delta)?;
+            self.submit(delta)?;
         }
         let t1 = Instant::now();
         if self.sched.num_inflight() == 0 {
@@ -225,4 +239,17 @@ impl<E: Executor> Engine<E> {
         self.stats.sched_time += (t1 - t0) + t2.elapsed();
         Ok(results)
     }
+}
+
+/// One item per entry of `entries`' groups, in order, up to the first hash with an entry
+/// `get` lacks or with no entries.
+fn take_prefix<T>(entries: &[(BlockHash, Vec<u32>)], get: impl Fn(&BlockHash, u32) -> Option<T>) -> Vec<T> {
+    let mut out = Vec::new();
+    for (h, groups) in entries {
+        match groups.iter().map(|&g| get(h, g)).collect::<Option<Vec<T>>>() {
+            Some(found) if !found.is_empty() => out.extend(found),
+            _ => break,
+        }
+    }
+    out
 }

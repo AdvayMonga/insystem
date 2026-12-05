@@ -45,7 +45,7 @@ impl Lcg {
 }
 
 pub fn run(a: BenchArgs) -> anyhow::Result<()> {
-    let mut eng = build_engine(&a.engine)?;
+    let mut eng = build_engine(&a.engine, false)?;
     let vocab = eng.exec.spec().vocab_size.min(150_000) as u64;
     let mut rng = Lcg(a.seed + 1);
     let lo = |n: usize| ((n as f64 * a.range_ratio).round() as usize).max(1).min(n);

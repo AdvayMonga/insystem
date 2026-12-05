@@ -1,31 +1,31 @@
 //! KV transfer between engines. A prefill engine (`--role prefill`) keeps each finished
 //! request's blocks in its store; a decode engine sent a request with `x-kv-source: URL` (a peer
 //! it lists with `--kv-peer`) first fetches the prompt's blocks it lacks from there into its own
-//! store, so the request is admitted as a store hit.
+//! store, so the request is admitted as a store hit. Two transports:
 //!
-//! A peer on the same machine whose store is shared memory (`/kv/info` `shared_store`: a
-//! `/dev/shm` file on the CPU, a CUDA IPC allocation on a GPU) is read in place: the decode
-//! engine locates the entries (`POST /kv/locate`), copies them out of its mapping of the store,
-//! and locates them again; entries whose slot generation changed meanwhile are dropped. A GPU
-//! engine copies a GPU peer's entries device to device into its own store. Other
-//! peers send the entries as bytes (`POST /kv/blocks`), one after another: hash (16 bytes),
-//! group (4), element count (4), then that many bf16 values, all little-endian.
+//! - store to store, when the peer is on this machine and its store is the same kind of memory
+//!   as this engine's (`/kv/info` `shared_store`): this engine locates the entries
+//!   (`POST /kv/locate`), copies them out of its mapping of the peer's store, and locates them
+//!   again; entries whose slot generation changed meanwhile are dropped.
+//! - bytes otherwise (`POST /kv/blocks`): one entry after another, hash (16 bytes), group (4),
+//!   element count (4), then that many bf16 values, all little-endian.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use insystem_core::{ExportedBlock, Located, MappedStore, SharedStore};
+use insystem_core::blockstore::still_in_place;
+use insystem_core::{ExportedBlock, Located, SharedStore, StoreKind};
 use insystem_kvkey::BlockHash;
-use serde_json::{json, Value};
-use tokio::sync::oneshot;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::engine_thread::Cmd;
-use crate::http::{err, App, Shared};
+use crate::engine_thread::{EngineHandle, KvInfo};
+use crate::http::{err, Shared};
 
 pub const SOURCE_HEADER: &str = "x-kv-source";
 
@@ -57,229 +57,180 @@ pub fn decode(mut bytes: &[u8]) -> Result<Vec<ExportedBlock>, String> {
     Ok(out)
 }
 
-/// `POST /kv/blocks {"hashes": [...]}`: the store's blocks for a prefix, up to the first hash
-/// it lacks.
-pub async fn kv_blocks(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
-    let hashes: Vec<BlockHash> = match serde_json::from_value(body.get("hashes").cloned().unwrap_or_default()) {
-        Ok(h) => h,
-        Err(e) => return err(StatusCode::BAD_REQUEST, format!("hashes: {e}")),
+#[derive(Deserialize)]
+pub struct Hashes {
+    hashes: Vec<BlockHash>,
+}
+
+/// `POST /kv/blocks {"hashes": [...]}`: the store's entries for a prefix, up to the first hash
+/// it lacks, as bytes.
+pub async fn kv_blocks(State(app): State<Shared>, Json(req): Json<Hashes>) -> Response {
+    match app.engine.export(req.hashes).await {
+        Ok(Ok(blocks)) => ([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], encode(&blocks)).into_response(),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(stopped) => stopped.into_response(),
+    }
+}
+
+/// `POST /kv/locate`'s answer: where the store holds a prefix's entries.
+#[derive(Serialize, Deserialize)]
+pub struct Locations {
+    /// The store's [`SharedStore::id`].
+    store: Option<u64>,
+    located: Vec<Located>,
+}
+
+/// `POST /kv/locate {"hashes": [...]}`: where the store holds each entry of a prefix, up to the
+/// first hash it lacks.
+pub async fn kv_locate(State(app): State<Shared>, Json(req): Json<Hashes>) -> Response {
+    let store = match app.engine.kv_info().await {
+        Ok(info) => info.shared_store.map(|s| s.id),
+        Err(stopped) => return stopped.into_response(),
     };
-    let (reply, rx) = oneshot::channel();
-    if app.tx.send(Cmd::Export { hashes, reply }).is_err() {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
-    }
-    match rx.await {
-        Ok(blocks) => ([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], encode(&blocks)).into_response(),
-        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
+    match app.engine.locate(req.hashes).await {
+        Ok(Ok(located)) => Json(Locations { store, located }).into_response(),
+        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        Err(stopped) => stopped.into_response(),
     }
 }
 
-/// `POST /kv/locate {"hashes": [...]}`: where the shared store holds each entry of a prefix, up
-/// to the first hash it lacks.
-pub async fn kv_locate(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
-    let hashes: Vec<BlockHash> = match serde_json::from_value(body.get("hashes").cloned().unwrap_or_default()) {
-        Ok(h) => h,
-        Err(e) => return err(StatusCode::BAD_REQUEST, format!("hashes: {e}")),
-    };
-    let (reply, rx) = oneshot::channel();
-    if app.tx.send(Cmd::Locate { hashes, reply }).is_err() {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
-    }
-    match rx.await {
-        Ok(found) => Json(json!({"located": found})).into_response(),
-        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped"),
-    }
+/// What a decode engine fetches KV with.
+pub struct Transfer {
+    /// The peers requests may name, base URLs.
+    allowed: Vec<String>,
+    client: reqwest::Client,
+    /// This engine's KV layout; a peer must have the same.
+    fingerprint: String,
+    /// The kind of this engine's store, when other processes can map it.
+    store_kind: Option<StoreKind>,
+    /// Each peer's store, when this engine copies from it store to store; `None` when it takes
+    /// bytes.
+    peers: Mutex<HashMap<String, Option<SharedStore>>>,
 }
 
-/// Maps a peer's shared store of a kind other than `shm` (a CUDA IPC allocation).
-pub type OpenStore = Arc<dyn Fn(&SharedStore) -> anyhow::Result<Arc<dyn MappedStore>> + Send + Sync>;
-
-/// What this engine knows of a peer: its shared store, mapped, when it can read it in place.
-pub struct Peer {
-    shared: Option<(SharedStore, Arc<dyn MappedStore>)>,
-}
-
-/// A `/dev/shm` store, mapped through `/proc/<pid>/fd`.
-struct ShmStore(memmap2::Mmap);
-
-impl MappedStore for ShmStore {
-    fn read(&self, spans: &[(usize, usize)]) -> anyhow::Result<Vec<Vec<u16>>> {
-        spans
-            .iter()
-            .map(|&(off, len)| {
-                let b = self.0.get(off..off + 2 * len).ok_or_else(|| anyhow::anyhow!("span {off}+{len} past the store's end"))?;
-                Ok(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
-            })
-            .collect()
+impl Transfer {
+    pub fn new(allowed: &[String], own: &KvInfo) -> anyhow::Result<Self> {
+        Ok(Self {
+            allowed: allowed.iter().map(|p| p.trim_end_matches('/').to_string()).collect(),
+            client: reqwest::Client::builder().no_proxy().connect_timeout(std::time::Duration::from_secs(2)).build()?,
+            fingerprint: own.fingerprint.clone(),
+            store_kind: own.shared_store.as_ref().map(|s| s.kind),
+            peers: Mutex::new(HashMap::new()),
+        })
     }
-}
 
-/// The peer at `source`, from cache or from its `/kv/info`; `Err` when its KV layout differs
-/// from this engine's.
-async fn peer(app: &App, source: &str) -> Result<Arc<Peer>, String> {
-    if let Some(p) = app.peers.lock().expect("peers lock").get(source) {
-        return Ok(p.clone());
-    }
-    let body = app.client.get(format!("{source}/kv/info")).send().await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
-    let info: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-    if info["fingerprint"].as_str() != Some(app.kv_fingerprint.as_str()) {
-        return Err(format!("its KV layout {} differs from this engine's {}", info["fingerprint"], app.kv_fingerprint));
-    }
-    let shared = match serde_json::from_value::<Option<SharedStore>>(info["shared_store"].clone()) {
-        Ok(Some(d)) if !d.machine.is_empty() && d.machine == insystem_core::pool::machine_id() => {
-            let mapped: anyhow::Result<Arc<dyn MappedStore>> = match d.kind.as_str() {
-                "shm" => std::fs::File::open(&d.handle).map_err(anyhow::Error::from).and_then(|f| Ok(Arc::new(ShmStore(unsafe { memmap2::Mmap::map(&f) }?)) as Arc<dyn MappedStore>)),
-                _ => match &app.open_store {
-                    Some(open) => open(&d),
-                    None => Err(anyhow::anyhow!("this engine cannot map a {} store", d.kind)),
-                },
-            };
-            match mapped {
-                Ok(m) => Some((d, m)),
-                Err(e) => {
-                    crate::log::warn("peer store not mapped; fetching bytes", json!({"source": source, "error": e.to_string()}));
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-    let p = Arc::new(Peer { shared });
-    app.peers.lock().expect("peers lock").insert(source.to_string(), p.clone());
-    Ok(p)
-}
-
-async fn locate(app: &App, source: &str, hashes: &[BlockHash]) -> Result<Vec<Located>, String> {
-    let r = app.client.post(format!("{source}/kv/locate")).header("content-type", "application/json").body(json!({"hashes": hashes}).to_string()).send().await.map_err(|e| e.to_string())?;
-    if !r.status().is_success() {
-        return Err(format!("{source}/kv/locate: {}", r.status()));
-    }
-    let v: Value = serde_json::from_slice(&r.bytes().await.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    serde_json::from_value(v["located"].clone()).map_err(|e| e.to_string())
-}
-
-/// Reads the entries of `hashes` from a peer's mapped store, keeping the leading hashes whose
-/// every entry was still in place after the copy.
-/// The number of leading entries of `before` (in prefix order) whose whole hash was still in
-/// place when `after` was located.
-fn still_in_place(before: &[Located], after: &[Located]) -> usize {
-    let after: std::collections::HashSet<(u128, u32, u32, u64)> = after.iter().map(|l| (l.hash.0, l.group, l.slot, l.generation)).collect();
-    let mut i = 0;
-    while i < before.len() {
-        let h = before[i].hash;
-        let j = before[i..].iter().position(|l| l.hash != h).map_or(before.len(), |k| i + k);
-        if !before[i..j].iter().all(|l| after.contains(&(l.hash.0, l.group, l.slot, l.generation))) {
-            break;
-        }
-        i = j;
-    }
-    i
-}
-
-/// Copies the entries of `hashes` from a peer's mapped device store into this engine's device
-/// store, then indexes those still in place after the copy. Returns the blocks kept, or `None`
-/// when this engine's store cannot take a device copy.
-async fn copy_shared(app: &App, source: &str, store: &SharedStore, src: u64, hashes: &[BlockHash]) -> Result<Option<usize>, String> {
-    let before = locate(app, source, hashes).await?;
-    let (reply, rx) = oneshot::channel();
-    app.tx.send(Cmd::CopyFrom { src, slot_bytes: store.slot_bytes, entries: before.clone(), reply }).map_err(|_| "engine stopped".to_string())?;
-    if !rx.await.map_err(|_| "engine stopped".to_string())?.map_err(|e| e.to_string())? {
-        return Ok(None);
-    }
-    let keep = match locate(app, source, hashes).await {
-        Ok(after) => still_in_place(&before, &after),
-        Err(_) => 0,
-    };
-    let blocks = before[..keep].iter().map(|l| l.hash).collect::<std::collections::HashSet<_>>().len();
-    let _ = app.tx.send(Cmd::Commit { entries: before, keep });
-    Ok(Some(blocks))
-}
-
-async fn read_shared(app: &App, source: &str, store: &SharedStore, mapped: Arc<dyn MappedStore>, hashes: &[BlockHash]) -> Result<Vec<ExportedBlock>, String> {
-    let before = locate(app, source, hashes).await?;
-    let spans: Vec<(usize, usize)> = before
-        .iter()
-        .map(|l| store.entry_len.get(l.group as usize).map(|&n| (l.slot as usize * store.slot_bytes, n)).ok_or_else(|| format!("group {} unknown to the peer's store", l.group)))
-        .collect::<Result<_, _>>()?;
-    let data = tokio::task::spawn_blocking(move || mapped.read(&spans)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-    let keep = still_in_place(&before, &locate(app, source, hashes).await?);
-    Ok(before[..keep].iter().zip(data).map(|(l, d)| ExportedBlock { hash: l.hash, group: l.group, data: d }).collect())
-}
-
-async fn read_bytes(app: &App, source: &str, hashes: &[BlockHash]) -> Result<Vec<ExportedBlock>, String> {
-    let url = format!("{source}/kv/blocks");
-    let r = app.client.post(&url).header("content-type", "application/json").body(json!({"hashes": hashes}).to_string()).send().await.map_err(|e| e.to_string())?;
-    if !r.status().is_success() {
-        return Err(format!("{url}: {}", r.status()));
-    }
-    decode(&r.bytes().await.map_err(|e| e.to_string())?)
-}
-
-/// Fetches the blocks of `prompt` this engine lacks from the peer a request names in
-/// `x-kv-source`, into the block store. Any failure leaves the prompt to be computed here.
-pub async fn fetch_prefix(app: &App, headers: &HeaderMap, prompt: &[u32], salt: Option<&str>) {
-    let Some(source) = headers.get(SOURCE_HEADER).and_then(|v| v.to_str().ok()).map(|s| s.trim_end_matches('/')) else { return };
-    if !app.kv_peers.iter().any(|p| p == source) {
-        crate::log::warn("kv source is not a --kv-peer; computing the prompt", json!({"source": source}));
-        return;
-    }
-    let t0 = Instant::now();
-    let p = match peer(app, source).await {
-        Ok(p) => p,
-        Err(e) => {
-            crate::log::warn("kv peer unusable; computing the prompt", json!({"source": source, "error": e}));
+    /// Fetches the blocks of `prompt` this engine lacks from the peer a request names in
+    /// `x-kv-source`, into the block store. Any failure leaves the prompt to be computed here.
+    pub async fn fetch_prefix(&self, engine: &EngineHandle, headers: &HeaderMap, prompt: &[u32], salt: Option<&str>) {
+        let Some(source) = headers.get(SOURCE_HEADER).and_then(|v| v.to_str().ok()).map(|s| s.trim_end_matches('/')) else { return };
+        if !self.allowed.iter().any(|p| p == source) {
+            crate::log::warn("kv source is not a --kv-peer; computing the prompt", json!({"source": source}));
             return;
         }
-    };
-    let (reply, rx) = oneshot::channel();
-    if app.tx.send(Cmd::Held { prompt: prompt.to_vec(), salt: salt.map(String::from), reply }).is_err() {
-        return;
-    }
-    let Ok((hashes, held)) = rx.await else { return };
-    if held == hashes.len() {
-        return;
-    }
-    let want = &hashes[held..];
-    if let Some((store, mapped)) = &p.shared {
-        if let Some(src) = mapped.device_ptr() {
-            match copy_shared(app, source, store, src, want).await {
-                Ok(Some(n)) => {
-                    crate::log::info("kv fetched", json!({"source": source, "path": "device", "blocks": n, "wanted": want.len(), "ms": t0.elapsed().as_millis() as u64}));
-                    return;
-                }
-                Ok(None) => {}
-                Err(e) => crate::log::warn("device kv copy failed; reading the store", json!({"source": source, "error": e})),
-            }
-        }
-    }
-    let (path, got) = match &p.shared {
-        Some((store, mapped)) => match read_shared(app, source, store, mapped.clone(), want).await {
-            Ok(b) => ("shared", Ok(b)),
+        let t0 = Instant::now();
+        let peer_store = match self.peer(source).await {
+            Ok(p) => p,
             Err(e) => {
-                // The peer may have restarted with a new store: map it afresh next time.
-                app.peers.lock().expect("peers lock").remove(source);
-                crate::log::warn("shared kv read failed; fetching bytes", json!({"source": source, "error": e}));
-                ("bytes", read_bytes(app, source, want).await)
+                crate::log::warn("kv peer unusable; computing the prompt", json!({"source": source, "error": e}));
+                return;
             }
-        },
-        None => ("bytes", read_bytes(app, source, want).await),
-    };
-    match got {
-        Ok(blocks) => {
-            let n = blocks.iter().map(|b| b.hash).collect::<std::collections::HashSet<_>>().len();
-            let bytes: usize = blocks.iter().map(|b| 2 * b.data.len()).sum();
-            crate::log::info("kv fetched", json!({"source": source, "path": path, "blocks": n, "wanted": want.len(), "bytes": bytes, "ms": t0.elapsed().as_millis() as u64}));
-            let _ = app.tx.send(Cmd::Import(blocks));
+        };
+        let Ok((hashes, held)) = engine.held(prompt.to_vec(), salt.map(String::from)).await else { return };
+        let want = &hashes[held..];
+        if want.is_empty() {
+            return;
         }
-        Err(e) => {
-            app.peers.lock().expect("peers lock").remove(source);
-            crate::log::warn("kv fetch failed; computing the prompt", json!({"source": source, "error": e}));
+        let log = |path: &str, blocks: usize| crate::log::info("kv fetched", json!({"source": source, "path": path, "blocks": blocks, "wanted": want.len(), "ms": t0.elapsed().as_millis() as u64}));
+        if let Some(store) = peer_store {
+            match self.copy(engine, source, store, want).await {
+                Ok(n) => return log("store", n),
+                Err(e) => {
+                    // The peer may have restarted with a new store: describe it afresh next time.
+                    self.forget(source);
+                    crate::log::warn("store to store kv copy failed; fetching bytes", json!({"source": source, "error": e}));
+                }
+            }
         }
+        match self.bytes(source, want).await {
+            Ok(blocks) => {
+                let n = blocks.iter().map(|b| b.hash).collect::<HashSet<_>>().len();
+                match engine.import(blocks).await {
+                    Ok(Ok(())) => log("bytes", n),
+                    Ok(Err(e)) => crate::log::warn("kv import failed; computing the prompt", json!({"source": source, "error": format!("{e:#}")})),
+                    Err(_) => {}
+                }
+            }
+            Err(e) => {
+                self.forget(source);
+                crate::log::warn("kv fetch failed; computing the prompt", json!({"source": source, "error": e}));
+            }
+        }
+    }
+
+    /// The peer's store when this engine copies from it store to store, from cache or from its
+    /// `/kv/info`; `Err` when its KV layout differs from this engine's.
+    async fn peer(&self, source: &str) -> Result<Option<SharedStore>, String> {
+        if let Some(p) = self.peers.lock().expect("peers lock").get(source) {
+            return Ok(p.clone());
+        }
+        let info: KvInfo = self.get_json(&format!("{source}/kv/info"), None).await?;
+        if info.fingerprint != self.fingerprint {
+            return Err(format!("its KV layout {} differs from this engine's {}", info.fingerprint, self.fingerprint));
+        }
+        let machine = insystem_core::blockstore::machine_id();
+        let store = info.shared_store.filter(|s| !machine.is_empty() && s.machine == machine && Some(s.kind) == self.store_kind);
+        self.peers.lock().expect("peers lock").insert(source.to_string(), store.clone());
+        Ok(store)
+    }
+
+    fn forget(&self, source: &str) {
+        self.peers.lock().expect("peers lock").remove(source);
+    }
+
+    /// Copies the prefix `hashes` from the peer's store into this engine's and indexes the
+    /// entries still in place after the copy. Returns the blocks kept.
+    async fn copy(&self, engine: &EngineHandle, source: &str, store: SharedStore, hashes: &[BlockHash]) -> Result<usize, String> {
+        let before = self.locate(source, &store, hashes).await?;
+        engine.copy_from(store.clone(), before.clone()).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+        let keep = match self.locate(source, &store, hashes).await {
+            Ok(after) => still_in_place(&before, &after),
+            Err(_) => 0,
+        };
+        let entries: Vec<(BlockHash, u32)> = before.iter().map(|l| (l.hash, l.group)).collect();
+        engine.commit(entries, keep).await.map_err(|e| e.to_string())?;
+        Ok(before[..keep].iter().map(|l| l.hash).collect::<HashSet<_>>().len())
+    }
+
+    async fn locate(&self, source: &str, store: &SharedStore, hashes: &[BlockHash]) -> Result<Vec<Located>, String> {
+        let r: Locations = self.get_json(&format!("{source}/kv/locate"), Some(json!({"hashes": hashes}))).await?;
+        if r.store != Some(store.id) {
+            return Err("the peer's store changed".into());
+        }
+        Ok(r.located)
+    }
+
+    async fn bytes(&self, source: &str, hashes: &[BlockHash]) -> Result<Vec<ExportedBlock>, String> {
+        let url = format!("{source}/kv/blocks");
+        let r = self.client.post(&url).header("content-type", "application/json").body(json!({"hashes": hashes}).to_string()).send().await.map_err(|e| e.to_string())?;
+        if !r.status().is_success() {
+            return Err(format!("{url}: {}", r.status()));
+        }
+        decode(&r.bytes().await.map_err(|e| e.to_string())?)
+    }
+
+    /// GETs `url`, or POSTs `body` to it, and parses the JSON answer.
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str, body: Option<serde_json::Value>) -> Result<T, String> {
+        let req = match body {
+            Some(b) => self.client.post(url).header("content-type", "application/json").body(b.to_string()),
+            None => self.client.get(url),
+        };
+        let r = req.send().await.map_err(|e| e.to_string())?;
+        if !r.status().is_success() {
+            return Err(format!("{url}: {}", r.status()));
+        }
+        serde_json::from_slice(&r.bytes().await.map_err(|e| e.to_string())?).map_err(|e| format!("{url}: {e}"))
     }
 }
-
-/// Peers by URL.
-pub type Peers = std::sync::Mutex<HashMap<String, Arc<Peer>>>;
 
 #[cfg(test)]
 mod tests {

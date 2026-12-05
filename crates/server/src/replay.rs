@@ -161,6 +161,15 @@ impl Executor for SimExecutor {
     fn wait(&mut self) -> anyhow::Result<StepResult> {
         self.results.pop_front().ok_or_else(|| anyhow::anyhow!("wait with no step submitted"))
     }
+
+    /// The simulator keeps no KV bytes.
+    fn store(&self) -> Option<&dyn insystem_core::BlockStore> {
+        None
+    }
+
+    fn store_mut(&mut self) -> Option<&mut dyn insystem_core::BlockStore> {
+        None
+    }
 }
 
 #[derive(Deserialize)]

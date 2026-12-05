@@ -1,20 +1,31 @@
-//! The index of a block store kept in fixed slots of memory another process can map (a prefill
-//! engine's store, read in place by decode engines on the same machine).
+//! An executor's block store: the tier behind the KV cache, one entry per (block hash, KV
+//! group). Entries sit in fixed slots of memory other processes on this machine can map, so a
+//! decode engine copies a prefill engine's entries store to store.
 //!
-//! Each (block hash, KV group) entry has a slot. A slot's generation changes whenever it is
-//! written or freed, so a reader that copied a slot can tell, by locating it again, whether the
-//! copy is the entry it located.
+//! A slot's generation changes whenever it is written or freed, so a reader that copied a slot
+//! can tell, by locating it again, whether the copy is the entry it located.
 
 use std::collections::HashMap;
 
 use insystem_kvkey::BlockHash;
 use serde::{Deserialize, Serialize};
 
+/// The memory a store lives in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreKind {
+    /// A shared-memory file; the handle is its path.
+    Shm,
+    /// CUDA device memory; the handle is its IPC handle, hex.
+    Cuda,
+}
+
 /// A store another process on this machine can map, as its owner describes it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SharedStore {
-    /// `shm`: `handle` is a file path; `cuda`: `handle` is a CUDA IPC handle, hex.
-    pub kind: String,
+    pub kind: StoreKind,
+    /// Distinct for every store ever created on the machine.
+    pub id: u64,
     /// The machine's boot id: readers elsewhere cannot map the store.
     pub machine: String,
     pub handle: String,
@@ -26,7 +37,7 @@ pub struct SharedStore {
 }
 
 /// An entry's slot in a shared store and the slot's generation when located.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Located {
     pub hash: BlockHash,
     pub group: u32,
@@ -34,20 +45,52 @@ pub struct Located {
     pub generation: u64,
 }
 
-/// A peer's shared store mapped into this process.
-pub trait MappedStore: Send + Sync {
-    /// For each `(offset, len)`, `len` bf16 values from byte `offset`.
-    fn read(&self, spans: &[(usize, usize)]) -> anyhow::Result<Vec<Vec<u16>>>;
+/// An executor's block store.
+pub trait BlockStore {
+    /// How another process on this machine maps this store; `None` when it cannot.
+    fn describe(&self) -> Option<SharedStore>;
 
-    /// The store's address in this process's GPU memory, when it is device memory.
-    fn device_ptr(&self) -> Option<u64> {
-        None
-    }
+    /// Where the entry is, once every write queued before this call has landed.
+    fn locate(&self, hash: &BlockHash, group: u32) -> Option<Located>;
+
+    /// The entry's bf16 values.
+    fn read(&self, hash: &BlockHash, group: u32) -> Option<Vec<u16>>;
+
+    fn write(&mut self, hash: BlockHash, group: u32, data: &[u16]) -> anyhow::Result<()>;
+
+    /// Copies `entries` out of `peer`, a store on this machine, into this one, and waits for
+    /// the copy.
+    fn copy_from(&mut self, peer: &SharedStore, entries: &[Located]) -> anyhow::Result<()>;
+
+    /// Drops every group's entry of `hash`.
+    fn forget(&mut self, hash: &BlockHash);
 }
 
 /// This machine's boot id, or an empty string where there is none.
 pub fn machine_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+/// A fresh store id: the process id and the time.
+pub fn new_store_id() -> u64 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+    t ^ ((std::process::id() as u64) << 40)
+}
+
+/// The leading entries of `before` (in prefix order, a hash's groups together) whose every
+/// entry of that hash is unchanged in `after`, a later locate of the same prefix.
+pub fn still_in_place(before: &[Located], after: &[Located]) -> usize {
+    let after: std::collections::HashSet<&Located> = after.iter().collect();
+    let mut i = 0;
+    while i < before.len() {
+        let h = before[i].hash;
+        let j = before[i..].iter().position(|l| l.hash != h).map_or(before.len(), |k| i + k);
+        if !before[i..j].iter().all(|l| after.contains(l)) {
+            break;
+        }
+        i = j;
+    }
+    i
 }
 
 pub struct SlotPool {
