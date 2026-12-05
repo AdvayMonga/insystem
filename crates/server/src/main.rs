@@ -15,7 +15,6 @@ mod reply;
 mod router;
 mod tenants;
 mod text;
-mod trace;
 
 use std::path::PathBuf;
 
@@ -33,10 +32,6 @@ struct Cli {
     /// Log one JSON object per line.
     #[arg(long, global = true)]
     log_json: bool,
-    /// Export a trace span per request to this OpenTelemetry collector (OTLP/HTTP, e.g.
-    /// `http://otel-collector:4318`); serve and router.
-    #[arg(long, global = true)]
-    otlp_endpoint: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -244,13 +239,6 @@ fn main() -> anyhow::Result<()> {
     }));
     let cli = Cli::parse_from(config::expand(std::env::args_os().collect())?);
     log::set_json(cli.log_json);
-    if let Some(e) = &cli.otlp_endpoint {
-        match &cli.cmd {
-            Cmd::Serve { .. } => trace::init(e, "insystem-engine")?,
-            Cmd::Router(_) => trace::init(e, "insystem-router")?,
-            _ => {}
-        }
-    }
     match cli.cmd {
         Cmd::Serve { engine, addr } => http::serve(engine, addr),
         Cmd::ChatPrompt { model, request } => {

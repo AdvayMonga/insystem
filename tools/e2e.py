@@ -9,7 +9,6 @@ in them is there because the grammar put it there.
 """
 
 import argparse
-import http.server
 import json
 import os
 import shutil
@@ -320,48 +319,6 @@ def overload(engine, router):
     check("timeouts counted", 'insystem_requests_finished_total{reason="timeout"} 2' in str(m), str(m)[:300])
 
 
-SPANS = []
-
-
-class Collector(http.server.BaseHTTPRequestHandler):
-    """An OpenTelemetry collector that keeps the spans posted to it."""
-
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-        for rs in body["resourceSpans"]:
-            service = next(a["value"]["stringValue"] for a in rs["resource"]["attributes"] if a["key"] == "service.name")
-            for ss in rs["scopeSpans"]:
-                SPANS.extend({**sp, "service": service} for sp in ss["spans"])
-        self.send_response(200)
-        self.end_headers()
-
-    def log_message(self, *a):
-        pass
-
-
-def traces(router):
-    """A request through the router joins the caller's trace: the router's span is the caller's
-    child and the engine's span the router's."""
-    trace, parent = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
-    call(router + "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 3, "ignore_eos": True},
-         headers={"traceparent": f"00-{trace}-{parent}-01"})
-    for _ in range(50):
-        mine = [sp for sp in SPANS if sp["traceId"] == trace]
-        if len(mine) >= 2:
-            break
-        time.sleep(0.1)
-    by = {sp["service"]: sp for sp in mine}
-    r, e = by.get("insystem-router", {}), by.get("insystem-engine", {})
-    attrs = {a["key"]: a["value"] for a in e.get("attributes", [])}
-    ok = r.get("parentSpanId") == parent and e.get("parentSpanId") == r.get("spanId") and attrs.get("gen_ai.usage.output_tokens") == {"intValue": "3"} \
-        and any(ev["name"] == "first_token" for ev in e.get("events", []))
-    check("trace spans", ok, mine)
-    n = len(SPANS)
-    call(router + "/v1/completions", {"prompt": "x", "max_tokens": 1}, headers={"traceparent": f"00-{trace}-{parent}-00"})
-    time.sleep(1.5)
-    check("unsampled traces are not exported", len(SPANS) == n, SPANS[n:])
-
-
 KEYS = """
 [tenants.ops]
 keys = ["sk-ops-000001"]
@@ -410,11 +367,8 @@ def main():
     ep, rp, sp, srp, tp = free_port(), free_port(), free_port(), free_port(), free_port()
     engine, router = f"http://127.0.0.1:{ep}", f"http://127.0.0.1:{rp}"
     log = open(os.path.join(work, "engine.log"), "w")
-    collector = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Collector)
-    threading.Thread(target=collector.serve_forever, daemon=True).start()
-    otlp = ["--otlp-endpoint", f"http://127.0.0.1:{collector.server_address[1]}"]
-    eng = subprocess.Popen([a.bin, "serve", "--model", model, "--addr", f"127.0.0.1:{ep}", "--max-model-len", "2048", "--kv-cache-gb", "0.5", *otlp], stdout=log, stderr=log)
-    rtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{rp}", "--engine", engine, *otlp], stdout=log, stderr=log)
+    eng = subprocess.Popen([a.bin, "serve", "--model", model, "--addr", f"127.0.0.1:{ep}", "--max-model-len", "2048", "--kv-cache-gb", "0.5"], stdout=log, stderr=log)
+    rtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{rp}", "--engine", engine], stdout=log, stderr=log)
     small, small_router = f"http://127.0.0.1:{sp}", f"http://127.0.0.1:{srp}"
     sml = subprocess.Popen([a.bin, "serve", "--model", model, "--addr", f"127.0.0.1:{sp}", "--max-model-len", "8192", "--kv-cache-gb", "0.5",
                             "--max-num-seqs", "1", "--max-queued-requests", "0", "--request-timeout-s", "1"], stdout=log, stderr=log)
@@ -432,7 +386,6 @@ def main():
             except OSError:
                 time.sleep(0.1)
         run_checks(engine, router)
-        traces(router)
         drain(engine, eng)
         wait_ready(small, sml)
         overload(small, small_router)

@@ -147,13 +147,6 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let Ok(body) = axum::body::to_bytes(body, 64 << 20).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response() };
     let session = session_of(&parts.headers);
-    let mut span = crate::trace::Span::start("insystem.route", &parts.headers);
-    if let Some(s) = &mut span {
-        s.set("http.route", parts.uri.path());
-        if let Some(v) = &session {
-            s.set("insystem.session", v.as_str());
-        }
-    }
     let path = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
     let mut skip = None;
     let mut overloaded = false;
@@ -164,14 +157,9 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
         let url = format!("{}{path}", s.0.lock().expect("router table lock").engines[e].url);
         let mut rb = s.1.request(parts.method.clone(), &url).body(Bytes::clone(&body));
         for (k, v) in &parts.headers {
-            if k != "host" && k != "content-length" && (span.is_none() || k != "traceparent") {
+            if k != "host" && k != "content-length" {
                 rb = rb.header(k, v);
             }
-        }
-        if let Some(s) = &mut span {
-            rb = rb.header("traceparent", s.traceparent());
-            s.set("insystem.engine", url.as_str());
-            s.set("insystem.attempts", attempt + 1);
         }
         match rb.send().await {
             // A draining or overloaded engine answers 503: try another.
@@ -192,12 +180,9 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                         out = out.header(k, v);
                     }
                 }
-                if let Some(s) = &mut span {
-                    s.set("http.response.status_code", resp.status().as_u16());
-                }
-                // The slot and the span live as long as the response stream.
+                // The slot lives as long as the response stream.
                 let stream = resp.bytes_stream().map(move |c| {
-                    let _ = (&slot, &span);
+                    let _ = &slot;
                     c
                 });
                 return out.body(Body::from_stream(stream)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());

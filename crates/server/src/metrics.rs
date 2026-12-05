@@ -9,10 +9,7 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use axum::http::HeaderMap;
-
 use crate::tenants::Grant;
-use crate::trace::Span;
 
 /// Upper bounds in seconds; latencies from a millisecond to minutes.
 const LATENCY: &[f64] = &[0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0];
@@ -135,24 +132,6 @@ impl Metrics {
     }
 }
 
-/// Who a request is from: the session it names, its tenant's grant, and its trace span.
-pub struct Origin {
-    pub session: Option<String>,
-    pub grant: Option<Arc<Grant>>,
-    pub span: Option<Span>,
-}
-
-impl Origin {
-    pub fn of(headers: &HeaderMap, grant: Option<Arc<Grant>>) -> Self {
-        Self { session: crate::router::session_of(headers), grant, span: Span::start("insystem.request", headers) }
-    }
-
-    /// The scheduling priority of the request's tenant.
-    pub fn priority(&self) -> i32 {
-        self.grant.as_ref().map_or(0, |g| g.0.priority)
-    }
-}
-
 /// One request's timing: fed each output as it arrives, recorded and logged when it ends. A
 /// request dropped before its end (its client went away) is recorded as `abort`.
 pub struct Tracker {
@@ -167,20 +146,18 @@ pub struct Tracker {
     out: usize,
     done: bool,
     grant: Option<Arc<Grant>>,
-    span: Option<Span>,
 }
 
 impl Tracker {
-    /// A request of `prompt` tokens; its tokens are charged to its tenant, whose grant it holds
-    /// until it is dropped, and its span ends when it finishes.
-    pub fn new(m: Arc<Metrics>, id: String, prompt: usize, origin: Origin) -> Self {
-        let Origin { session, grant, span } = origin;
+    /// A request of `prompt` tokens; its tokens are charged to the tenant of `grant`, which it
+    /// holds until it is dropped.
+    pub fn new(m: Arc<Metrics>, id: String, session: Option<String>, prompt: usize, grant: Option<Arc<Grant>>) -> Self {
         let now = Instant::now();
         m.1.fetch_add(1, Ordering::Relaxed);
         if let Some(g) = &grant {
             g.charge(prompt);
         }
-        Self { m, id, session, start: now, first: None, last: now, prompt, cached: 0, out: 0, done: false, grant, span }
+        Self { m, id, session, start: now, first: None, last: now, prompt, cached: 0, out: 0, done: false, grant }
     }
 
     /// `n` new tokens arrived, `cached` prompt tokens reported with them.
@@ -195,9 +172,6 @@ impl Tracker {
             let t = (now - self.start).as_secs_f64();
             self.first = Some(t);
             m.ttft.observe(t);
-            if let Some(s) = &mut self.span {
-                s.event("first_token");
-            }
         } else {
             // Tokens arriving together (accepted drafts) share the gap.
             let gap = (now - self.last).as_secs_f64() / n as f64;
@@ -232,25 +206,6 @@ impl Tracker {
             }
         }
         self.m.1.fetch_sub(1, Ordering::Relaxed);
-        if let Some(mut s) = self.span.take() {
-            s.set("insystem.request_id", self.id.as_str());
-            if let Some(v) = &self.session {
-                s.set("insystem.session", v.as_str());
-            }
-            if let Some(g) = &self.grant {
-                s.set("insystem.tenant", g.0.name.as_str());
-            }
-            s.set("gen_ai.usage.input_tokens", self.prompt);
-            s.set("gen_ai.usage.output_tokens", self.out);
-            s.set("insystem.cached_tokens", self.cached);
-            s.set("insystem.finish_reason", reason);
-            if let Some(t) = self.first {
-                s.set("insystem.ttft_s", t);
-            }
-            if reason == "timeout" {
-                s.fail("request timed out");
-            }
-        }
         crate::log::info(
             "request",
             json!({"id": self.id, "session": self.session, "tenant": self.grant.as_ref().map(|g| &g.0.name), "finish": reason, "prompt_tokens": self.prompt, "cached_tokens": self.cached,
