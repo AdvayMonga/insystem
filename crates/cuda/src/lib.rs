@@ -210,7 +210,8 @@ impl CudaExecutor {
         let ctx = CudaContext::new(0).context("CUDA device 0")?;
         // One stream orders every copy and launch, so slices need no events of their own.
         unsafe { ctx.disable_event_tracking() };
-        let stream = ctx.default_stream();
+        // Its own stream: the legacy default stream cannot be captured into a graph.
+        let stream = ctx.new_stream()?;
         let (free_at_start, _) = ctx.mem_get_info()?;
         let pkg = KernelPackage::load(&ctx, &cfg.kernels)?;
         let gemm = Gemm::new(Arc::clone(&stream))?;
