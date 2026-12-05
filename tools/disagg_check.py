@@ -72,6 +72,9 @@ def main():
             same = got["choices"][0]["message"] == want["choices"][0]["message"]
             cached = got["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
             print(f"{'ok  ' if same else 'FAIL'} prompt {i}: {got['usage']['prompt_tokens']} tokens, {cached} from the prefill engine, {time.time() - t0:.2f}s")
+            if not same:
+                print("  prefill engine:", json.dumps(want["choices"][0]["message"].get("content")))
+                print("  router:        ", json.dumps(got["choices"][0]["message"].get("content")))
             failed += not same
         out.flush()
         fetched = [l.strip() for l in open(log) if l.startswith("kv fetched")]
