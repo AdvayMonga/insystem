@@ -38,6 +38,11 @@ pub struct Located {
 pub trait MappedStore: Send + Sync {
     /// For each `(offset, len)`, `len` bf16 values from byte `offset`.
     fn read(&self, spans: &[(usize, usize)]) -> anyhow::Result<Vec<Vec<u16>>>;
+
+    /// The store's address in this process's GPU memory, when it is device memory.
+    fn device_ptr(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// This machine's boot id, or an empty string where there is none.

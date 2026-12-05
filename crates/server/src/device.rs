@@ -102,6 +102,21 @@ impl Executor for Device {
         }
     }
 
+    fn store_copy_from(&mut self, src: u64, slot_bytes: usize, entries: &[insystem_core::Located]) -> anyhow::Result<bool> {
+        match self {
+            Device::Cuda(e) => e.store_copy_from(src, slot_bytes, entries),
+            _ => Ok(false),
+        }
+    }
+
+    fn store_forget(&mut self, hash: &BlockHash) {
+        match self {
+            Device::Cpu(e) => e.store_forget(hash),
+            Device::CpuTp(e) => e.store_forget(hash),
+            Device::Cuda(e) => e.store_forget(hash),
+        }
+    }
+
     fn store_locate(&self, hash: &BlockHash, group: u32) -> Option<insystem_core::Located> {
         match self {
             Device::Cpu(e) => e.store_locate(hash, group),

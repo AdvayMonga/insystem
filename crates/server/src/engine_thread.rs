@@ -27,6 +27,11 @@ pub enum Cmd {
     Export { hashes: Vec<BlockHash>, reply: oneshot::Sender<Vec<ExportedBlock>> },
     /// Blocks another engine exported, into the block store.
     Import(Vec<ExportedBlock>),
+    /// Copies a mapped peer store's entries into the block store unindexed; replies whether
+    /// this store can.
+    CopyFrom { src: u64, slot_bytes: usize, entries: Vec<insystem_core::Located>, reply: oneshot::Sender<anyhow::Result<bool>> },
+    /// Indexes the first `keep` copied entries and drops the rest.
+    Commit { entries: Vec<insystem_core::Located>, keep: usize },
     /// Where the shared store holds these hashes' entries, up to the first it lacks.
     Locate { hashes: Vec<BlockHash>, reply: oneshot::Sender<Vec<insystem_core::Located>> },
 }
@@ -189,6 +194,10 @@ fn serve(mut engine: Engine<Device>, adapt: Option<Duration>, rx: mpsc::Receiver
                 let _ = reply.send(engine.export(&hashes));
             }
             Cmd::Import(blocks) => engine.import(blocks),
+            Cmd::CopyFrom { src, slot_bytes, entries, reply } => {
+                let _ = reply.send(insystem_core::Executor::store_copy_from(&mut engine.exec, src, slot_bytes, &entries));
+            }
+            Cmd::Commit { entries, keep } => engine.commit_copied(&entries, keep),
             Cmd::Locate { hashes, reply } => {
                 let _ = reply.send(engine.locate(&hashes));
             }

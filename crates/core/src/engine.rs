@@ -133,6 +133,26 @@ impl<E: Executor> Engine<E> {
         out
     }
 
+    /// Indexes the store entries a peer's `entries` were copied into (`Executor::store_copy_from`),
+    /// the first `keep` of them, in prefix order, and drops the rest.
+    pub fn commit_copied(&mut self, entries: &[crate::Located], keep: usize) {
+        let mut parent = None;
+        let mut i = 0;
+        while i < keep {
+            let h = entries[i].hash;
+            let mut mask = 0u64;
+            while i < keep && entries[i].hash == h {
+                mask |= 1 << entries[i].group;
+                i += 1;
+            }
+            self.sched.import(h, mask, parent);
+            parent = Some(h);
+        }
+        for l in &entries[keep..] {
+            self.exec.store_forget(&l.hash);
+        }
+    }
+
     /// Puts blocks another engine exported into this engine's store, in prefix order; later
     /// requests over that prefix load them as a store hit.
     pub fn import(&mut self, blocks: Vec<ExportedBlock>) {

@@ -43,10 +43,9 @@ pub struct CudaConfig {
     pub gpu_memory_utilization: f64,
     /// Replay decode steps from CUDA graphs.
     pub cuda_graphs: bool,
-    /// Memory for the block store (0: no store): host memory, or with `shared_store` device
-    /// memory other processes on this machine map.
+    /// Device memory for the block store, which other processes on this machine can map (0: no
+    /// store).
     pub kv_store_bytes: usize,
-    pub shared_store: bool,
     pub block_size: usize,
     pub max_num_batched_tokens: usize,
     pub max_num_seqs: usize,
@@ -110,6 +109,7 @@ struct Queued {
 
 /// The block store.
 enum Store {
+    /// No store: every lookup misses.
     Host(HashMap<(BlockHash, u32), Vec<u16>>),
     /// Fixed slots of IPC-shared device memory; `saved` marks the end of the last queued save,
     /// which a locate waits for so readers only see written slots.
@@ -122,6 +122,10 @@ struct PeerStore(Mapped);
 impl MappedStore for PeerStore {
     fn read(&self, spans: &[(usize, usize)]) -> anyhow::Result<Vec<Vec<u16>>> {
         self.0.read(spans)
+    }
+
+    fn device_ptr(&self) -> Option<u64> {
+        Some(self.0.ptr())
     }
 }
 
@@ -280,7 +284,7 @@ impl CudaExecutor {
         });
         let entry_len: Vec<usize> = kinds.iter().map(|k| layers.iter().filter(|l| l.0 == *k).map(|l| l.1 / 2 * cfg.block_size).sum()).collect();
         let store_blocks = cfg.kv_store_bytes / (2 * entry_len.iter().sum::<usize>());
-        let block_store = if cfg.shared_store && store_blocks > 0 {
+        let block_store = if store_blocks > 0 {
             let slot_bytes = 2 * entry_len.iter().copied().max().unwrap_or(0);
             let slots = store_blocks * entry_len.len();
             Store::Device { mem: SharedAlloc::new(&ctx, slots * slot_bytes).context("allocating the shared block store")?, pool: SlotPool::new(slots), slot_bytes, entry_len, saved: None }
@@ -828,6 +832,27 @@ impl Executor for CudaExecutor {
     fn shared_store(&self) -> Option<SharedStore> {
         let Store::Device { mem, slot_bytes, entry_len, .. } = &self.block_store else { return None };
         Some(SharedStore { kind: "cuda".into(), machine: insystem_core::pool::machine_id(), handle: mem.handle().ok()?, bytes: mem.bytes(), slot_bytes: *slot_bytes, entry_len: entry_len.clone() })
+    }
+
+    fn store_copy_from(&mut self, src: u64, slot_bytes: usize, entries: &[Located]) -> anyhow::Result<bool> {
+        let Store::Device { mem, pool, slot_bytes: mine, entry_len, saved } = &mut self.block_store else { return Ok(false) };
+        let st = &self.stream;
+        for l in entries {
+            let n = 2 * *entry_len.get(l.group as usize).context("entry of an unknown group")?;
+            ensure!(n <= slot_bytes, "peer slots of {slot_bytes} bytes hold no {n}-byte entry");
+            let Some(slot) = pool.insert(l.hash, l.group) else { bail!("the block store is full") };
+            unsafe { cu::memcpy_dtod_async(mem.ptr() + (slot as usize * *mine) as u64, src + (l.slot as usize * slot_bytes) as u64, n, st.cu_stream()) }?;
+        }
+        let e = st.record_event(None)?;
+        e.synchronize()?;
+        *saved = Some(e);
+        Ok(true)
+    }
+
+    fn store_forget(&mut self, hash: &BlockHash) {
+        if let Store::Device { pool, .. } = &mut self.block_store {
+            pool.remove(hash);
+        }
     }
 
     fn store_locate(&self, hash: &BlockHash, group: u32) -> Option<Located> {

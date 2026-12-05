@@ -524,6 +524,10 @@ impl Executor for CpuExecutor {
         self.block_store.locate(hash, group)
     }
 
+    fn store_forget(&mut self, hash: &BlockHash) {
+        self.block_store.remove(hash);
+    }
+
     fn cache_spec(&self) -> CacheSpec {
         CacheSpec {
             block_size: self.cfg.block_size,

@@ -214,7 +214,6 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
                     kv_cache_bytes,
                     gpu_memory_utilization: a.gpu_memory_utilization,
                     cuda_graphs: !a.no_cuda_graphs,
-                    shared_store: a.role == Role::Prefill,
                     kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
                     max_model_len,
                 },

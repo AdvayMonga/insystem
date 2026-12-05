@@ -135,6 +135,16 @@ pub trait Executor {
         None
     }
 
+    /// Copies `entries` of a peer's store, mapped at device address `src` with slots
+    /// `slot_bytes` apart, into this store without indexing them, and waits for the copy. False
+    /// when this store cannot.
+    fn store_copy_from(&mut self, _src: u64, _slot_bytes: usize, _entries: &[crate::Located]) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    /// Drops every group's entry of `hash` from the store.
+    fn store_forget(&mut self, _hash: &BlockHash) {}
+
     /// Where an entry of the shared store is.
     fn store_locate(&self, _hash: &BlockHash, _group: u32) -> Option<crate::Located> {
         None

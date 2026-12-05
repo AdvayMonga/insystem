@@ -73,6 +73,10 @@ impl Mapped {
         Ok(Self { ctx: ctx.clone(), stream: ctx.new_stream()?, ptr, bytes })
     }
 
+    pub fn ptr(&self) -> sys::CUdeviceptr {
+        self.ptr
+    }
+
     /// For each `(offset, len)`, `len` u16 values from byte `offset`, copied on this mapping's
     /// own stream.
     pub fn read(&self, spans: &[(usize, usize)]) -> anyhow::Result<Vec<Vec<u16>>> {

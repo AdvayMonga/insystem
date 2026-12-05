@@ -6,7 +6,8 @@
 //! A peer on the same machine whose store is shared memory (`/kv/info` `shared_store`: a
 //! `/dev/shm` file on the CPU, a CUDA IPC allocation on a GPU) is read in place: the decode
 //! engine locates the entries (`POST /kv/locate`), copies them out of its mapping of the store,
-//! and locates them again; entries whose slot generation changed meanwhile are dropped. Other
+//! and locates them again; entries whose slot generation changed meanwhile are dropped. A GPU
+//! engine copies a GPU peer's entries device to device into its own store. Other
 //! peers send the entries as bytes (`POST /kv/blocks`), one after another: hash (16 bytes),
 //! group (4), element count (4), then that many bf16 values, all little-endian.
 
@@ -159,15 +160,10 @@ async fn locate(app: &App, source: &str, hashes: &[BlockHash]) -> Result<Vec<Loc
 
 /// Reads the entries of `hashes` from a peer's mapped store, keeping the leading hashes whose
 /// every entry was still in place after the copy.
-async fn read_shared(app: &App, source: &str, store: &SharedStore, mapped: Arc<dyn MappedStore>, hashes: &[BlockHash]) -> Result<Vec<ExportedBlock>, String> {
-    let before = locate(app, source, hashes).await?;
-    let spans: Vec<(usize, usize)> = before
-        .iter()
-        .map(|l| store.entry_len.get(l.group as usize).map(|&n| (l.slot as usize * store.slot_bytes, n)).ok_or_else(|| format!("group {} unknown to the peer's store", l.group)))
-        .collect::<Result<_, _>>()?;
-    let data = tokio::task::spawn_blocking(move || mapped.read(&spans)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-    let after: std::collections::HashSet<(u128, u32, u32, u64)> = locate(app, source, hashes).await?.into_iter().map(|l| (l.hash.0, l.group, l.slot, l.generation)).collect();
-    let mut out = Vec::new();
+/// The number of leading entries of `before` (in prefix order) whose whole hash was still in
+/// place when `after` was located.
+fn still_in_place(before: &[Located], after: &[Located]) -> usize {
+    let after: std::collections::HashSet<(u128, u32, u32, u64)> = after.iter().map(|l| (l.hash.0, l.group, l.slot, l.generation)).collect();
     let mut i = 0;
     while i < before.len() {
         let h = before[i].hash;
@@ -175,10 +171,39 @@ async fn read_shared(app: &App, source: &str, store: &SharedStore, mapped: Arc<d
         if !before[i..j].iter().all(|l| after.contains(&(l.hash.0, l.group, l.slot, l.generation))) {
             break;
         }
-        out.extend(before[i..j].iter().zip(&data[i..j]).map(|(l, d)| ExportedBlock { hash: l.hash, group: l.group, data: d.clone() }));
         i = j;
     }
-    Ok(out)
+    i
+}
+
+/// Copies the entries of `hashes` from a peer's mapped device store into this engine's device
+/// store, then indexes those still in place after the copy. Returns the blocks kept, or `None`
+/// when this engine's store cannot take a device copy.
+async fn copy_shared(app: &App, source: &str, store: &SharedStore, src: u64, hashes: &[BlockHash]) -> Result<Option<usize>, String> {
+    let before = locate(app, source, hashes).await?;
+    let (reply, rx) = oneshot::channel();
+    app.tx.send(Cmd::CopyFrom { src, slot_bytes: store.slot_bytes, entries: before.clone(), reply }).map_err(|_| "engine stopped".to_string())?;
+    if !rx.await.map_err(|_| "engine stopped".to_string())?.map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let keep = match locate(app, source, hashes).await {
+        Ok(after) => still_in_place(&before, &after),
+        Err(_) => 0,
+    };
+    let blocks = before[..keep].iter().map(|l| l.hash).collect::<std::collections::HashSet<_>>().len();
+    let _ = app.tx.send(Cmd::Commit { entries: before, keep });
+    Ok(Some(blocks))
+}
+
+async fn read_shared(app: &App, source: &str, store: &SharedStore, mapped: Arc<dyn MappedStore>, hashes: &[BlockHash]) -> Result<Vec<ExportedBlock>, String> {
+    let before = locate(app, source, hashes).await?;
+    let spans: Vec<(usize, usize)> = before
+        .iter()
+        .map(|l| store.entry_len.get(l.group as usize).map(|&n| (l.slot as usize * store.slot_bytes, n)).ok_or_else(|| format!("group {} unknown to the peer's store", l.group)))
+        .collect::<Result<_, _>>()?;
+    let data = tokio::task::spawn_blocking(move || mapped.read(&spans)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    let keep = still_in_place(&before, &locate(app, source, hashes).await?);
+    Ok(before[..keep].iter().zip(data).map(|(l, d)| ExportedBlock { hash: l.hash, group: l.group, data: d }).collect())
 }
 
 async fn read_bytes(app: &App, source: &str, hashes: &[BlockHash]) -> Result<Vec<ExportedBlock>, String> {
@@ -215,6 +240,18 @@ pub async fn fetch_prefix(app: &App, headers: &HeaderMap, prompt: &[u32], salt: 
         return;
     }
     let want = &hashes[held..];
+    if let Some((store, mapped)) = &p.shared {
+        if let Some(src) = mapped.device_ptr() {
+            match copy_shared(app, source, store, src, want).await {
+                Ok(Some(n)) => {
+                    crate::log::info("kv fetched", json!({"source": source, "path": "device", "blocks": n, "wanted": want.len(), "ms": t0.elapsed().as_millis() as u64}));
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => crate::log::warn("device kv copy failed; reading the store", json!({"source": source, "error": e})),
+            }
+        }
+    }
     let (path, got) = match &p.shared {
         Some((store, mapped)) => match read_shared(app, source, store, mapped.clone(), want).await {
             Ok(b) => ("shared", Ok(b)),
