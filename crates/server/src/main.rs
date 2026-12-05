@@ -106,8 +106,16 @@ pub struct EngineArgs {
     /// Longest sequence, prompt and output; defaults to the model's own limit, which it may not exceed.
     #[arg(long)]
     pub max_model_len: Option<usize>,
-    #[arg(long, default_value_t = 3.0)]
-    pub kv_cache_gb: f64,
+    /// KV cache size. Defaults to 3 on the CPU; on CUDA, to what `--gpu-memory-utilization`
+    /// leaves after the weights and scratch.
+    #[arg(long)]
+    pub kv_cache_gb: Option<f64>,
+    /// Share of the GPU's memory the engine may use, KV cache included (CUDA).
+    #[arg(long, default_value_t = 0.9)]
+    pub gpu_memory_utilization: f64,
+    /// Run every step eagerly instead of replaying decode steps from CUDA graphs.
+    #[arg(long)]
+    pub no_cuda_graphs: bool,
     /// Memory for the block store, which keeps KV blocks after the cache reuses them.
     #[arg(long, default_value_t = 0.0)]
     pub kv_store_gb: f64,
@@ -144,10 +152,10 @@ pub struct EngineArgs {
     /// given). A plan sets the speculation depth.
     #[arg(long, default_value_t = 60)]
     pub adapt_every_s: u64,
-    /// Steps in flight: 2 schedules the next step while one runs. The CPU executor runs a step
-    /// inside submit, so it gains nothing from more than 1.
-    #[arg(long, default_value_t = 1)]
-    pub pipeline_depth: usize,
+    /// Steps in flight: 2 schedules the next step while one runs. Defaults to 2 on CUDA and 1 on
+    /// the CPU, whose executor runs a step inside submit.
+    #[arg(long)]
+    pub pipeline_depth: Option<usize>,
     /// Output tokens each request is promised KV room for when admitted.
     #[arg(long, default_value_t = 512)]
     pub decode_reserve_tokens: usize,
@@ -175,11 +183,11 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
     let limit = insystem_model::hf::load_spec(&a.model)?.max_position;
     let max_model_len = a.max_model_len.unwrap_or(limit);
     anyhow::ensure!(max_model_len <= limit, "--max-model-len {max_model_len} exceeds the model's limit of {limit} positions");
-    let kv_cache_bytes = (a.kv_cache_gb * (1u64 << 30) as f64) as usize;
+    let kv_cache_bytes = a.kv_cache_gb.map(|g| (g * (1u64 << 30) as f64) as usize);
     let exec = match a.device {
         DeviceKind::Cpu => {
             let cfg = ExecutorConfig {
-                kv_cache_bytes,
+                kv_cache_bytes: kv_cache_bytes.unwrap_or(3 << 30),
                 kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
                 block_size: a.block_size,
                 max_num_batched_tokens: a.max_num_batched_tokens,
@@ -199,7 +207,14 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
             let kernels = a.kernels.clone().ok_or_else(|| anyhow::anyhow!("--device cuda needs --kernels DIR"))?;
             Device::Cuda(CudaExecutor::load(
                 &a.model,
-                CudaConfig { kernels, kv_cache_bytes, kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs, max_model_len },
+                CudaConfig {
+                    kernels,
+                    kv_cache_bytes,
+                    gpu_memory_utilization: a.gpu_memory_utilization,
+                    cuda_graphs: !a.no_cuda_graphs,
+                    kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
+                    max_model_len,
+                },
             )?)
         }
     };
@@ -235,7 +250,7 @@ pub fn build_engine(a: &EngineArgs) -> anyhow::Result<Engine<Device>> {
             enable_prefix_caching: !a.no_prefix_caching,
             eos_token_ids: eos,
             num_speculative_tokens: a.num_speculative_tokens,
-            pipeline_depth: a.pipeline_depth,
+            pipeline_depth: a.pipeline_depth.unwrap_or(if a.device == DeviceKind::Cuda { 2 } else { 1 }),
             publish_kv_events: false,
             decode_reserve_tokens: a.decode_reserve_tokens,
             save_finished: a.role == Role::Prefill,

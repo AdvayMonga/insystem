@@ -10,6 +10,7 @@ __device__ __forceinline__ size_t kv_offset(int block, int g, int slot, int n_kv
 extern "C" __global__ void kv_write_bf16(const float* qkv, const int* slots, __nv_bfloat16* kc, __nv_bfloat16* vc, int n_heads, int n_kv, int d, int bs) {
     const float* row = qkv + (size_t)blockIdx.x * (n_heads + 2 * n_kv) * d;
     int slot = slots[blockIdx.x], block = slot / bs, s = slot % bs;
+    if (slot < 0) return;
     for (int i = threadIdx.x; i < n_kv * d; i += blockDim.x) {
         int g = i / d, j = i % d;
         size_t o = kv_offset(block, g, s, n_kv, bs, d) + j;

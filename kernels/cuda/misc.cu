@@ -1,4 +1,4 @@
-// Embedding lookup, bias add, gathering the sampled rows.
+// Embedding lookup, bias add, gathering the sampled rows, filling input tokens from samples.
 #include "common.cuh"
 
 // out[t, :] = table[ids[t], :] as f32. Grid: tokens; block: any.
@@ -24,4 +24,10 @@ extern "C" __global__ void gather_add_f32(const float* resid, const float* delta
 // out = bf16(x), elementwise. Grid-stride.
 extern "C" __global__ void to_bf16(const float* x, __nv_bfloat16* out, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) out[i] = __float2bfloat16(x[i]);
+}
+
+// ids[t] = sampled[src[t]] where src[t] >= 0. Grid-stride over tokens.
+extern "C" __global__ void fill_tokens(int* ids, const int* src, const int* sampled, int n) {
+    for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < n; t += gridDim.x * blockDim.x)
+        if (src[t] >= 0) ids[t] = sampled[src[t]];
 }

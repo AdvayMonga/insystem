@@ -51,6 +51,16 @@ pub struct BatchPlan {
     pub block_tables: Vec<Vec<u32>>,
     /// Number of tokens that are prefill (q_len > 1 sequences); used for stats only.
     pub num_prefill_tokens: u32,
+    /// Input tokens sampled by a step that had not finished when this one was planned.
+    pub fills: Vec<Fill>,
+}
+
+/// `token_ids[token]` is the token sampled in row `row` of step `step`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fill {
+    pub token: u32,
+    pub step: u64,
+    pub row: u32,
 }
 
 impl BatchPlan {

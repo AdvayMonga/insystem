@@ -4,13 +4,19 @@
 //! it and hands the sampled rows to [`Rows::finish`], which accepts drafts, advances each
 //! sequence and returns the [`StepResult`]. Drafts are proposed here by n-gram lookup: what
 //! followed the most recent earlier occurrence of the sequence's last 3 (else 2) tokens.
+//!
+//! A step may be applied before the previous one finishes. A sampled row without drafts then
+//! holds a placeholder for the token it will sample, and the next step that feeds it lists it in
+//! [`BatchPlan::fills`] for the executor to copy from the previous step's samples. A row sampled
+//! with drafts is unsettled until its step finishes: [`Rows::ready`] is false for a step that
+//! feeds it.
 
 use std::collections::HashMap;
 
 use anyhow::{bail, ensure, Context};
 
 use crate::kvcache::Tables;
-use crate::plan::{BatchPlan, Sampled, SamplerSpec, SeqSlice};
+use crate::plan::{BatchPlan, Fill, Sampled, SamplerSpec, SeqSlice};
 use crate::request::RequestId;
 use crate::step::{Sampling, SeqResult, StepDelta, StepResult};
 
@@ -23,7 +29,14 @@ struct Row {
     sampling: Sampling,
     /// Drafts fed this step.
     drafts: Vec<u32>,
+    /// Placeholder tokens: the step and sampled row that will produce each, and its position.
+    pending: Vec<(u64, u32, usize)>,
+    /// The step that sampled this row with drafts, until it finishes.
+    unsettled: Option<u64>,
 }
+
+/// The token id a placeholder holds until its step finishes.
+pub const PLACEHOLDER: u32 = u32::MAX;
 
 pub struct Rows {
     block_size: usize,
@@ -81,6 +94,12 @@ impl Rows {
         self.rows.is_empty()
     }
 
+    /// Whether `d` can be applied now: false while a sequence it feeds waits for a step with
+    /// drafts, or asks for drafts while its last token is a placeholder.
+    pub fn ready(&self, d: &StepDelta) -> bool {
+        d.seqs.iter().all(|s| self.rows.get(&s.id).is_none_or(|r| r.unsettled.is_none() && (s.max_drafts == 0 || r.pending.is_empty())))
+    }
+
     pub fn apply(&mut self, d: &StepDelta) -> anyhow::Result<BatchPlan> {
         for id in &d.finished {
             self.rows.remove(id);
@@ -88,7 +107,7 @@ impl Rows {
         for n in &d.new_seqs {
             ensure!(n.num_computed as usize <= n.tokens.len(), "seq {}: computed {} of {} tokens", n.id, n.num_computed, n.tokens.len());
             ensure!(n.blocks.len() == self.num_groups, "seq {}: {} block tables for {} KV groups", n.id, n.blocks.len(), self.num_groups);
-            let row = Row { tokens: n.tokens.clone(), num_prompt: n.num_prompt as usize, num_computed: n.num_computed as usize, blocks: n.blocks.clone(), sampling: n.sampling, drafts: Vec::new() };
+            let row = Row { tokens: n.tokens.clone(), num_prompt: n.num_prompt as usize, num_computed: n.num_computed as usize, blocks: n.blocks.clone(), sampling: n.sampling, drafts: Vec::new(), pending: Vec::new(), unsettled: None };
             if self.rows.insert(n.id, row).is_some() {
                 bail!("seq {} added twice", n.id);
             }
@@ -96,8 +115,10 @@ impl Rows {
         let bs = self.block_size;
         let g = self.num_groups;
         let mut plan = BatchPlan { step: d.step, slot_mapping: vec![Vec::new(); g], block_tables: vec![Vec::new(); g], ..Default::default() };
+        let mut sampled_rows = 0u32;
         for s in &d.seqs {
             let row = self.rows.get_mut(&s.id).with_context(|| format!("seq {} is not known to the executor", s.id))?;
+            ensure!(row.unsettled.is_none(), "seq {}: step {:?} with drafts has not finished", s.id, row.unsettled);
             ensure!(s.new_blocks.len() == g, "seq {}: new blocks for {} of {g} KV groups", s.id, s.new_blocks.len());
             for (t, new) in row.blocks.iter_mut().zip(&s.new_blocks) {
                 t.extend_from_slice(new);
@@ -106,10 +127,15 @@ impl Rows {
             let n = s.num_tokens as usize;
             ensure!(n > 0 && start + n <= row.tokens.len(), "seq {}: {n} tokens from {start} of {}", s.id, row.tokens.len());
             let reaches_end = start + n == row.tokens.len();
-            row.drafts = if reaches_end && s.max_drafts > 0 && row.sampling.temperature <= 0.0 { propose(&row.tokens, s.max_drafts as usize) } else { Vec::new() };
+            row.drafts = if reaches_end && s.max_drafts > 0 && row.sampling.temperature <= 0.0 && row.pending.is_empty() { propose(&row.tokens, s.max_drafts as usize) } else { Vec::new() };
             let q = n + row.drafts.len();
             ensure!(row.blocks.iter().all(|t| (start + q).div_ceil(bs) <= t.len()), "seq {}: {} positions need more blocks", s.id, start + q);
             let q_start = plan.token_ids.len() as u32;
+            for &(step, srow, pos) in &row.pending {
+                if (start..start + n).contains(&pos) {
+                    plan.fills.push(Fill { token: q_start + (pos - start) as u32, step, row: srow });
+                }
+            }
             plan.token_ids.extend_from_slice(&row.tokens[start..start + n]);
             plan.token_ids.extend_from_slice(&row.drafts);
             plan.positions.extend((start..start + q).map(|p| p as u32));
@@ -126,6 +152,17 @@ impl Rows {
             if n > 1 {
                 plan.num_prefill_tokens += n as u32;
             }
+            let n_sample = if reaches_end { 1 + row.drafts.len() as u32 } else { 0 };
+            if !reaches_end {
+                row.num_computed += n;
+            } else if row.drafts.is_empty() {
+                row.tokens.push(PLACEHOLDER);
+                row.pending.push((d.step, sampled_rows, row.tokens.len() - 1));
+                row.num_computed = row.tokens.len() - 1;
+            } else {
+                row.unsettled = Some(d.step);
+            }
+            sampled_rows += n_sample;
             plan.seqs.push(SeqSlice {
                 seq_id: s.id,
                 q_start,
@@ -134,39 +171,55 @@ impl Rows {
                 bt_start,
                 bt_len: n_blocks as u32,
                 sample,
-                n_sample: if reaches_end { 1 + row.drafts.len() as u32 } else { 0 },
+                n_sample,
                 mask: if reaches_end { s.mask.clone() } else { None },
             });
         }
         Ok(plan)
     }
 
-    /// `sampled` has `n_sample` entries per sampling sequence of `plan`, in plan order.
+    /// `sampled` has `n_sample` entries per sampling sequence of `plan`, in plan order. Steps
+    /// finish in the order they were applied.
     pub fn finish(&mut self, plan: &BatchPlan, sampled: &[Sampled]) -> anyhow::Result<StepResult> {
         ensure!(sampled.len() == plan.num_sampled(), "{} samples for {} sampling rows", sampled.len(), plan.num_sampled());
         let mut next = sampled.iter();
         let mut out = StepResult { step: plan.step, seqs: Vec::with_capacity(plan.seqs.len()), ..Default::default() };
         for s in &plan.seqs {
-            let row = self.rows.get_mut(&s.seq_id).context("finished seq vanished")?;
             let mut r = SeqResult { id: s.seq_id, ..Default::default() };
             if s.sample.is_none() {
-                row.num_computed += s.q_len as usize;
-            } else {
-                // The first sample follows the input; each further one counts only while the
-                // draft before it was the token actually sampled there.
-                let drafts = std::mem::take(&mut row.drafts);
-                r.num_drafts = drafts.len() as u32;
-                for (i, smp) in next.by_ref().take(s.n_sample as usize).enumerate() {
-                    if r.tokens.len() == i && (i == 0 || drafts[i - 1] == r.tokens[i - 1]) {
-                        r.tokens.push(smp.token);
-                        r.logprobs.push(smp.logprob);
-                        if !smp.top.is_empty() {
-                            r.top_logprobs.push(smp.top.clone());
-                        }
+                out.seqs.push(r);
+                continue;
+            }
+            let samples: Vec<&Sampled> = next.by_ref().take(s.n_sample as usize).collect();
+            // A sequence dropped by a later step still reports what this one sampled.
+            let row = self.rows.get_mut(&s.seq_id);
+            let drafts = match &row {
+                Some(row) if row.unsettled == Some(plan.step) => row.drafts.clone(),
+                _ => Vec::new(),
+            };
+            r.num_drafts = drafts.len() as u32;
+            // The first sample follows the input; each further one counts only while the draft
+            // before it was the token actually sampled there.
+            for (i, smp) in samples.into_iter().enumerate() {
+                if r.tokens.len() == i && (i == 0 || drafts[i - 1] == r.tokens[i - 1]) {
+                    r.tokens.push(smp.token);
+                    r.logprobs.push(smp.logprob);
+                    if !smp.top.is_empty() {
+                        r.top_logprobs.push(smp.top.clone());
                     }
                 }
-                row.tokens.extend_from_slice(&r.tokens);
-                row.num_computed = row.tokens.len() - 1;
+            }
+            if let Some(row) = row {
+                if row.unsettled == Some(plan.step) {
+                    row.unsettled = None;
+                    row.drafts.clear();
+                    row.tokens.extend_from_slice(&r.tokens);
+                    row.num_computed = row.tokens.len() - 1;
+                } else if let Some(k) = row.pending.iter().position(|p| p.0 == plan.step) {
+                    // Absent when the sequence was dropped and added again since.
+                    let (_, _, pos) = row.pending.remove(k);
+                    row.tokens[pos] = r.tokens[0];
+                }
             }
             out.seqs.push(r);
         }

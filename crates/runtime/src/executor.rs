@@ -454,6 +454,7 @@ impl CpuExecutor {
             }],
             block_tables: tables,
             num_prefill_tokens: n as u32,
+            fills: Vec::new(),
         }
     }
 

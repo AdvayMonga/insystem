@@ -8,6 +8,12 @@
 //!
 //! The block store is host memory: blocks the scheduler saves are copied out of the GPU's KV
 //! cache and loaded back into it on later prefix hits.
+//!
+//! `submit` queues a step on the stream and returns: its inputs go through a page-locked staging
+//! slot, input tokens the previous step samples are copied on the device ([`insystem_core::Fill`]),
+//! and its samples come back to the slot. `wait` blocks on the oldest step's event. Decode steps
+//! (one token per sequence) replay a CUDA graph captured at load for the next larger batch size,
+//! with padding rows that write no KV.
 
 mod weights;
 
@@ -19,8 +25,9 @@ use anyhow::{bail, ensure, Context};
 use insystem_core::kvcache::{plan_groups, KvBudget};
 use insystem_core::{BatchPlan, BlockCopy, CacheSpec, Executor, GroupSpec, KvKind, Rows, Sampled, StepDelta, StepResult};
 use insystem_kvkey::BlockHash;
-use insystem_gpu::cudarc::driver::{CudaContext, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
-use insystem_gpu::{Gemm, KernelPackage};
+use insystem_gpu::cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
+use insystem_gpu::cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use insystem_gpu::{Gemm, Graph, HostBuf, KernelPackage};
 use insystem_model::{compile, Buf, Instr, Lin, ModelSpec, Program, WeightStore};
 
 use weights::{Ffn, GpuWeights};
@@ -28,7 +35,12 @@ use weights::{Ffn, GpuWeights};
 #[derive(Clone, Debug)]
 pub struct CudaConfig {
     pub kernels: PathBuf,
-    pub kv_cache_bytes: usize,
+    /// KV cache size; `None` takes `gpu_memory_utilization` of the GPU's memory, less what the
+    /// weights, scratch and graphs use.
+    pub kv_cache_bytes: Option<usize>,
+    pub gpu_memory_utilization: f64,
+    /// Replay decode steps from CUDA graphs.
+    pub cuda_graphs: bool,
     /// Host memory for the block store (0: no store).
     pub kv_store_bytes: usize,
     pub block_size: usize,
@@ -55,6 +67,8 @@ struct Scratch {
     expert_out: CudaSlice<f32>,
     // The step's inputs.
     token_ids: CudaSlice<i32>,
+    /// Per token, the previous step's sampled row its id comes from, or -1.
+    fill_src: CudaSlice<i32>,
     positions: CudaSlice<i32>,
     slots: Vec<CudaSlice<i32>>,
     tables: Vec<CudaSlice<i32>>,
@@ -67,6 +81,39 @@ struct Scratch {
     allow: CudaSlice<u32>,
     tokens_out: CudaSlice<i32>,
     logprobs_out: CudaSlice<f32>,
+}
+
+/// Page-locked host memory for one step's inputs and samples.
+struct Slot {
+    i32s: HostBuf<i32>,
+    f32s: HostBuf<f32>,
+    u64s: HostBuf<u64>,
+    allow: HostBuf<u32>,
+    tokens: HostBuf<i32>,
+    logprobs: HostBuf<f32>,
+    /// Set when the slot's last step was queued; the slot is free once it completes.
+    done: Option<CudaEvent>,
+}
+
+/// A step queued on the stream.
+struct Queued {
+    plan: BatchPlan,
+    slot: usize,
+    /// Rows sampled, and the top-logprob alternatives of each (read before `submit` returns).
+    top: Vec<Vec<(u32, f32)>>,
+    failed_loads: Vec<u64>,
+}
+
+/// Steps in flight at once; one more waits for the oldest.
+const SLOTS: usize = 2;
+
+/// Batch sizes decode graphs are captured for, up to `max`.
+fn graph_sizes(max: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = [1, 2, 4, 8].into_iter().chain((16..=max).step_by(16)).filter(|&b| b <= max).collect();
+    if v.last() != Some(&max) && max > 0 {
+        v.push(max);
+    }
+    v
 }
 
 pub struct CudaExecutor {
@@ -91,7 +138,15 @@ pub struct CudaExecutor {
     /// The block store: a block's K and V for every layer of its group.
     block_store: HashMap<(BlockHash, u32), Vec<u16>>,
     store_blocks: usize,
-    results: VecDeque<StepResult>,
+    slots: Vec<Slot>,
+    next_slot: usize,
+    queued: VecDeque<Queued>,
+    /// Results of steps finished early, oldest first; older than every queued step.
+    done: VecDeque<StepResult>,
+    /// The last step that sampled on the device: what `tokens_out` holds.
+    last_sampled_step: Option<u64>,
+    /// Decode graphs by batch size, ascending.
+    graphs: Vec<(usize, Graph)>,
 }
 
 fn launch(n: u32, block: u32) -> LaunchConfig {
@@ -132,23 +187,14 @@ impl CudaExecutor {
         let spec = insystem_model::hf::load_spec(dir)?;
         let store = WeightStore::open(dir)?;
         let ctx = CudaContext::new(0).context("CUDA device 0")?;
+        // One stream orders every copy and launch, so slices need no events of their own.
+        unsafe { ctx.disable_event_tracking() };
         let stream = ctx.default_stream();
         let pkg = KernelPackage::load(&ctx, &cfg.kernels)?;
         let gemm = Gemm::new(Arc::clone(&stream))?;
         let w = GpuWeights::load(&stream, &store, &spec).context("loading weights onto the GPU")?;
         let a0 = &spec.layers[0].attn;
         ensure!(spec.layers.iter().all(|l| l.attn.head_dim == a0.head_dim && l.attn.head_dim <= 128 && l.attn.n_heads == a0.n_heads && l.attn.n_kv_heads == a0.n_kv_heads), "the CUDA executor needs one attention shape with head_dim <= 128");
-        let layers: Vec<(KvKind, usize)> = spec.layers.iter().map(|l| (l.attn.sliding_window.map_or(KvKind::Full, KvKind::Window), 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim)).collect();
-        let (groups, layer_group) = plan_groups(&layers, &KvBudget { bytes: cfg.kv_cache_bytes, block_size: cfg.block_size, max_num_seqs: cfg.max_num_seqs, max_num_batched_tokens: cfg.max_num_batched_tokens, probe_blocks: 0 })?;
-        let mut k_cache = Vec::new();
-        let mut v_cache = Vec::new();
-        for (l, &g) in spec.layers.iter().zip(&layer_group) {
-            let n = groups[g].num_blocks * cfg.block_size * l.attn.n_kv_heads * l.attn.head_dim;
-            k_cache.push(stream.alloc_zeros::<u16>(n)?);
-            v_cache.push(stream.alloc_zeros::<u16>(n)?);
-        }
-        let (inv, rope_scale) = rope_frequencies(&spec, a0.head_dim);
-        let inv_freq = stream.clone_htod(&inv)?;
         let t = cfg.max_num_batched_tokens;
         let max_sampled = cfg.max_num_seqs.min(t);
         let h = spec.hidden;
@@ -156,6 +202,9 @@ impl CudaExecutor {
         let Some(Ffn::Moe { n_experts, top_k, inter, .. }) = w.layers.first().map(|l| &l.ffn) else { bail!("no MoE layer") };
         let (n_experts, top_k, inter) = (*n_experts, *top_k, *inter);
         let max_blocks_per_seq = cfg.max_model_len.div_ceil(cfg.block_size) + 1;
+        let layers: Vec<(KvKind, usize)> = spec.layers.iter().map(|l| (l.attn.sliding_window.map_or(KvKind::Full, KvKind::Window), 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim)).collect();
+        let num_groups = layers.iter().enumerate().filter(|(i, l)| !layers[..*i].iter().any(|p| p.0 == l.0)).count();
+        let words = spec.vocab_size.div_ceil(32);
         let s = Scratch {
             resid: stream.alloc_zeros(t * h)?,
             normed: stream.alloc_zeros(t * h)?,
@@ -172,24 +221,118 @@ impl CudaExecutor {
             act: stream.alloc_zeros(t * top_k * inter)?,
             expert_out: stream.alloc_zeros(t * top_k * h)?,
             token_ids: stream.alloc_zeros(t)?,
+            fill_src: stream.alloc_zeros(t)?,
             positions: stream.alloc_zeros(t)?,
-            slots: (0..groups.len()).map(|_| stream.alloc_zeros(t)).collect::<Result<_, _>>()?,
-            tables: (0..groups.len()).map(|_| stream.alloc_zeros(cfg.max_num_seqs * max_blocks_per_seq)).collect::<Result<_, _>>()?,
+            slots: (0..num_groups).map(|_| stream.alloc_zeros(t)).collect::<Result<_, _>>()?,
+            tables: (0..num_groups).map(|_| stream.alloc_zeros(cfg.max_num_seqs * max_blocks_per_seq)).collect::<Result<_, _>>()?,
             tok_bt: stream.alloc_zeros(t)?,
             sample_rows: stream.alloc_zeros(max_sampled)?,
             temperature: stream.alloc_zeros(max_sampled)?,
             seeds: stream.alloc_zeros(max_sampled)?,
             masked: stream.alloc_zeros(max_sampled)?,
-            allow: stream.alloc_zeros(max_sampled * spec.vocab_size.div_ceil(32))?,
+            allow: stream.alloc_zeros(max_sampled * words)?,
             tokens_out: stream.alloc_zeros(max_sampled)?,
             logprobs_out: stream.alloc_zeros(max_sampled)?,
         };
+        let i32_len = 5 * t + num_groups * (t + cfg.max_num_seqs * max_blocks_per_seq) + 2 * max_sampled;
+        let slots = (0..SLOTS)
+            .map(|_| -> anyhow::Result<Slot> {
+                Ok(Slot {
+                    i32s: HostBuf::new(&ctx, i32_len)?,
+                    f32s: HostBuf::new(&ctx, max_sampled)?,
+                    u64s: HostBuf::new(&ctx, max_sampled)?,
+                    allow: HostBuf::new(&ctx, max_sampled * words)?,
+                    tokens: HostBuf::new(&ctx, max_sampled)?,
+                    logprobs: HostBuf::new(&ctx, max_sampled)?,
+                    done: None,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let kv_cache_bytes = match cfg.kv_cache_bytes {
+            Some(b) => b,
+            None => {
+                // Room kept for cuBLAS workspaces and the decode graphs.
+                const RESERVE: usize = 1 << 30;
+                let (free, total) = ctx.mem_get_info()?;
+                let budget = (total as f64 * cfg.gpu_memory_utilization) as usize;
+                let used = total - free;
+                ensure!(budget > used + RESERVE, "--gpu-memory-utilization {} leaves no room for the KV cache: {:.1} GiB of {:.1} GiB in use", cfg.gpu_memory_utilization, used as f64 / (1u64 << 30) as f64, total as f64 / (1u64 << 30) as f64);
+                budget - used - RESERVE
+            }
+        };
+        let (groups, layer_group) = plan_groups(&layers, &KvBudget { bytes: kv_cache_bytes, block_size: cfg.block_size, max_num_seqs: cfg.max_num_seqs, max_num_batched_tokens: cfg.max_num_batched_tokens, probe_blocks: 0 })?;
+        ensure!(groups.len() == num_groups, "{} KV groups planned for {num_groups} attention kinds", groups.len());
+        let mut k_cache = Vec::new();
+        let mut v_cache = Vec::new();
+        for (l, &g) in spec.layers.iter().zip(&layer_group) {
+            let n = groups[g].num_blocks * cfg.block_size * l.attn.n_kv_heads * l.attn.head_dim;
+            k_cache.push(stream.alloc_zeros::<u16>(n)?);
+            v_cache.push(stream.alloc_zeros::<u16>(n)?);
+        }
+        let (inv, rope_scale) = rope_frequencies(&spec, a0.head_dim);
+        let inv_freq = stream.clone_htod(&inv)?;
         let program = compile(&spec, 1)?;
         let fingerprint = format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", spec.name, store.content_id(), cfg.block_size);
         let rows = Rows::new(cfg.block_size, groups.len());
         let entry_bytes: usize = layers.iter().map(|l| l.1 * cfg.block_size).sum();
         let store_blocks = cfg.kv_store_bytes / entry_bytes;
-        Ok(Self { spec, program, stream, gemm, pkg, w, k_cache, v_cache, groups, layer_group, inv_freq, rope_scale, s, max_tokens: t, max_sampled, fingerprint, cfg, rows, block_store: HashMap::new(), store_blocks, results: VecDeque::new() })
+        let cuda_graphs = cfg.cuda_graphs;
+        let mut x = Self {
+            spec,
+            program,
+            stream,
+            gemm,
+            pkg,
+            w,
+            k_cache,
+            v_cache,
+            groups,
+            layer_group,
+            inv_freq,
+            rope_scale,
+            s,
+            max_tokens: t,
+            max_sampled,
+            fingerprint,
+            cfg,
+            rows,
+            block_store: HashMap::new(),
+            store_blocks,
+            slots,
+            next_slot: 0,
+            queued: VecDeque::new(),
+            done: VecDeque::new(),
+            last_sampled_step: None,
+            graphs: Vec::new(),
+        };
+        if cuda_graphs {
+            x.capture_graphs().context("capturing decode graphs")?;
+        }
+        Ok(x)
+    }
+
+    /// Captures one decode graph per batch size, each after an eager run of the same size, with
+    /// inputs that write no KV.
+    fn capture_graphs(&mut self) -> anyhow::Result<()> {
+        let max = self.max_sampled.min(self.max_tokens);
+        let sizes = graph_sizes(max);
+        self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.s.fill_src)?;
+        for g in 0..self.groups.len() {
+            self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.s.slots[g])?;
+        }
+        self.stream.memcpy_htod(&(0..max as i32).collect::<Vec<_>>(), &mut self.s.sample_rows.slice_mut(0..max))?;
+        for &b in &sizes {
+            self.forward(b, b)?;
+            self.stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+            let captured = self.forward(b, b);
+            let graph = self.stream.end_capture(CUgraphInstantiate_flags(0));
+            captured?;
+            let graph = graph?.with_context(|| format!("empty graph for batch {b}"))?;
+            graph.upload()?;
+            self.graphs.push((b, Graph(graph)));
+        }
+        self.stream.synchronize()?;
+        Ok(())
     }
 
     /// Each layer of `c`'s group and the span of `c`'s block in that layer's cache.
@@ -224,18 +367,20 @@ impl CudaExecutor {
         Ok(())
     }
 
-    /// Copies the step's inputs to the GPU.
-    fn upload(&mut self, plan: &BatchPlan) -> anyhow::Result<Vec<(usize, f32, u64, u32)>> {
-        let st = &self.stream;
-        let n = plan.num_tokens();
-        st.memcpy_htod(&plan.token_ids.iter().map(|&x| x as i32).collect::<Vec<_>>(), &mut self.s.token_ids.slice_mut(0..n))?;
-        st.memcpy_htod(&plan.positions.iter().map(|&x| x as i32).collect::<Vec<_>>(), &mut self.s.positions.slice_mut(0..n))?;
-        for g in 0..self.groups.len() {
-            st.memcpy_htod(&plan.slot_mapping[g].iter().map(|&x| x as i32).collect::<Vec<_>>(), &mut self.s.slots[g].slice_mut(0..n))?;
-            let t = &plan.block_tables[g];
-            ensure!(t.len() <= self.s.tables[g].len(), "block tables exceed their buffer");
-            st.memcpy_htod(&t.iter().map(|&x| x as i32).collect::<Vec<_>>(), &mut self.s.tables[g].slice_mut(0..t.len().max(1)))?;
+    /// Writes the step's inputs to staging slot `k`, padded to `t_run` tokens and `ns_run`
+    /// sampled rows, and queues their copies to the GPU. Returns the top-logprob count of each
+    /// sampled row.
+    fn stage(&mut self, plan: &BatchPlan, k: usize, t_run: usize, ns_run: usize) -> anyhow::Result<Vec<u32>> {
+        fn put<T: Copy>(buf: &mut [T], at: &mut usize, vals: impl IntoIterator<Item = T>) -> std::ops::Range<usize> {
+            let start = *at;
+            for v in vals {
+                buf[*at] = v;
+                *at += 1;
+            }
+            start..*at
         }
+        let n = plan.num_tokens();
+        let pad = t_run - n;
         let mut tok_bt = vec![0i32; n];
         let mut sampled = Vec::new();
         for q in &plan.seqs {
@@ -245,37 +390,75 @@ impl CudaExecutor {
             if let Some(sp) = q.sample {
                 ensure!(sp.top_k == 0 && sp.top_p >= 1.0, "top-k and top-p sampling are not implemented on the CUDA executor");
                 for r in 0..q.n_sample {
-                    sampled.push(((q.q_start + q.q_len - q.n_sample + r) as usize, sp.temperature, sp.rng_seed, q.mask.as_deref(), sp.top_logprobs));
+                    sampled.push(((q.q_start + q.q_len - q.n_sample + r) as i32, sp.temperature, sp.rng_seed, q.mask.as_deref(), sp.top_logprobs));
                 }
             }
         }
-        ensure!(sampled.len() <= self.max_sampled, "{} sampled rows exceed {}", sampled.len(), self.max_sampled);
-        st.memcpy_htod(&tok_bt, &mut self.s.tok_bt.slice_mut(0..n))?;
-        if !sampled.is_empty() {
-            let m = sampled.len();
-            st.memcpy_htod(&sampled.iter().map(|s| s.0 as i32).collect::<Vec<_>>(), &mut self.s.sample_rows.slice_mut(0..m))?;
-            st.memcpy_htod(&sampled.iter().map(|s| s.1).collect::<Vec<_>>(), &mut self.s.temperature.slice_mut(0..m))?;
-            st.memcpy_htod(&sampled.iter().map(|s| s.2).collect::<Vec<_>>(), &mut self.s.seeds.slice_mut(0..m))?;
-            st.memcpy_htod(&sampled.iter().map(|s| s.3.is_some() as i32).collect::<Vec<_>>(), &mut self.s.masked.slice_mut(0..m))?;
-            if sampled.iter().any(|s| s.3.is_some()) {
-                let words = self.spec.vocab_size.div_ceil(32);
-                let mut bits = vec![0u32; m * words];
-                for (r, s) in sampled.iter().enumerate() {
-                    let a = s.3.unwrap_or_default();
+        ensure!(sampled.len() <= ns_run && ns_run <= self.max_sampled, "{} sampled rows exceed {}", sampled.len(), self.max_sampled);
+        let mut fill_src = vec![-1i32; n];
+        for f in &plan.fills {
+            ensure!(Some(f.step) == self.last_sampled_step, "step {} fills from step {}, the device holds step {:?}", plan.step, f.step, self.last_sampled_step);
+            fill_src[f.token as usize] = f.row as i32;
+        }
+        if let Some(prev) = self.slots[k].done.take() {
+            prev.synchronize()?;
+        }
+        let st = &self.stream;
+        let sl = &mut self.slots[k];
+        let b = sl.i32s.host();
+        let mut at = 0;
+        let r_ids = put(b, &mut at, plan.token_ids.iter().map(|&x| x as i32).chain(std::iter::repeat_n(0, pad)));
+        let r_fill = put(b, &mut at, fill_src.into_iter().chain(std::iter::repeat_n(-1, pad)));
+        let r_pos = put(b, &mut at, plan.positions.iter().map(|&x| x as i32).chain(std::iter::repeat_n(0, pad)));
+        let r_bt = put(b, &mut at, tok_bt.into_iter().chain(std::iter::repeat_n(0, pad)));
+        let mut r_slots = Vec::new();
+        let mut r_tables = Vec::new();
+        for g in 0..self.groups.len() {
+            r_slots.push(put(b, &mut at, plan.slot_mapping[g].iter().map(|&x| x as i32).chain(std::iter::repeat_n(-1, pad))));
+            let t = &plan.block_tables[g];
+            ensure!(t.len() <= self.s.tables[g].len(), "block tables exceed their buffer");
+            r_tables.push(put(b, &mut at, t.iter().map(|&x| x as i32)));
+        }
+        let extra = ns_run - sampled.len();
+        let r_rows = put(b, &mut at, sampled.iter().map(|s| s.0).chain((sampled.len()..ns_run).map(|r| r as i32)));
+        let r_masked = put(b, &mut at, sampled.iter().map(|s| s.3.is_some() as i32).chain(std::iter::repeat_n(0, extra)));
+        let r_temp = put(sl.f32s.host(), &mut 0, sampled.iter().map(|s| s.1).chain(std::iter::repeat_n(0.0, extra)));
+        let r_seed = put(sl.u64s.host(), &mut 0, sampled.iter().map(|s| s.2).chain(std::iter::repeat_n(0, extra)));
+        sl.i32s.to_device(st, r_ids, &mut self.s.token_ids)?;
+        sl.i32s.to_device(st, r_fill, &mut self.s.fill_src)?;
+        sl.i32s.to_device(st, r_pos, &mut self.s.positions)?;
+        sl.i32s.to_device(st, r_bt, &mut self.s.tok_bt)?;
+        for g in 0..self.groups.len() {
+            sl.i32s.to_device(st, r_slots[g].clone(), &mut self.s.slots[g])?;
+            sl.i32s.to_device(st, r_tables[g].clone(), &mut self.s.tables[g])?;
+        }
+        sl.i32s.to_device(st, r_rows, &mut self.s.sample_rows)?;
+        sl.i32s.to_device(st, r_masked, &mut self.s.masked)?;
+        sl.f32s.to_device(st, r_temp, &mut self.s.temperature)?;
+        sl.u64s.to_device(st, r_seed, &mut self.s.seeds)?;
+        if sampled.iter().any(|s| s.3.is_some()) {
+            let words = self.spec.vocab_size.div_ceil(32);
+            let bits = sl.allow.host();
+            for (r, s) in sampled.iter().enumerate() {
+                let row = &mut bits[r * words..(r + 1) * words];
+                row.fill(0);
+                if let Some(a) = s.3 {
                     let n = a.len().min(words);
-                    bits[r * words..r * words + n].copy_from_slice(&a[..n]);
+                    row[..n].copy_from_slice(&a[..n]);
                 }
-                st.memcpy_htod(&bits, &mut self.s.allow.slice_mut(0..m * words))?;
             }
+            sl.allow.to_device(st, 0..sampled.len() * words, &mut self.s.allow)?;
         }
-        Ok(sampled.into_iter().map(|s| (s.0, s.1, s.2, s.4)).collect())
+        Ok(sampled.into_iter().map(|s| s.4).collect())
     }
 
-    fn forward(&mut self, plan: &BatchPlan) -> anyhow::Result<Vec<Sampled>> {
-        let t = plan.num_tokens();
+    /// Queues the program over `t` staged tokens with `ns` sampled rows.
+    fn forward(&mut self, t: usize, ns: usize) -> anyhow::Result<()> {
         ensure!(t <= self.max_tokens, "step of {t} tokens exceeds {}", self.max_tokens);
-        let sampled = self.upload(plan)?;
-        let ns = sampled.len();
+        let n = t as i32;
+        let mut b = self.stream.launch_builder(self.pkg.get("fill_tokens")?);
+        b.arg(&mut self.s.token_ids).arg(&self.s.fill_src).arg(&self.s.tokens_out).arg(&n);
+        unsafe { b.launch(launch((t as u32).div_ceil(256), 256)) }?;
         let instrs = std::mem::take(&mut self.program.instrs);
         let mut out = Ok(());
         for ins in &instrs {
@@ -285,29 +468,71 @@ impl CudaExecutor {
             }
         }
         self.program.instrs = instrs;
-        out?;
-        if ns == 0 {
-            return Ok(Vec::new());
+        out
+    }
+
+    /// Queues `plan`: inputs, the forward pass (a graph replay for decode steps) and the copy of
+    /// its samples back to the host.
+    fn queue_step(&mut self, plan: BatchPlan, failed_loads: Vec<u64>) -> anyhow::Result<()> {
+        let k = self.next_slot;
+        self.next_slot = (k + 1) % SLOTS;
+        let n = plan.num_tokens();
+        let decode = n > 0 && plan.seqs.iter().all(|q| q.q_len == 1 && q.n_sample == 1);
+        let graph = if decode { self.graphs.iter().position(|(b, _)| *b >= n) } else { None };
+        let (t_run, ns_run) = match graph {
+            Some(i) => (self.graphs[i].0, self.graphs[i].0),
+            None => (n, plan.num_sampled()),
+        };
+        let mut top = Vec::new();
+        if n > 0 {
+            let tops = self.stage(&plan, k, t_run, ns_run)?;
+            match graph {
+                Some(i) => self.graphs[i].1 .0.launch()?,
+                None => self.forward(t_run, ns_run)?,
+            }
+            let ns = tops.len();
+            if ns > 0 {
+                let sl = &mut self.slots[k];
+                sl.tokens.from_device(&self.stream, &self.s.tokens_out.slice(0..ns), 0)?;
+                sl.logprobs.from_device(&self.stream, &self.s.logprobs_out.slice(0..ns), 0)?;
+                self.last_sampled_step = Some(plan.step);
+            }
+            // Alternatives come from the row's logits, read now, before a later step reuses them.
+            if tops.iter().any(|&k| k > 0) {
+                let v = self.spec.vocab_size;
+                let mut row = vec![0f32; v];
+                for (i, &kk) in tops.iter().enumerate() {
+                    top.push(if kk > 0 {
+                        self.stream.memcpy_dtoh(&self.s.logits.slice(i * v..(i + 1) * v), &mut row)?;
+                        insystem_core::plan::top_logprobs(&row, kk as usize)
+                    } else {
+                        Vec::new()
+                    });
+                }
+            }
+            self.slots[k].done = Some(self.stream.record_event(None)?);
         }
-        let mut toks = vec![0i32; ns];
-        let mut lps = vec![0f32; ns];
-        self.stream.memcpy_dtoh(&self.s.tokens_out.slice(0..ns), &mut toks)?;
-        self.stream.memcpy_dtoh(&self.s.logprobs_out.slice(0..ns), &mut lps)?;
-        let v = self.spec.vocab_size;
-        let mut row = vec![0f32; v];
-        let mut out = Vec::with_capacity(ns);
-        for (i, (t, l)) in toks.into_iter().zip(lps).enumerate() {
-            // Reported alternatives come from the row's logits, copied back only when asked for.
-            let k = sampled[i].3 as usize;
-            let top = if k > 0 {
-                self.stream.memcpy_dtoh(&self.s.logits.slice(i * v..(i + 1) * v), &mut row)?;
-                insystem_core::plan::top_logprobs(&row, k)
-            } else {
-                Vec::new()
-            };
-            out.push(Sampled { token: t as u32, logprob: l, top });
+        self.queued.push_back(Queued { plan, slot: k, top, failed_loads });
+        Ok(())
+    }
+
+    /// Waits for the oldest queued step and returns its result.
+    fn finish_oldest(&mut self) -> anyhow::Result<StepResult> {
+        let q = self.queued.pop_front().context("no step queued")?;
+        let ns = q.plan.num_sampled();
+        let mut sampled = Vec::with_capacity(ns);
+        if ns > 0 {
+            let sl = &mut self.slots[q.slot];
+            if let Some(e) = &sl.done {
+                e.synchronize()?;
+            }
+            for i in 0..ns {
+                sampled.push(Sampled { token: sl.tokens.view()[i] as u32, logprob: sl.logprobs.view()[i], top: q.top.get(i).cloned().unwrap_or_default() });
+            }
         }
-        Ok(out)
+        let mut res = self.rows.finish(&q.plan, &sampled)?;
+        res.failed_loads = q.failed_loads;
+        Ok(res)
     }
 
     fn run(&mut self, ins: &Instr, t: usize, ns: usize) -> anyhow::Result<()> {
@@ -472,8 +697,13 @@ impl Executor for CudaExecutor {
         CacheSpec { block_size: self.cfg.block_size, groups: self.groups.clone(), store_blocks: self.store_blocks, fingerprint: self.fingerprint.clone() }
     }
 
-    /// Runs the step and waits for it; `wait` then returns its result.
+    /// Queues the step and returns; `wait` returns results in order.
     fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()> {
+        // A full pipeline, or a step that needs a queued step's tokens on the host, waits.
+        while !self.queued.is_empty() && (self.queued.len() >= SLOTS || !self.rows.ready(&delta)) {
+            let r = self.finish_oldest()?;
+            self.done.push_back(r);
+        }
         for h in &delta.evicts {
             self.block_store.retain(|(k, _), _| k != h);
         }
@@ -490,15 +720,14 @@ impl Executor for CudaExecutor {
         }
         failed_loads.dedup();
         let plan = self.rows.apply(&delta)?;
-        let sampled = if plan.num_tokens() > 0 { self.forward(&plan)? } else { Vec::new() };
-        let mut res = self.rows.finish(&plan, &sampled)?;
-        res.failed_loads = failed_loads;
-        self.results.push_back(res);
-        Ok(())
+        self.queue_step(plan, failed_loads)
     }
 
     fn wait(&mut self) -> anyhow::Result<StepResult> {
-        self.results.pop_front().ok_or_else(|| anyhow::anyhow!("wait with no step submitted"))
+        match self.done.pop_front() {
+            Some(r) => Ok(r),
+            None => self.finish_oldest(),
+        }
     }
 }
 

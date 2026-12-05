@@ -679,7 +679,7 @@ mod tests {
     use std::collections::HashMap;
 
     use crate::kvcache::{GroupSpec, KvKind};
-    use crate::plan::Sampled;
+    use crate::plan::{BatchPlan, Sampled};
     use crate::rows::Rows;
     use crate::store::StoreIndex;
 
@@ -705,20 +705,49 @@ mod tests {
         /// Per group, the tokens in each block's slots.
         cache: Vec<HashMap<u32, Vec<u32>>>,
         store: HashMap<(BlockHash, u32), Vec<u32>>,
-        /// Every token of each live sequence.
+        /// Every token of each live sequence that a finished step returned.
         hist: HashMap<RequestId, Vec<u32>>,
+        /// Tokens run steps sampled that have not been returned yet.
+        ahead: HashMap<RequestId, Vec<u32>>,
         fail_loads: bool,
         num_loads: usize,
+        /// Steps run but not finished: plan, samples, failed loads.
+        queue: VecDeque<(BatchPlan, Vec<Sampled>, Vec<RequestId>)>,
+        done: VecDeque<StepResult>,
+        /// The last run step and what it sampled.
+        last: Option<(u64, Vec<u32>)>,
+        num_fills: usize,
     }
 
     impl FakeExec {
         fn new(s: &Scheduler, kinds: &[KvKind]) -> Self {
             assert_eq!(kinds.len(), s.kv.num_groups());
             let bs = s.kv.block_size;
-            Self { bs, kinds: kinds.to_vec(), rows: Rows::new(bs, kinds.len()), cache: vec![HashMap::new(); kinds.len()], store: HashMap::new(), hist: HashMap::new(), fail_loads: false, num_loads: 0 }
+            Self {
+                bs,
+                kinds: kinds.to_vec(),
+                rows: Rows::new(bs, kinds.len()),
+                cache: vec![HashMap::new(); kinds.len()],
+                store: HashMap::new(),
+                hist: HashMap::new(),
+                ahead: HashMap::new(),
+                fail_loads: false,
+                num_loads: 0,
+                queue: VecDeque::new(),
+                done: VecDeque::new(),
+                last: None,
+                num_fills: 0,
+            }
         }
 
-        fn step(&mut self, d: &StepDelta) -> StepResult {
+        /// Runs `d` now, as a device runs steps in order, and returns its result at `wait`.
+        fn submit(&mut self, d: &StepDelta) {
+            if !self.rows.ready(d) {
+                while let Some(x) = self.queue.pop_front() {
+                    let r = self.finish(x);
+                    self.done.push_back(r);
+                }
+            }
             let bs = self.bs;
             for h in &d.evicts {
                 self.store.retain(|(k, _), _| k != h);
@@ -739,20 +768,28 @@ mod tests {
             }
             for id in &d.finished {
                 self.hist.remove(id);
+                self.ahead.remove(id);
             }
             for n in &d.new_seqs {
                 self.hist.insert(n.id, n.tokens.clone());
             }
-            let plan = self.rows.apply(d).unwrap();
+            let mut plan = self.rows.apply(d).unwrap();
+            self.num_fills += plan.fills.len();
+            for f in &plan.fills {
+                let (step, toks) = self.last.as_ref().expect("fill with no step run");
+                assert_eq!(*step, f.step, "fill from a step other than the last run");
+                plan.token_ids[f.token as usize] = toks[f.row as usize];
+            }
+            assert!(!plan.token_ids.contains(&crate::rows::PLACEHOLDER));
             for (g, slots) in plan.slot_mapping.iter().enumerate() {
                 for (r, &slot) in slots.iter().enumerate() {
                     self.cache[g].entry(slot / bs as u32).or_insert_with(|| vec![u32::MAX; bs])[slot as usize % bs] = plan.token_ids[r];
                 }
             }
             for q in &plan.seqs {
-                let h = &self.hist[&q.seq_id];
+                let known: Vec<u32> = self.hist[&q.seq_id].iter().chain(self.ahead.get(&q.seq_id).into_iter().flatten()).copied().collect();
                 let first = (q.ctx_len - q.q_len) as usize;
-                let want = |p: usize| if p < h.len() { h[p] } else { plan.token_ids[q.q_start as usize + p - first] };
+                let want = |p: usize| if p < known.len() { known[p] } else { plan.token_ids[q.q_start as usize + p - first] };
                 for (g, &kind) in self.kinds.iter().enumerate() {
                     let lo = match kind {
                         KvKind::Full => 0,
@@ -772,31 +809,54 @@ mod tests {
                     let row = (q.q_start + q.q_len - q.n_sample + r) as usize;
                     sampled.push(Sampled { token: next(plan.token_ids[row]), logprob: 0.0, top: vec![] });
                 }
+                if q.n_sample == 1 {
+                    let t = sampled.last().unwrap().token;
+                    self.ahead.entry(q.seq_id).or_default().push(t);
+                }
             }
-            let mut res = self.rows.finish(&plan, &sampled).unwrap();
-            for r in &res.seqs {
-                self.hist.get_mut(&r.id).unwrap().extend(&r.tokens);
-            }
+            self.last = Some((plan.step, sampled.iter().map(|x| x.token).collect()));
             failed.dedup();
+            self.queue.push_back((plan, sampled, failed));
+        }
+
+        fn finish(&mut self, (plan, sampled, failed): (BatchPlan, Vec<Sampled>, Vec<RequestId>)) -> StepResult {
+            let mut res = self.rows.finish(&plan, &sampled).unwrap();
+            for (r, q) in res.seqs.iter().zip(&plan.seqs) {
+                if let Some(h) = self.hist.get_mut(&r.id) {
+                    h.extend(&r.tokens);
+                    if q.n_sample == 1 {
+                        self.ahead.get_mut(&r.id).unwrap().remove(0);
+                    }
+                }
+            }
             res.failed_loads = failed;
             res
+        }
+
+        fn wait(&mut self) -> StepResult {
+            if let Some(r) = self.done.pop_front() {
+                return r;
+            }
+            let x = self.queue.pop_front().expect("wait with no step submitted");
+            self.finish(x)
         }
     }
 
     /// Runs until no work is left, with up to `depth` steps in flight.
     fn run(s: &mut Scheduler, x: &mut FakeExec, depth: usize) -> Vec<RequestOutput> {
-        let mut queue = VecDeque::new();
         let mut all = vec![];
         for _ in 0..10_000 {
-            while queue.len() < depth {
+            while s.num_inflight() < depth {
                 let d = s.schedule();
                 if d.seqs.is_empty() && d.loads.is_empty() && d.saves.is_empty() && d.evicts.is_empty() {
                     break;
                 }
-                queue.push_back(x.step(&d));
+                x.submit(&d);
             }
-            let Some(res) = queue.pop_front() else { break };
-            all.extend(s.update(&res).unwrap());
+            if s.num_inflight() == 0 {
+                break;
+            }
+            all.extend(s.update(&x.wait()).unwrap());
         }
         assert!(!s.has_work());
         all
@@ -853,6 +913,8 @@ mod tests {
                 assert!(got.iter().all(|t| t.len() == 30), "depth {depth} k {k}");
                 if k > 0 {
                     assert!(s.spec_accepted > 30, "depth {depth}: accepted {}", s.spec_accepted);
+                } else {
+                    assert_eq!(x.num_fills > 0, depth > 1, "depth {depth}: {} fills", x.num_fills);
                 }
                 assert!(s.kv.all_free(), "depth {depth} k {k}");
                 assert_eq!(*want.get_or_insert(got.clone()), got, "depth {depth} k {k}");
