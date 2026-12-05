@@ -93,4 +93,20 @@ impl Executor for Device {
             Device::Cuda(e) => e.store_write(hash, group, data),
         }
     }
+
+    fn shared_store(&self) -> Option<insystem_core::SharedStore> {
+        match self {
+            Device::Cpu(e) => e.shared_store(),
+            Device::CpuTp(e) => e.shared_store(),
+            Device::Cuda(e) => e.shared_store(),
+        }
+    }
+
+    fn store_locate(&self, hash: &BlockHash, group: u32) -> Option<insystem_core::Located> {
+        match self {
+            Device::Cpu(e) => e.store_locate(hash, group),
+            Device::CpuTp(e) => e.store_locate(hash, group),
+            Device::Cuda(e) => e.store_locate(hash, group),
+        }
+    }
 }

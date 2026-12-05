@@ -27,7 +27,9 @@ use insystem_core::{BatchPlan, BlockCopy, CacheSpec, Executor, GroupSpec, KvKind
 use insystem_kvkey::BlockHash;
 use insystem_gpu::cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
 use insystem_gpu::cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
-use insystem_gpu::{Gemm, Graph, HostBuf, KernelPackage};
+use insystem_gpu::cudarc::driver::{result as cu, DevicePtr, DevicePtrMut};
+use insystem_gpu::{Gemm, Graph, HostBuf, KernelPackage, Mapped, SharedAlloc};
+use insystem_core::{Located, MappedStore, SharedStore, SlotPool};
 use insystem_model::{compile, Buf, Instr, Lin, ModelSpec, Program, WeightStore};
 
 use weights::{Ffn, GpuWeights};
@@ -41,8 +43,10 @@ pub struct CudaConfig {
     pub gpu_memory_utilization: f64,
     /// Replay decode steps from CUDA graphs.
     pub cuda_graphs: bool,
-    /// Host memory for the block store (0: no store).
+    /// Memory for the block store (0: no store): host memory, or with `shared_store` device
+    /// memory other processes on this machine map.
     pub kv_store_bytes: usize,
+    pub shared_store: bool,
     pub block_size: usize,
     pub max_num_batched_tokens: usize,
     pub max_num_seqs: usize,
@@ -104,6 +108,23 @@ struct Queued {
     failed_loads: Vec<u64>,
 }
 
+/// The block store.
+enum Store {
+    Host(HashMap<(BlockHash, u32), Vec<u16>>),
+    /// Fixed slots of IPC-shared device memory; `saved` marks the end of the last queued save,
+    /// which a locate waits for so readers only see written slots.
+    Device { mem: SharedAlloc, pool: SlotPool, slot_bytes: usize, entry_len: Vec<usize>, saved: Option<CudaEvent> },
+}
+
+/// A peer's device store mapped into this process.
+struct PeerStore(Mapped);
+
+impl MappedStore for PeerStore {
+    fn read(&self, spans: &[(usize, usize)]) -> anyhow::Result<Vec<Vec<u16>>> {
+        self.0.read(spans)
+    }
+}
+
 /// Steps in flight at once; one more waits for the oldest.
 const SLOTS: usize = 2;
 
@@ -136,7 +157,7 @@ pub struct CudaExecutor {
     cfg: CudaConfig,
     rows: Rows,
     /// The block store: a block's K and V for every layer of its group.
-    block_store: HashMap<(BlockHash, u32), Vec<u16>>,
+    block_store: Store,
     store_blocks: usize,
     slots: Vec<Slot>,
     next_slot: usize,
@@ -190,6 +211,7 @@ impl CudaExecutor {
         // One stream orders every copy and launch, so slices need no events of their own.
         unsafe { ctx.disable_event_tracking() };
         let stream = ctx.default_stream();
+        let (free_at_start, _) = ctx.mem_get_info()?;
         let pkg = KernelPackage::load(&ctx, &cfg.kernels)?;
         let gemm = Gemm::new(Arc::clone(&stream))?;
         let w = GpuWeights::load(&stream, &store, &spec).context("loading weights onto the GPU")?;
@@ -248,16 +270,34 @@ impl CudaExecutor {
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // Each group's entry: K and V of a block in every layer of the group.
+        let kinds: Vec<KvKind> = layers.iter().map(|l| l.0).fold(Vec::new(), |mut v, k| {
+            if !v.contains(&k) {
+                v.push(k);
+            }
+            v
+        });
+        let entry_len: Vec<usize> = kinds.iter().map(|k| layers.iter().filter(|l| l.0 == *k).map(|l| l.1 / 2 * cfg.block_size).sum()).collect();
+        let store_blocks = cfg.kv_store_bytes / (2 * entry_len.iter().sum::<usize>());
+        let block_store = if cfg.shared_store && store_blocks > 0 {
+            let slot_bytes = 2 * entry_len.iter().copied().max().unwrap_or(0);
+            let slots = store_blocks * entry_len.len();
+            Store::Device { mem: SharedAlloc::new(&ctx, slots * slot_bytes).context("allocating the shared block store")?, pool: SlotPool::new(slots), slot_bytes, entry_len, saved: None }
+        } else {
+            Store::Host(HashMap::new())
+        };
         let kv_cache_bytes = match cfg.kv_cache_bytes {
             Some(b) => b,
             None => {
-                // Room kept for cuBLAS workspaces and the decode graphs.
+                // Room kept for cuBLAS workspaces and the decode graphs. The share counts this
+                // process's memory only, so engines can split a GPU.
                 const RESERVE: usize = 1 << 30;
                 let (free, total) = ctx.mem_get_info()?;
                 let budget = (total as f64 * cfg.gpu_memory_utilization) as usize;
-                let used = total - free;
-                ensure!(budget > used + RESERVE, "--gpu-memory-utilization {} leaves no room for the KV cache: {:.1} GiB of {:.1} GiB in use", cfg.gpu_memory_utilization, used as f64 / (1u64 << 30) as f64, total as f64 / (1u64 << 30) as f64);
-                budget - used - RESERVE
+                let used = free_at_start.saturating_sub(free);
+                let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+                ensure!(budget > used + RESERVE && free > 2 * RESERVE, "--gpu-memory-utilization {} leaves no room for the KV cache: this engine uses {:.1} GiB, {:.1} GiB of {:.1} GiB free", cfg.gpu_memory_utilization, gib(used), gib(free), gib(total));
+                (budget - used - RESERVE).min(free - 2 * RESERVE)
             }
         };
         let (groups, layer_group) = plan_groups(&layers, &KvBudget { bytes: kv_cache_bytes, block_size: cfg.block_size, max_num_seqs: cfg.max_num_seqs, max_num_batched_tokens: cfg.max_num_batched_tokens, probe_blocks: 0 })?;
@@ -274,8 +314,6 @@ impl CudaExecutor {
         let program = compile(&spec, 1)?;
         let fingerprint = format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", spec.name, store.content_id(), cfg.block_size);
         let rows = Rows::new(cfg.block_size, groups.len());
-        let entry_bytes: usize = layers.iter().map(|l| l.1 * cfg.block_size).sum();
-        let store_blocks = cfg.kv_store_bytes / entry_bytes;
         let cuda_graphs = cfg.cuda_graphs;
         let mut x = Self {
             spec,
@@ -296,7 +334,7 @@ impl CudaExecutor {
             fingerprint,
             cfg,
             rows,
-            block_store: HashMap::new(),
+            block_store,
             store_blocks,
             slots,
             next_slot: 0,
@@ -365,6 +403,99 @@ impl CudaExecutor {
             at += 2 * n;
         }
         Ok(())
+    }
+
+    /// Copies block `c` from the KV cache into the store (queued on the stream when the store is
+    /// device memory).
+    fn save(&mut self, c: &BlockCopy) -> anyhow::Result<()> {
+        if let Store::Host(_) = self.block_store {
+            let data = self.read_block(c)?;
+            if let Store::Host(m) = &mut self.block_store {
+                m.insert((c.hash, c.group), data);
+            }
+            return Ok(());
+        }
+        let spans = self.block_spans(c);
+        let Store::Device { mem, pool, slot_bytes, saved, .. } = &mut self.block_store else { unreachable!() };
+        let Some(slot) = pool.insert(c.hash, c.group) else { return Ok(()) };
+        let mut at = mem.ptr() + (slot as usize * *slot_bytes) as u64;
+        let st = &self.stream;
+        for (l, r) in spans {
+            let n = 2 * r.len();
+            for cache in [&self.k_cache[l], &self.v_cache[l]] {
+                let view = cache.slice(r.clone());
+                let (src, _g) = view.device_ptr(st);
+                unsafe { cu::memcpy_dtod_async(at, src, n, st.cu_stream()) }?;
+                at += n as u64;
+            }
+        }
+        *saved = Some(st.record_event(None)?);
+        Ok(())
+    }
+
+    /// Copies the store's entry for `c` into the KV cache; false if the store lacks it.
+    fn load_block(&mut self, c: &BlockCopy) -> anyhow::Result<bool> {
+        let spans = self.block_spans(c);
+        match &self.block_store {
+            Store::Host(m) => match m.get(&(c.hash, c.group)).cloned() {
+                Some(data) => self.write_block(c, &data).map(|_| true),
+                None => Ok(false),
+            },
+            Store::Device { mem, pool, slot_bytes, .. } => {
+                let Some(slot) = pool.get(&c.hash, c.group) else { return Ok(false) };
+                let mut at = mem.ptr() + (slot as usize * *slot_bytes) as u64;
+                let st = &self.stream;
+                for (l, r) in spans {
+                    let n = 2 * r.len();
+                    for cache in [&mut self.k_cache[l], &mut self.v_cache[l]] {
+                        let mut view = cache.slice_mut(r.clone());
+                        let (dst, _g) = view.device_ptr_mut(st);
+                        unsafe { cu::memcpy_dtod_async(dst, at, n, st.cu_stream()) }?;
+                        at += n as u64;
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// A store entry, copied to the host.
+    fn entry(&self, hash: &BlockHash, group: u32) -> anyhow::Result<Option<Vec<u16>>> {
+        match &self.block_store {
+            Store::Host(m) => Ok(m.get(&(*hash, group)).cloned()),
+            Store::Device { mem, pool, slot_bytes, entry_len, .. } => {
+                let Some(slot) = pool.get(hash, group) else { return Ok(None) };
+                let mut out = vec![0u16; entry_len[group as usize]];
+                self.stream.synchronize()?;
+                unsafe { cu::memcpy_dtoh_sync(&mut out, mem.ptr() + (slot as usize * *slot_bytes) as u64) }?;
+                Ok(Some(out))
+            }
+        }
+    }
+
+    /// Writes a store entry from the host.
+    fn put_entry(&mut self, hash: BlockHash, group: u32, data: &[u16]) -> anyhow::Result<()> {
+        match &mut self.block_store {
+            Store::Host(m) => {
+                m.insert((hash, group), data.to_vec());
+            }
+            Store::Device { mem, pool, slot_bytes, entry_len, .. } => {
+                ensure!(data.len() == entry_len[group as usize], "entry of {} values for group {group}, expected {}", data.len(), entry_len[group as usize]);
+                let Some(slot) = pool.insert(hash, group) else { return Ok(()) };
+                self.stream.synchronize()?;
+                unsafe { cu::memcpy_htod_sync(mem.ptr() + (slot as usize * *slot_bytes) as u64, data) }?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens peers' device stores in this process's context.
+    pub fn store_opener(&self) -> std::sync::Arc<dyn Fn(&SharedStore) -> anyhow::Result<std::sync::Arc<dyn MappedStore>> + Send + Sync> {
+        let ctx = self.stream.context().clone();
+        std::sync::Arc::new(move |d: &SharedStore| {
+            ensure!(d.kind == "cuda", "a {} store is not CUDA memory", d.kind);
+            Ok(std::sync::Arc::new(PeerStore(Mapped::open(&ctx, &d.handle, d.bytes)?)) as std::sync::Arc<dyn MappedStore>)
+        })
     }
 
     /// Writes the step's inputs to staging slot `k`, padded to `t_run` tokens and `ns_run`
@@ -686,11 +817,24 @@ impl CudaExecutor {
 
 impl Executor for CudaExecutor {
     fn store_read(&self, hash: &BlockHash, group: u32) -> Option<Vec<u16>> {
-        self.block_store.get(&(*hash, group)).cloned()
+        self.entry(hash, group).ok().flatten()
     }
 
     fn store_write(&mut self, hash: BlockHash, group: u32, data: Vec<u16>) {
-        self.block_store.insert((hash, group), data);
+        let _ = self.put_entry(hash, group, &data);
+    }
+
+    fn shared_store(&self) -> Option<SharedStore> {
+        let Store::Device { mem, slot_bytes, entry_len, .. } = &self.block_store else { return None };
+        Some(SharedStore { kind: "cuda".into(), machine: insystem_core::pool::machine_id(), handle: mem.handle().ok()?, bytes: mem.bytes(), slot_bytes: *slot_bytes, entry_len: entry_len.clone() })
+    }
+
+    fn store_locate(&self, hash: &BlockHash, group: u32) -> Option<Located> {
+        let Store::Device { pool, saved, .. } = &self.block_store else { return None };
+        if let Some(e) = saved {
+            e.synchronize().ok()?;
+        }
+        pool.locate(hash, group)
     }
 
     fn cache_spec(&self) -> CacheSpec {
@@ -705,17 +849,18 @@ impl Executor for CudaExecutor {
             self.done.push_back(r);
         }
         for h in &delta.evicts {
-            self.block_store.retain(|(k, _), _| k != h);
+            match &mut self.block_store {
+                Store::Host(m) => m.retain(|(k, _), _| k != h),
+                Store::Device { pool, .. } => pool.remove(h),
+            }
         }
         for c in &delta.saves {
-            let data = self.read_block(c)?;
-            self.block_store.insert((c.hash, c.group), data);
+            self.save(c)?;
         }
         let mut failed_loads = Vec::new();
         for l in &delta.loads {
-            match self.block_store.get(&(l.copy.hash, l.copy.group)).cloned() {
-                Some(data) => self.write_block(&l.copy, &data)?,
-                None => failed_loads.push(l.seq),
+            if !self.load_block(&l.copy)? {
+                failed_loads.push(l.seq);
             }
         }
         failed_loads.dedup();

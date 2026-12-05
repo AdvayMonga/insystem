@@ -47,6 +47,11 @@ pub(crate) struct App {
     /// Prefill engines this engine fetches KV from.
     pub(crate) kv_peers: Vec<String>,
     pub(crate) client: reqwest::Client,
+    pub(crate) peers: crate::transfer::Peers,
+    /// This engine's KV layout; peers must have the same.
+    pub(crate) kv_fingerprint: String,
+    /// Maps a peer's GPU store, on a CUDA engine.
+    pub(crate) open_store: Option<crate::transfer::OpenStore>,
 }
 
 pub(crate) type Shared = Arc<App>;
@@ -79,8 +84,13 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     engine.sched.kv.publish_events = true;
     let adapt = (args.adapt_every_s > 0).then(|| std::time::Duration::from_secs(args.adapt_every_s));
     let stall = (args.stall_timeout_s > 0).then(|| std::time::Duration::from_secs(args.stall_timeout_s));
+    let kv_fingerprint = insystem_core::Executor::cache_spec(&engine.exec).fingerprint;
+    let open_store = match &engine.exec {
+        crate::device::Device::Cuda(e) => Some(e.store_opener()),
+        _ => None,
+    };
     let tx = engine_thread::spawn(engine, adapt, stall);
-    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false), kv_peers: args.kv_peers.iter().map(|p| p.trim_end_matches('/').to_string()).collect(), client: reqwest::Client::builder().no_proxy().connect_timeout(std::time::Duration::from_secs(2)).build()? });
+    let app = Arc::new(App { tx, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false), kv_peers: args.kv_peers.iter().map(|p| p.trim_end_matches('/').to_string()).collect(), client: reqwest::Client::builder().no_proxy().connect_timeout(std::time::Duration::from_secs(2)).build()?, peers: Default::default(), kv_fingerprint, open_store });
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     rt.block_on(async move {
         let router = Router::new()
@@ -97,6 +107,7 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
             .route("/kv/events", get(kv_events))
             .route("/kv/info", get(kv_info))
             .route("/kv/blocks", post(crate::transfer::kv_blocks))
+            .route("/kv/locate", post(crate::transfer::kv_locate))
             .layer(axum::middleware::from_fn_with_state(app.clone(), count_responses))
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;

@@ -319,7 +319,18 @@ def overload(engine, router):
     check("timeouts counted", 'insystem_requests_finished_total{reason="timeout"} 2' in str(m), str(m)[:300])
 
 
-def disagg(prefill, decode, router, prefill_proc):
+def stored_hashes(engine):
+    """Block hashes `engine` published as saved to its store, oldest first."""
+    out = []
+    for e in call(engine + "/kv/events")[1].get("events", []):
+        ev = e["event"]
+        body = next(iter(ev.values())) if isinstance(ev, dict) and len(ev) == 1 else ev
+        if isinstance(body, dict) and body.get("medium") == "store" and "parent_block_hash" in body:
+            out.extend(body["block_hashes"])
+    return out
+
+
+def disagg(prefill, decode, router, prefill_proc, log_path):
     """Disaggregated serving: the router runs each prompt on the prefill engine, the decode
     engine fetches its KV and answers exactly as a single engine would, streamed or not; with
     the prefill engine gone the decode engine computes prompts itself."""
@@ -335,6 +346,14 @@ def disagg(prefill, decode, router, prefill_proc):
     check("decode from prefilled KV, streamed", text == want["choices"][0]["message"]["content"], (text, want))
     info = call(prefill + "/kv/info")[1]
     check("prefill role", info.get("role") == "prefill", info)
+    fetched = [l.strip() for l in open(log_path) if l.startswith("kv fetched")]
+    check("same-machine peer read in place", any(" path=shared " in l and " blocks=0 " not in l for l in fetched), fetched)
+    hashes = stored_hashes(prefill)[:4]
+    status, located = call(prefill + "/kv/locate", {"hashes": hashes})
+    req = urllib.request.Request(prefill + "/kv/blocks", data=json.dumps({"hashes": hashes}).encode(), headers={"content-type": "application/json"})
+    raw = urllib.request.urlopen(req, timeout=30).read()
+    entries = len(located.get("located", [])) if status == 200 else -1
+    check("store located and served as bytes", entries > 0 and len(raw) > 24 * entries, (status, entries, len(raw), hashes))
     status, r = call(decode + "/v1/completions", {"prompt": "x", "max_tokens": 1}, headers={"x-kv-source": "http://127.0.0.1:1"})
     check("unlisted kv source ignored", status == 200, (status, r))
     prefill_proc.kill()
@@ -381,7 +400,8 @@ def main():
         overload(small, small_router)
         wait_ready(pre, prep)
         wait_ready(dec, decp)
-        disagg(pre, dec, drouter, prep)
+        log.flush()
+        disagg(pre, dec, drouter, prep, os.path.join(work, "engine.log"))
     finally:
         for p in (eng, rtr, sml, srtr, prep, decp, drtr):
             if p.poll() is None:

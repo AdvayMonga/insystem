@@ -6,6 +6,7 @@
 //! [`insystem_core::BatchPlan`], samples, and can swap kernels on the live engine after checking
 //! the new ones against the current ones on a probe batch.
 
+pub mod blockstore;
 pub mod comm;
 pub mod executor;
 pub mod profile;

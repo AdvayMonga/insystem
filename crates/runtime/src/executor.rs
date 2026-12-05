@@ -12,6 +12,7 @@ use insystem_kernels::ops::{self, RopeTable};
 use insystem_kernels::par::{par_for, SendPtr};
 use insystem_kernels::{KernelSet, PackedWeight};
 
+use crate::blockstore::BlockStore;
 use crate::profile::Profile;
 use insystem_model::{compile, Activation, Buf, FfnSpec, Instr, Lin, ModelSpec, Program, Routing, Shard, WeightStore};
 use crate::comm::Comm;
@@ -30,6 +31,8 @@ pub struct ExecutorConfig {
     pub matmul: String,
     pub attention: String,
     pub profile: bool,
+    /// Keep the block store in shared memory that decode engines on this machine read in place.
+    pub shared_store: bool,
 }
 
 impl Default for ExecutorConfig {
@@ -44,6 +47,7 @@ impl Default for ExecutorConfig {
             matmul: insystem_kernels::registry::DEFAULT_MATMUL.into(),
             attention: insystem_kernels::registry::DEFAULT_ATTENTION.into(),
             profile: false,
+            shared_store: false,
         }
     }
 }
@@ -94,7 +98,7 @@ pub struct CpuExecutor {
     bufs: Bufs,
     rows: Rows,
     /// The block store: a block's K and V for every layer of its group.
-    block_store: HashMap<(BlockHash, u32), Vec<u16>>,
+    block_store: BlockStore,
     store_blocks: usize,
     results: VecDeque<StepResult>,
     pub profile: Option<Profile>,
@@ -159,7 +163,13 @@ impl CpuExecutor {
         let rows = Rows::new(cfg.block_size, groups.len());
         let entry_bytes: usize = spec.layers.iter().map(|l| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim * cfg.block_size).sum();
         let store_blocks = cfg.kv_store_bytes / entry_bytes;
-        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store: HashMap::new(), store_blocks, results: VecDeque::new(), profile, shard, comm })
+        let block_store = if cfg.shared_store {
+            let entry_len = (0..groups.len()).map(|g| spec.layers.iter().zip(&layer_group).filter(|(_, &lg)| lg == g).map(|(l, _)| 2 * l.attn.n_kv_heads * l.attn.head_dim * cfg.block_size).sum()).collect();
+            BlockStore::shared(store_blocks, entry_len)?
+        } else {
+            BlockStore::Local(HashMap::new())
+        };
+        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store, store_blocks, results: VecDeque::new(), profile, shard, comm })
     }
 
     pub fn config(&self) -> &ExecutorConfig {
@@ -499,11 +509,19 @@ impl CpuExecutor {
 
 impl Executor for CpuExecutor {
     fn store_read(&self, hash: &BlockHash, group: u32) -> Option<Vec<u16>> {
-        self.block_store.get(&(*hash, group)).cloned()
+        self.block_store.get(hash, group)
     }
 
     fn store_write(&mut self, hash: BlockHash, group: u32, data: Vec<u16>) {
-        self.block_store.insert((hash, group), data);
+        self.block_store.put(hash, group, &data);
+    }
+
+    fn shared_store(&self) -> Option<insystem_core::SharedStore> {
+        self.block_store.describe()
+    }
+
+    fn store_locate(&self, hash: &BlockHash, group: u32) -> Option<insystem_core::Located> {
+        self.block_store.locate(hash, group)
     }
 
     fn cache_spec(&self) -> CacheSpec {
@@ -518,15 +536,15 @@ impl Executor for CpuExecutor {
     /// Runs the step to completion; `wait` then returns its result.
     fn submit(&mut self, delta: StepDelta) -> anyhow::Result<()> {
         for h in &delta.evicts {
-            self.block_store.retain(|(k, _), _| k != h);
+            self.block_store.remove(h);
         }
         for c in &delta.saves {
             let data = self.read_block(c);
-            self.block_store.insert((c.hash, c.group), data);
+            self.block_store.put(c.hash, c.group, &data);
         }
         let mut failed_loads = Vec::new();
         for l in &delta.loads {
-            match self.block_store.get(&(l.copy.hash, l.copy.group)).cloned() {
+            match self.block_store.get(&l.copy.hash, l.copy.group) {
                 Some(data) => self.write_block(&l.copy, &data),
                 None => failed_loads.push(l.seq),
             }

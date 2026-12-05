@@ -115,6 +115,24 @@ impl<E: Executor> Engine<E> {
         out
     }
 
+    /// Where the shared store holds each block of the prefix `hashes`, up to the first block it
+    /// lacks in any group.
+    pub fn locate(&self, hashes: &[BlockHash]) -> Vec<crate::Located> {
+        let groups: Vec<u64> = {
+            let store = self.sched.store.lock().expect("store index lock");
+            hashes.iter().map(|h| store.groups(h)).collect()
+        };
+        let mut out = Vec::new();
+        for (h, mask) in hashes.iter().zip(groups) {
+            let found: Option<Vec<crate::Located>> = (0..64u32).filter(|g| mask & (1 << g) != 0).map(|g| self.exec.store_locate(h, g)).collect();
+            match found {
+                Some(f) if !f.is_empty() => out.extend(f),
+                _ => break,
+            }
+        }
+        out
+    }
+
     /// Puts blocks another engine exported into this engine's store, in prefix order; later
     /// requests over that prefix load them as a store hit.
     pub fn import(&mut self, blocks: Vec<ExportedBlock>) {

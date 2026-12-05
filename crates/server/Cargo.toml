@@ -30,6 +30,7 @@ reqwest = { version = "0.12", default-features = false, features = ["stream", "r
 futures-util = "0.3"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 toml = "0.8"
+memmap2 = "0.9"
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 llguidance = "1.9.1"
 toktrie_hf_tokenizers = "1.9.1"

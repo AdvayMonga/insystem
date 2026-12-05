@@ -129,4 +129,14 @@ pub trait Executor {
 
     /// Puts bytes another engine exported into the block store.
     fn store_write(&mut self, _hash: BlockHash, _group: u32, _data: Vec<u16>) {}
+
+    /// The block store, when other processes on this machine can map it.
+    fn shared_store(&self) -> Option<crate::SharedStore> {
+        None
+    }
+
+    /// Where an entry of the shared store is.
+    fn store_locate(&self, _hash: &BlockHash, _group: u32) -> Option<crate::Located> {
+        None
+    }
 }

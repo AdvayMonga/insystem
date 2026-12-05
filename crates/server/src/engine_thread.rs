@@ -27,6 +27,8 @@ pub enum Cmd {
     Export { hashes: Vec<BlockHash>, reply: oneshot::Sender<Vec<ExportedBlock>> },
     /// Blocks another engine exported, into the block store.
     Import(Vec<ExportedBlock>),
+    /// Where the shared store holds these hashes' entries, up to the first it lacks.
+    Locate { hashes: Vec<BlockHash>, reply: oneshot::Sender<Vec<insystem_core::Located>> },
 }
 
 /// Puts `next` into effect: its kernels, if it names any, only once they pass the probe check.
@@ -187,6 +189,9 @@ fn serve(mut engine: Engine<Device>, adapt: Option<Duration>, rx: mpsc::Receiver
                 let _ = reply.send(engine.export(&hashes));
             }
             Cmd::Import(blocks) => engine.import(blocks),
+            Cmd::Locate { hashes, reply } => {
+                let _ = reply.send(engine.locate(&hashes));
+            }
                 Cmd::SwapKernels { matmul, attention, tol, reply } => {
                     let r = KernelSet::by_names(&matmul, &attention).and_then(|ks| engine.exec.swap_kernels(ks, tol).map_err(|e| e.to_string()));
                     let _ = reply.send(r);
@@ -210,6 +215,8 @@ fn serve(mut engine: Engine<Device>, adapt: Option<Duration>, rx: mpsc::Receiver
                         "groups": spec.groups,
                         "store_blocks": spec.store_blocks,
                         "role": if engine.sched.cfg.save_finished { "prefill" } else { "prefill_and_decode" },
+                        "fingerprint": spec.fingerprint,
+                        "shared_store": insystem_core::Executor::shared_store(&engine.exec),
                     }));
                 }
                 Cmd::Stats(reply) => {

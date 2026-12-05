@@ -518,3 +518,38 @@ that block, and the fingerprint names the split so differently split engines nev
 - Expert parallelism here reduces with an all-reduce, each rank routing every token: simple and
   right at small batch. All-to-all dispatch, which sends each token only to the ranks holding
   its experts, is the next step for large batches, behind the same pass and `Comm`.
+
+**D55. On CUDA a step is queued, not run: the host plans step N+1 while the GPU runs step N,
+and decode steps replay CUDA graphs.** `submit` stages the step's inputs in one of two
+page-locked slots, queues the copies, the forward pass and the copy of its samples back, and
+returns; `wait` blocks on that step's event (vLLM's async scheduling, SGLang's overlap
+scheduler). Pageable copies would synchronize the stream, so every per-step copy goes through
+the slots.
+- The core already scheduled ahead of known tokens (D29); the executor's `Rows` now does too. A
+  row sampled without drafts holds a placeholder, and the next step lists it in `fills`: a
+  kernel copies the previous step's sampled token into the input on the device. A sequence with
+  drafts in flight, or asking for drafts, waits for the step before it (`Rows::ready`), since
+  its next input depends on how many were accepted.
+- Steps where every sequence feeds one token and samples one replay a graph captured at load
+  for the next larger batch size (1, 2, 4, 8, then multiples of 16). Padding rows read KV slot
+  -1, which the KV write skips, and their samples are discarded.
+- The KV cache takes `--gpu-memory-utilization` (0.9) of the GPU, counting only this process's
+  memory, less the weights, scratch, the shared store and 1 GiB for cuBLAS and the graphs.
+- `tools/gpu-golden.sh` holds every mode (eager or graphs, depth 1 or 2, chunked, preempted,
+  store hits) to the transformers equivalence check of D40.
+
+**D56. A decode engine reads a prefill engine on its machine in place.** Moving a prompt's KV
+as HTTP bytes costs more than computing it for long prompts (gpt-oss-120b holds ~74 KB per
+token). A prefill engine's store is therefore memory other processes map: on a GPU an IPC
+allocation the KV cache is saved into by device copies queued on the stream, on the CPU a
+`/dev/shm` file. `/kv/info` publishes it (with the machine's boot id); the decode engine maps
+it once, locates the prompt's entries (`POST /kv/locate`: slot and generation), copies them out,
+and locates them again, keeping only the leading blocks whose slots were not rewritten
+meanwhile. No pins, leases or cleanup across processes: a slot's generation changes on every
+write and free. Peers on other machines, or of another device kind, get bytes (D53). A peer
+whose KV layout fingerprint differs is not used.
+- The decode engine still copies into its own host store and loads from there, so the store
+  stays the one admission path; copying straight into the decode engine's KV cache is the next
+  step, measured on the GPU.
+- The CPU file is unlinked at creation and read through `/proc/<pid>/fd`, so it goes away with
+  the process however it ends.
