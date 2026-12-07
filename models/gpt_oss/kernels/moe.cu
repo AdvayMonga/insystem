@@ -41,6 +41,7 @@ __device__ __forceinline__ float mxfp4_dot_f32(const uint8_t* blocks, const uint
 
 // The k largest of each token's router logits, and their softmax. Grid: tokens; block: 32.
 extern "C" __global__ void topk_softmax(const float* logits, int* idx, float* w, int n_experts, int k) {
+    pdl_wait();
     if (threadIdx.x != 0) return;
     const float* l = logits + (size_t)blockIdx.x * n_experts;
     int* oi = idx + (size_t)blockIdx.x * k;
@@ -63,6 +64,7 @@ extern "C" __global__ void topk_softmax(const float* logits, int* idx, float* w,
 // gu[(t k + j), o] = W_gate_up[e] row o . x[t] + bias, for e = idx[t k + j], o < 2 inter.
 // Grid: (tokens * k, ceil(2 inter / 256)); block: 256.
 extern "C" __global__ void moe_gate_up_mxfp4(const __nv_bfloat16* x, const int* idx, const uint8_t* blocks, const uint8_t* scales, const __nv_bfloat16* bias, float* gu, int hidden, int inter, int k) {
+    pdl_wait();
     int pair = blockIdx.x, o = blockIdx.y * blockDim.x + threadIdx.x;
     if (o >= 2 * inter) return;
     size_t e = idx[pair];
@@ -73,6 +75,7 @@ extern "C" __global__ void moe_gate_up_mxfp4(const __nv_bfloat16* x, const int* 
 // act[p, i] = (clamp(up, -limit, limit) + 1) * g * sigmoid(alpha g), g = min(gate, limit), with
 // gate and up alternating in gu. Grid: tokens * k; block: 256.
 extern "C" __global__ void clamped_swiglu(const float* gu, float* act, int inter, float alpha, float limit) {
+    pdl_wait();
     const float* r = gu + (size_t)blockIdx.x * 2 * inter;
     float* o = act + (size_t)blockIdx.x * inter;
     for (int i = threadIdx.x; i < inter; i += blockDim.x) {
@@ -83,6 +86,7 @@ extern "C" __global__ void clamped_swiglu(const float* gu, float* act, int inter
 
 // y[p, o] = W_down[e] row o . act[p] + bias, for o < hidden. Grid: (tokens * k, ceil(hidden / 256)); block: 256.
 extern "C" __global__ void moe_down_mxfp4(const float* act, const int* idx, const uint8_t* blocks, const uint8_t* scales, const __nv_bfloat16* bias, float* y, int hidden, int inter) {
+    pdl_wait();
     int pair = blockIdx.x, o = blockIdx.y * blockDim.x + threadIdx.x;
     if (o >= hidden) return;
     size_t e = idx[pair];
@@ -92,6 +96,7 @@ extern "C" __global__ void moe_down_mxfp4(const float* act, const int* idx, cons
 
 // delta[t] = sum over j of w[t k + j] * y[t k + j]. Grid: tokens; block: 256.
 extern "C" __global__ void moe_combine(const float* y, const float* w, float* delta, int hidden, int k) {
+    pdl_wait();
     float* o = delta + (size_t)blockIdx.x * hidden;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         float s = 0.f;

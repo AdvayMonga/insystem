@@ -616,7 +616,13 @@ a kernel package and the decode graphs captured from them.
 - The base forward pass is compiled into the same binary (`INSYSTEM_AB_BASE=DIR` at build,
   `tools/ab-base.sh REF ARCH` exports a commit's model directory and builds both kernel
   packages). Unset, the base is this checkout's own, which makes the run an A/A.
-- Both plans share the weights on the GPU, so a candidate cannot yet change a weight layout.
+- The directory also holds `weights.rs` (the layouts the kernels read, and their loading) and
+  the forward pass's own working buffers, so a candidate can change either. The executor keeps
+  what is the engine's: the staged inputs, the logits and samples, and the KV cache. A base
+  whose `weights.rs` differs loads its own weights; otherwise both plans share one copy.
+- Launches go through `insystem_gpu::kernel`, which takes arguments by value and a shape per
+  launch, including programmatic dependent launch (D58). Every kernel begins with `pdl_wait()`
+  and is launched as a dependent.
 - Op times come from a second set of decode graphs that record an event before each op, replayed
   for one step in eight; whole-step times come from the plain graphs on the other steps.
 - The bench refuses to run while another process computes on the GPU: Whetstone saw a serving

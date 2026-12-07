@@ -8,6 +8,7 @@ __device__ __forceinline__ size_t kv_offset(int block, int g, int slot, int n_kv
 
 // Writes each token's k and v (from qkv, f32) into its slot. Grid: tokens; block: n_kv * d or fewer.
 extern "C" __global__ void kv_write_bf16(const float* qkv, const int* slots, __nv_bfloat16* kc, __nv_bfloat16* vc, int n_heads, int n_kv, int d, int bs) {
+    pdl_wait();
     const float* row = qkv + (size_t)blockIdx.x * (n_heads + 2 * n_kv) * d;
     int slot = slots[blockIdx.x], block = slot / bs, s = slot % bs;
     if (slot < 0) return;
@@ -28,6 +29,7 @@ extern "C" __global__ void attention_bf16(const float* qkv, const int* positions
     __shared__ float s32[32];
     __shared__ float q[128];
     __shared__ float acc[128][33];
+    pdl_wait();
     int t = blockIdx.x, h = blockIdx.y, g = h / (n_heads / n_kv);
     const float* qrow = qkv + (size_t)t * (n_heads + 2 * n_kv) * d + h * d;
     for (int j = threadIdx.x; j < d; j += blockDim.x) q[j] = qrow[j] * scale;

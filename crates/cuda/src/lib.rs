@@ -1,4 +1,5 @@
-//! The CUDA executor: runs a model's forward pass (`models/<model>/forward.rs`) on one GPU.
+//! The CUDA executor: runs a model directory (`models/<model>`: weights, forward pass and
+//! kernels) on one GPU.
 //!
 //! Dense matmuls go through cuBLAS; every other op is a kernel from the kernel package. The
 //! residual stream, projection outputs and routing are f32; weights, the KV cache and matmul
@@ -19,13 +20,12 @@ mod forward;
 mod plan;
 mod staging;
 mod store;
-mod weights;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Context};
+use anyhow::{ensure, Context};
 use insystem_core::kvcache::{plan_groups, KvBudget};
 use insystem_core::{BlockCopy, BlockStore, CacheSpec, Executor, GroupSpec, KvKind, OpTimes, Rows, StepDelta, StepResult};
 use insystem_gpu::cudarc::driver::{CudaContext, CudaSlice, CudaStream};
@@ -33,12 +33,12 @@ use insystem_gpu::cudarc::driver::{result as cu, DevicePtr, DevicePtrMut};
 use insystem_gpu::{Gemm, HostBuf, KernelPackage};
 use insystem_model::{ModelSpec, WeightStore};
 
-use forward::{rope_frequencies, Scratch};
+use forward::StepIo;
 use plan::{Marks, Plan};
-pub use plan::{BASE_FORWARD_ID, FORWARD_ID, GIT_SHA};
+use plan::Source;
+pub use plan::{BASE_MODEL_ID, GIT_SHA, MODEL_ID};
 use staging::{Queued, Slot, SLOTS};
 use store::DeviceStore;
-use weights::{Ffn, GpuWeights};
 
 #[derive(Clone, Debug)]
 pub struct CudaConfig {
@@ -70,14 +70,11 @@ pub struct CudaExecutor {
     plan: Plan,
     /// The plan decode steps are also replayed under, and which answers requests, when comparing.
     base: Option<Plan>,
-    w: GpuWeights,
     k_cache: Vec<CudaSlice<u16>>,
     v_cache: Vec<CudaSlice<u16>>,
     groups: Vec<GroupSpec>,
     layer_group: Vec<usize>,
-    inv_freq: CudaSlice<f32>,
-    rope_scale: f32,
-    s: Scratch,
+    io: StepIo,
     max_tokens: usize,
     max_sampled: usize,
     fingerprint: String,
@@ -101,10 +98,10 @@ pub struct CudaExecutor {
 }
 
 impl CudaExecutor {
-    /// The forward-pass source and kernel package of the current plan, and of the base plan
-    /// when there is one: `(forward id, kernel package id)`.
+    /// The model source and kernel package of the current plan, and of the base plan when there
+    /// is one: `(model id, kernel package id)`.
     pub fn plan_ids(&self) -> ((&'static str, &str), Option<(&'static str, &str)>) {
-        ((FORWARD_ID, &self.plan.pkg.id), self.base.as_ref().map(|b| (BASE_FORWARD_ID, b.pkg.id.as_str())))
+        ((MODEL_ID, &self.plan.pkg.id), self.base.as_ref().map(|b| (BASE_MODEL_ID, b.pkg.id.as_str())))
     }
 
     pub fn load(dir: &Path, cfg: CudaConfig) -> anyhow::Result<Self> {
@@ -116,41 +113,23 @@ impl CudaExecutor {
         // Its own stream: the legacy default stream cannot be captured into a graph.
         let stream = ctx.new_stream()?;
         let (free_at_start, _) = ctx.mem_get_info()?;
-        let plan = Plan::current(KernelPackage::load(&ctx, &cfg.kernels)?);
-        let base = match &cfg.base_kernels {
-            Some(dir) => Some(Plan::base(KernelPackage::load(&ctx, dir)?)),
-            None => None,
-        };
         let gemm = Gemm::new(Arc::clone(&stream))?;
-        let w = GpuWeights::load(&stream, &store, &spec).context("loading weights onto the GPU")?;
         let a0 = &spec.layers[0].attn;
         ensure!(spec.layers.iter().all(|l| l.attn.head_dim == a0.head_dim && l.attn.head_dim <= 128 && l.attn.n_heads == a0.n_heads && l.attn.n_kv_heads == a0.n_kv_heads), "the CUDA executor needs one attention shape with head_dim <= 128");
         let t = cfg.max_num_batched_tokens;
         // Every row of a step can be sampled: drafts are verified by sampling each of them.
         let max_sampled = t;
-        let h = spec.hidden;
-        let qkv_n = (a0.n_heads + 2 * a0.n_kv_heads) * a0.head_dim;
-        let Some(Ffn::Moe { n_experts, top_k, inter, .. }) = w.layers.first().map(|l| &l.ffn) else { bail!("no MoE layer") };
-        let (n_experts, top_k, inter) = (*n_experts, *top_k, *inter);
+        let src = Source { stream: &stream, store: &store, spec: &spec, max_tokens: t, max_sampled };
+        let plan = Plan::current(&src, KernelPackage::load(&ctx, &cfg.kernels)?)?;
+        let base = match &cfg.base_kernels {
+            Some(dir) => Some(Plan::base(&src, KernelPackage::load(&ctx, dir)?, &plan)?),
+            None => None,
+        };
         let max_blocks_per_seq = cfg.max_model_len.div_ceil(cfg.block_size) + 1;
         let layers: Vec<(KvKind, usize)> = spec.layers.iter().map(|l| (l.attn.sliding_window.map_or(KvKind::Full, KvKind::Window), 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim)).collect();
         let num_groups = layers.iter().enumerate().filter(|(i, l)| !layers[..*i].iter().any(|p| p.0 == l.0)).count();
         let words = spec.vocab_size.div_ceil(32);
-        let s = Scratch {
-            resid: stream.alloc_zeros(t * h)?,
-            normed: stream.alloc_zeros(t * h)?,
-            qkv: stream.alloc_zeros(t * qkv_n)?,
-            attn: stream.alloc_zeros(t * a0.n_heads * a0.head_dim)?,
-            delta: stream.alloc_zeros(t * h)?,
-            last: stream.alloc_zeros(max_sampled * h)?,
-            last_bf16: stream.alloc_zeros(max_sampled * h)?,
-            logits: stream.alloc_zeros(max_sampled * spec.vocab_size)?,
-            router: stream.alloc_zeros(t * n_experts)?,
-            topk_idx: stream.alloc_zeros(t * top_k)?,
-            topk_w: stream.alloc_zeros(t * top_k)?,
-            gate_up: stream.alloc_zeros(t * top_k * 2 * inter)?,
-            act: stream.alloc_zeros(t * top_k * inter)?,
-            expert_out: stream.alloc_zeros(t * top_k * h)?,
+        let io = StepIo {
             token_ids: stream.alloc_zeros(t)?,
             fill_src: stream.alloc_zeros(t)?,
             positions: stream.alloc_zeros(t)?,
@@ -162,6 +141,7 @@ impl CudaExecutor {
             seeds: stream.alloc_zeros(max_sampled)?,
             masked: stream.alloc_zeros(max_sampled)?,
             allow: stream.alloc_zeros(max_sampled * words)?,
+            logits: stream.alloc_zeros(max_sampled * spec.vocab_size)?,
             tokens_out: stream.alloc_zeros(max_sampled)?,
             logprobs_out: stream.alloc_zeros(max_sampled)?,
         };
@@ -212,8 +192,6 @@ impl CudaExecutor {
             k_cache.push(stream.alloc_zeros::<u16>(n)?);
             v_cache.push(stream.alloc_zeros::<u16>(n)?);
         }
-        let (inv, rope_scale) = rope_frequencies(&spec, a0.head_dim);
-        let inv_freq = stream.clone_htod(&inv)?;
         let fingerprint = format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", spec.name, store.content_id(), cfg.block_size);
         let rows = Rows::new(cfg.block_size, groups.len());
         let cuda_graphs = cfg.cuda_graphs;
@@ -224,14 +202,11 @@ impl CudaExecutor {
             gemm,
             plan,
             base,
-            w,
             k_cache,
             v_cache,
             groups,
             layer_group,
-            inv_freq,
-            rope_scale,
-            s,
+            io,
             max_tokens: t,
             max_sampled,
             fingerprint,

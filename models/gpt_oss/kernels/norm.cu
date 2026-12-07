@@ -3,6 +3,7 @@
 
 // out[t] = bf16(x[t] / rms(x[t]) * w). Grid: tokens; block: 256.
 extern "C" __global__ void rmsnorm_bf16(const float* x, const __nv_bfloat16* w, __nv_bfloat16* out, int hidden, float eps) {
+    pdl_wait();
     __shared__ float s32[32];
     const float* row = x + (size_t)blockIdx.x * hidden;
     float ss = 0.f;
@@ -14,6 +15,7 @@ extern "C" __global__ void rmsnorm_bf16(const float* x, const __nv_bfloat16* w, 
 
 // resid[t] += delta[t]; out[t] = bf16(rmsnorm(resid[t]) * w). Grid: tokens; block: 256.
 extern "C" __global__ void add_rmsnorm_bf16(float* resid, const float* delta, const __nv_bfloat16* w, __nv_bfloat16* out, int hidden, float eps) {
+    pdl_wait();
     __shared__ float s32[32];
     float* row = resid + (size_t)blockIdx.x * hidden;
     const float* d = delta + (size_t)blockIdx.x * hidden;

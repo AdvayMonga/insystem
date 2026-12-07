@@ -1,4 +1,4 @@
-//! Step scratch, RoPE frequencies, and the entry to a plan's forward pass.
+//! A step's device inputs and outputs, RoPE frequencies, and the entry to a plan's forward pass.
 
 use std::sync::Arc;
 
@@ -8,23 +8,9 @@ use insystem_model::ModelSpec;
 
 use crate::CudaExecutor;
 
-/// Step scratch, sized once for the largest step.
-pub(crate) struct Scratch {
-    pub(crate) resid: CudaSlice<f32>,
-    pub(crate) normed: CudaSlice<u16>,
-    pub(crate) qkv: CudaSlice<f32>,
-    pub(crate) attn: CudaSlice<u16>,
-    pub(crate) delta: CudaSlice<f32>,
-    pub(crate) last: CudaSlice<f32>,
-    pub(crate) last_bf16: CudaSlice<u16>,
-    pub(crate) logits: CudaSlice<f32>,
-    pub(crate) router: CudaSlice<f32>,
-    pub(crate) topk_idx: CudaSlice<i32>,
-    pub(crate) topk_w: CudaSlice<f32>,
-    pub(crate) gate_up: CudaSlice<f32>,
-    pub(crate) act: CudaSlice<f32>,
-    pub(crate) expert_out: CudaSlice<f32>,
-    // The step's inputs.
+/// A step's inputs and outputs on the device, sized once for the largest step. The executor
+/// stages the inputs; the forward pass writes the logits and samples.
+pub(crate) struct StepIo {
     pub(crate) token_ids: CudaSlice<i32>,
     /// Per token, the previous step's sampled row its id comes from, or -1.
     pub(crate) fill_src: CudaSlice<i32>,
@@ -38,6 +24,7 @@ pub(crate) struct Scratch {
     /// Per sampled row: whether `allow` limits it, and its bitmask of allowed tokens.
     pub(crate) masked: CudaSlice<i32>,
     pub(crate) allow: CudaSlice<u32>,
+    pub(crate) logits: CudaSlice<f32>,
     pub(crate) tokens_out: CudaSlice<i32>,
     pub(crate) logprobs_out: CudaSlice<f32>,
 }
@@ -76,9 +63,13 @@ impl CudaExecutor {
     /// `ns` sampled rows.
     pub(crate) fn forward(&mut self, base: bool, t: usize, ns: usize) -> anyhow::Result<()> {
         ensure!(t <= self.max_tokens, "step of {t} tokens exceeds {}", self.max_tokens);
-        let p = if base { self.base.as_ref().context("no base plan")? } else { &self.plan };
-        let (run, pkg) = (p.run, Arc::clone(&p.pkg));
-        run(self, &pkg, t, ns)
+        let p = if base { self.base.as_mut().context("no base plan")? } else { &mut self.plan };
+        let (run, pkg, w) = (p.run, Arc::clone(&p.pkg), Arc::clone(&p.weights));
+        let mut s = p.scratch.take().context("a forward pass inside a forward pass")?;
+        let ran = run(self, &pkg, &*w, &mut *s, t, ns);
+        let p = if base { self.base.as_mut().context("no base plan")? } else { &mut self.plan };
+        p.scratch = Some(s);
+        ran
     }
 }
 

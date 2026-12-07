@@ -1,4 +1,4 @@
-//! The model's weights on the GPU, in the layouts the kernels read.
+// gpt-oss's weights on the GPU, in the layouts the kernels beside this file read.
 
 use std::sync::Arc;
 
@@ -39,7 +39,7 @@ pub struct LayerWeights {
     pub ffn: Ffn,
 }
 
-pub struct GpuWeights {
+pub struct Weights {
     pub embed: CudaSlice<u16>,
     pub final_norm: CudaSlice<u16>,
     pub lm_head: CudaSlice<u16>,
@@ -60,7 +60,7 @@ fn bytes(st: &Arc<CudaStream>, store: &WeightStore, name: &str) -> anyhow::Resul
     Ok(st.clone_htod(t.bytes)?)
 }
 
-impl GpuWeights {
+impl Weights {
     pub fn load(st: &Arc<CudaStream>, store: &WeightStore, spec: &ModelSpec) -> anyhow::Result<Self> {
         let pre = &spec.weight_prefix;
         let mut layers = Vec::with_capacity(spec.layers.len());

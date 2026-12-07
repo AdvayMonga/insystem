@@ -4,6 +4,13 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
+// Programmatic dependent launch. A kernel launched as a dependent starts before the kernel ahead
+// of it on the stream has finished; pdl_wait() blocks until that kernel ends or calls
+// pdl_release(). Wait before touching anything the earlier kernel reads or writes. Both do
+// nothing in a kernel launched the ordinary way.
+__device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+__device__ __forceinline__ void pdl_release() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+
 __device__ __forceinline__ float bf(const __nv_bfloat16 x) { return __bfloat162float(x); }
 
 // Sum over a block of up to 1024 threads; every thread gets the result.

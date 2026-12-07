@@ -66,7 +66,7 @@ impl Device for CudaExecutor {
 
     fn kernels(&self) -> Value {
         let (current, base) = self.plan_ids();
-        let plan = |(forward, kernels): (&str, &str)| json!({"forward": forward, "kernels": kernels});
+        let plan = |(model, kernels): (&str, &str)| json!({"model": model, "kernels": kernels});
         json!({"engine": insystem_cuda::GIT_SHA, "current": plan(current), "base": base.map(plan)})
     }
 

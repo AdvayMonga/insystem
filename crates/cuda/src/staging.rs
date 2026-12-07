@@ -70,11 +70,11 @@ impl CudaExecutor {
     pub(crate) fn capture_graphs(&mut self) -> anyhow::Result<()> {
         let max = self.cfg.max_num_seqs.min(self.max_tokens);
         let sizes = graph_sizes(max);
-        self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.s.fill_src)?;
+        self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.io.fill_src)?;
         for g in 0..self.groups.len() {
-            self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.s.slots[g])?;
+            self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.io.slots[g])?;
         }
-        self.stream.memcpy_htod(&(0..max as i32).collect::<Vec<_>>(), &mut self.s.sample_rows.slice_mut(0..max))?;
+        self.stream.memcpy_htod(&(0..max as i32).collect::<Vec<_>>(), &mut self.io.sample_rows.slice_mut(0..max))?;
         let op_timed = self.times.is_some() && self.base.is_none();
         for &b in &sizes {
             let (graph, _) = self.capture(false, false, b)?;
@@ -159,7 +159,7 @@ impl CudaExecutor {
         for g in 0..self.groups.len() {
             r_slots.push(put(b, &mut at, plan.slot_mapping[g].iter().map(|&x| x as i32).chain(std::iter::repeat_n(-1, pad))));
             let t = &plan.block_tables[g];
-            ensure!(t.len() <= self.s.tables[g].len(), "block tables exceed their buffer");
+            ensure!(t.len() <= self.io.tables[g].len(), "block tables exceed their buffer");
             r_tables.push(put(b, &mut at, t.iter().map(|&x| x as i32)));
         }
         let extra = ns_run - sampled.len();
@@ -167,18 +167,18 @@ impl CudaExecutor {
         let r_masked = put(b, &mut at, sampled.iter().map(|s| s.3.is_some() as i32).chain(std::iter::repeat_n(0, extra)));
         let r_temp = put(sl.f32s.host(), &mut 0, sampled.iter().map(|s| s.1).chain(std::iter::repeat_n(0.0, extra)));
         let r_seed = put(sl.u64s.host(), &mut 0, sampled.iter().map(|s| s.2).chain(std::iter::repeat_n(0, extra)));
-        sl.i32s.to_device(st, r_ids, &mut self.s.token_ids)?;
-        sl.i32s.to_device(st, r_fill, &mut self.s.fill_src)?;
-        sl.i32s.to_device(st, r_pos, &mut self.s.positions)?;
-        sl.i32s.to_device(st, r_bt, &mut self.s.tok_bt)?;
+        sl.i32s.to_device(st, r_ids, &mut self.io.token_ids)?;
+        sl.i32s.to_device(st, r_fill, &mut self.io.fill_src)?;
+        sl.i32s.to_device(st, r_pos, &mut self.io.positions)?;
+        sl.i32s.to_device(st, r_bt, &mut self.io.tok_bt)?;
         for g in 0..self.groups.len() {
-            sl.i32s.to_device(st, r_slots[g].clone(), &mut self.s.slots[g])?;
-            sl.i32s.to_device(st, r_tables[g].clone(), &mut self.s.tables[g])?;
+            sl.i32s.to_device(st, r_slots[g].clone(), &mut self.io.slots[g])?;
+            sl.i32s.to_device(st, r_tables[g].clone(), &mut self.io.tables[g])?;
         }
-        sl.i32s.to_device(st, r_rows, &mut self.s.sample_rows)?;
-        sl.i32s.to_device(st, r_masked, &mut self.s.masked)?;
-        sl.f32s.to_device(st, r_temp, &mut self.s.temperature)?;
-        sl.u64s.to_device(st, r_seed, &mut self.s.seeds)?;
+        sl.i32s.to_device(st, r_rows, &mut self.io.sample_rows)?;
+        sl.i32s.to_device(st, r_masked, &mut self.io.masked)?;
+        sl.f32s.to_device(st, r_temp, &mut self.io.temperature)?;
+        sl.u64s.to_device(st, r_seed, &mut self.io.seeds)?;
         if sampled.iter().any(|s| s.3.is_some()) {
             let words = self.spec.vocab_size.div_ceil(32);
             let bits = sl.allow.host();
@@ -190,7 +190,7 @@ impl CudaExecutor {
                     row[..n].copy_from_slice(&a[..n]);
                 }
             }
-            sl.allow.to_device(st, 0..sampled.len() * words, &mut self.s.allow)?;
+            sl.allow.to_device(st, 0..sampled.len() * words, &mut self.io.allow)?;
         }
         Ok(sampled.into_iter().map(|s| s.4).collect())
     }
@@ -266,8 +266,8 @@ impl CudaExecutor {
             let ns = tops.len();
             if ns > 0 {
                 let sl = &mut self.slots[k];
-                sl.tokens.from_device(&self.stream, &self.s.tokens_out.slice(0..ns), 0)?;
-                sl.logprobs.from_device(&self.stream, &self.s.logprobs_out.slice(0..ns), 0)?;
+                sl.tokens.from_device(&self.stream, &self.io.tokens_out.slice(0..ns), 0)?;
+                sl.logprobs.from_device(&self.stream, &self.io.logprobs_out.slice(0..ns), 0)?;
                 self.last_sampled_step = Some(plan.step);
             }
             // Alternatives come from the row's logits, read now, before a later step reuses them.
@@ -276,7 +276,7 @@ impl CudaExecutor {
                 let mut row = vec![0f32; v];
                 for (i, &kk) in tops.iter().enumerate() {
                     top.push(if kk > 0 {
-                        self.stream.memcpy_dtoh(&self.s.logits.slice(i * v..(i + 1) * v), &mut row)?;
+                        self.stream.memcpy_dtoh(&self.io.logits.slice(i * v..(i + 1) * v), &mut row)?;
                         insystem_core::plan::top_logprobs(&row, kk as usize)
                     } else {
                         Vec::new()

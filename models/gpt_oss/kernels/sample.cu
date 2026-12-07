@@ -13,6 +13,7 @@ __device__ __forceinline__ float uniform01(unsigned long long seed, unsigned lon
 // stream fixed by the row's seed). A row with masked[row] set draws only tokens whose bit is set
 // in its `words`-word row of `allow`. Grid: rows; block: 1024.
 extern "C" __global__ void sample_rows(const float* logits, const float* temperature, const unsigned long long* seeds, const int* masked, const unsigned* allow, int words, int* tokens, float* logprobs, int vocab) {
+    pdl_wait();
     __shared__ float s32[32];
     __shared__ float best_v[1024];
     __shared__ int best_i[1024];
