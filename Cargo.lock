@@ -938,6 +938,7 @@ dependencies = [
  "anyhow",
  "insystem-kvkey",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
