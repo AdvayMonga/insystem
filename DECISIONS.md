@@ -624,3 +624,8 @@ a kernel package and the decode graphs captured from them.
 - The result names the engine commit and a content hash of each plan's forward source and kernel
   package.
 
+- Measured on one H200 with gpt-oss-20b at 4 requests in flight: an A/A run (the same plan on
+  both sides) reads 1.000005 with a 95% interval of 0.9999 to 1.0001 over 135 steps; op times
+  from the event graphs sum to 43.9 ms against 42.2 ms for the plain graph step. The expert
+  kernels are 84% of a decode step (gate/up 50%, down 33%), attention 9%. Every golden mode
+  passes with the forward pass written as the model file.
