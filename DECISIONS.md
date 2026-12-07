@@ -575,3 +575,23 @@ indirect call per step.
 - A finished request's saves wait for the next step, while its blocks are already in the store
   index. `locate` and `export` submit pending store traffic first, so a decode engine asking
   right after the prefill answer finds the whole prefix instead of computing it.
+
+**D58. A GPU forward pass is separate kernels under CUDA graphs and PDL, fused by hand in each
+model's source; no megakernel and no fusion compiler.** Together AI ("Road to Together
+Compiler") measured CUDA graphs plus programmatic dependent launch on ordinary kernels at 98% of
+their hand-written megakernel, while a megakernel forces one launch shape on every op (5–19%
+slower matmuls there); their rule-based fusion compiler was too rigid to find what agents found by
+editing the forward-pass source, and they deleted both. So:
+- Each kernel has its own launch configuration, tuned for its shapes.
+- Kernels are launched with PDL, so the next one's prologue overlaps the previous one's tail.
+- Fusion is written in a model's forward-pass source, by a person or an agent, and kept only when
+  the in-situ bench (D59) shows it faster. This replaces D32's fusion passes and D39's one
+  Program for every device on the GPU path; the CPU executor keeps them.
+
+**D59. A kernel is judged in situ: inside the real forward pass, on real traffic.** Timing a
+kernel alone, or on random inputs, misstates its cost because the cache state and MoE routing
+differ: Together found 39–58% errors. `insystem situ` replays real requests through the real
+engine and reports step time and tokens/s, with the time of each op measured inside real steps.
+Correctness is `insystem check` (D40), unchanged. Whetstone supplies the traffic and judges the
+result; the bench lives here because it must run this engine's own forward pass. It replaces
+`kbench` (D27).
