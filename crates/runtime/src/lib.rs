@@ -9,7 +9,6 @@
 pub mod blockstore;
 pub mod comm;
 pub mod executor;
-pub mod profile;
 pub mod sampler;
 pub mod tp;
 pub mod weights;

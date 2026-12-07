@@ -12,7 +12,7 @@ use insystem_kernels::par::{par_for, SendPtr};
 use insystem_kernels::{KernelSet, PackedWeight};
 
 use crate::blockstore::ShmStore;
-use crate::profile::Profile;
+use insystem_core::OpTimes;
 use insystem_model::{compile, Activation, Buf, FfnSpec, Instr, Lin, ModelSpec, Program, Routing, Shard, WeightStore};
 use crate::comm::Comm;
 use crate::sampler::sample;
@@ -97,7 +97,7 @@ pub struct CpuExecutor {
     block_store: Option<ShmStore>,
     store_blocks: usize,
     results: VecDeque<StepResult>,
-    pub profile: Option<Profile>,
+    pub profile: Option<OpTimes>,
     /// This executor's part of the model, and the other ranks' link when it is split.
     shard: Shard,
     comm: Option<Box<dyn Comm>>,
@@ -155,7 +155,7 @@ impl CpuExecutor {
         let d = spec.layers[0].attn.head_dim;
         let rope = RopeTable::new(spec.rope.rotary_dim.unwrap_or(d), spec.rope.theta, cfg.max_model_len.min(spec.max_position).max(PROBE_TOKENS), spec.rope.llama3_scaling);
         let program = compile(&spec, shard.size)?;
-        let profile = cfg.profile.then(Profile::default);
+        let profile = cfg.profile.then(OpTimes::default);
         let rows = Rows::new(cfg.block_size, groups.len());
         let entry_bytes: usize = spec.layers.iter().map(|l| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim * cfg.block_size).sum();
         let store_blocks = cfg.kv_store_bytes / entry_bytes;
@@ -392,14 +392,13 @@ impl CpuExecutor {
             if let Some(p) = prof.as_mut() {
                 let t0 = Instant::now();
                 self.run_instr(ins, plan, &attn_seqs, &sampled, &mut out);
-                p.add(format!("{}.{phase}", ins.label()), t0.elapsed());
+                p.add(&ins.label(), phase, t0.elapsed());
             } else {
                 self.run_instr(ins, plan, &attn_seqs, &sampled, &mut out);
             }
         }
         if let Some(p) = prof.as_mut() {
-            p.steps += 1;
-            p.tokens += plan.num_tokens() as u64;
+            p.add_op_step(phase, plan.num_tokens());
         }
         self.profile = prof;
         self.program.instrs = instrs;

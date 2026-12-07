@@ -26,8 +26,8 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context};
 use insystem_core::kvcache::{plan_groups, KvBudget};
-use insystem_core::{BlockCopy, BlockStore, CacheSpec, Executor, GroupSpec, KvKind, Rows, StepDelta, StepResult};
-use insystem_gpu::cudarc::driver::{CudaContext, CudaSlice, CudaStream};
+use insystem_core::{BlockCopy, BlockStore, CacheSpec, Executor, GroupSpec, KvKind, OpTimes, Rows, StepDelta, StepResult};
+use insystem_gpu::cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream};
 use insystem_gpu::cudarc::driver::{result as cu, DevicePtr, DevicePtrMut};
 use insystem_gpu::{Gemm, Graph, HostBuf, KernelPackage};
 use insystem_model::{compile, ModelSpec, Program, WeightStore};
@@ -53,6 +53,8 @@ pub struct CudaConfig {
     pub max_num_batched_tokens: usize,
     pub max_num_seqs: usize,
     pub max_model_len: usize,
+    /// Time whole steps on the GPU, and every op of one step in [`staging::OP_EVERY`].
+    pub profile: bool,
 }
 
 pub struct CudaExecutor {
@@ -86,6 +88,12 @@ pub struct CudaExecutor {
     last_sampled_step: Option<u64>,
     /// Decode graphs by batch size, ascending.
     graphs: Vec<(usize, Graph)>,
+    /// Step and op times, when profiling.
+    pub times: Option<OpTimes>,
+    /// Steps timed so far.
+    steps_timed: u64,
+    /// Events recorded before each op while a step is op-timed.
+    marks: Option<Vec<(String, CudaEvent)>>,
 }
 
 impl CudaExecutor {
@@ -196,6 +204,7 @@ impl CudaExecutor {
         let fingerprint = format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", spec.name, store.content_id(), cfg.block_size);
         let rows = Rows::new(cfg.block_size, groups.len());
         let cuda_graphs = cfg.cuda_graphs;
+        let times = cfg.profile.then(OpTimes::default);
         let mut x = Self {
             spec,
             program,
@@ -223,6 +232,9 @@ impl CudaExecutor {
             done: VecDeque::new(),
             last_sampled_step: None,
             graphs: Vec::new(),
+            times,
+            steps_timed: 0,
+            marks: None,
         };
         if cuda_graphs {
             x.capture_graphs().context("capturing decode graphs")?;

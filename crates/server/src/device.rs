@@ -4,7 +4,7 @@ use insystem_core::Executor;
 use insystem_cuda::CudaExecutor;
 use insystem_kernels::KernelSet;
 use insystem_model::ModelSpec;
-use insystem_runtime::profile::Profile;
+use insystem_core::OpTimes;
 use insystem_runtime::{CpuExecutor, TpExecutor};
 use serde_json::{json, Value};
 
@@ -16,7 +16,7 @@ pub trait Device: Executor + Send {
     fn kernels(&self) -> Value;
 
     /// Per-op timings, when the executor keeps them.
-    fn profile(&mut self) -> Option<&mut Profile>;
+    fn profile(&mut self) -> Option<&mut OpTimes>;
 
     /// Switches kernels on the live engine, checked on a probe batch; returns the probe's
     /// relative error.
@@ -32,7 +32,7 @@ impl Device for CpuExecutor {
         json!({"matmul": self.kernels.matmul.name, "attention": self.kernels.attention.name})
     }
 
-    fn profile(&mut self) -> Option<&mut Profile> {
+    fn profile(&mut self) -> Option<&mut OpTimes> {
         self.profile.as_mut()
     }
 
@@ -50,7 +50,7 @@ impl Device for TpExecutor {
         json!("cpu, split over ranks: the default kernels")
     }
 
-    fn profile(&mut self) -> Option<&mut Profile> {
+    fn profile(&mut self) -> Option<&mut OpTimes> {
         None
     }
 
@@ -68,8 +68,8 @@ impl Device for CudaExecutor {
         json!("cuda: cuBLAS and the kernel package")
     }
 
-    fn profile(&mut self) -> Option<&mut Profile> {
-        None
+    fn profile(&mut self) -> Option<&mut OpTimes> {
+        self.times.as_mut()
     }
 
     fn swap_kernels(&mut self, _ks: KernelSet, _tol: f32) -> anyhow::Result<f32> {

@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure};
 use insystem_gpu::cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+
+use crate::staging::TIMED;
 use insystem_model::{Buf, Instr, Lin, ModelSpec};
 
 use crate::weights::Ffn;
@@ -82,19 +84,28 @@ impl CudaExecutor {
     pub(crate) fn forward(&mut self, t: usize, ns: usize) -> anyhow::Result<()> {
         ensure!(t <= self.max_tokens, "step of {t} tokens exceeds {}", self.max_tokens);
         let n = t as i32;
+        self.mark("fill")?;
         let mut b = self.stream.launch_builder(self.pkg.get("fill_tokens")?);
         b.arg(&mut self.s.token_ids).arg(&self.s.fill_src).arg(&self.s.tokens_out).arg(&n);
         unsafe { b.launch(launch((t as u32).div_ceil(256), 256)) }?;
         let instrs = std::mem::take(&mut self.program.instrs);
         let mut out = Ok(());
         for ins in &instrs {
-            out = self.run(ins, t, ns);
+            out = self.mark(&ins.label()).and_then(|_| self.run(ins, t, ns));
             if out.is_err() {
                 break;
             }
         }
         self.program.instrs = instrs;
         out
+    }
+
+    /// Records a timing event labelled `label` when the step is op-timed.
+    fn mark(&mut self, label: &str) -> anyhow::Result<()> {
+        if let Some(m) = self.marks.as_mut() {
+            m.push((label.to_string(), self.stream.record_event(Some(TIMED))?));
+        }
+        Ok(())
     }
 
     pub(crate) fn run(&mut self, ins: &Instr, t: usize, ns: usize) -> anyhow::Result<()> {

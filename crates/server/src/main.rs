@@ -4,9 +4,9 @@ mod config;
 mod device;
 mod engine_thread;
 mod http;
-mod kbench;
 mod replay;
 mod responses;
+mod situ;
 mod answer;
 mod grammar;
 mod log;
@@ -65,6 +65,8 @@ enum Cmd {
     },
     /// Offline throughput on random prompts, run in-process.
     Bench(bench::BenchArgs),
+    /// Real requests through the engine, with GPU time per step and per op inside those steps.
+    Situ(situ::SituArgs),
     /// Compare greedy outputs against a reference file written by tools/reference.py.
     Check(check::CheckArgs),
     /// Replay agentic traces through the scheduler and KV cache with a simulated executor
@@ -78,8 +80,6 @@ enum Cmd {
     },
     /// List kernel variants.
     Kernels,
-    /// Time one kernel on synthetic data.
-    Kbench(kbench::KbenchArgs),
     /// Measure memory read bandwidth and AMX peak throughput on this machine.
     Peaks,
 }
@@ -216,6 +216,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                     cuda_graphs: !a.no_cuda_graphs,
                     kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
                     max_model_len,
+                    profile: a.profile,
                 },
             )?)
         }
@@ -307,6 +308,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Bench(a) => bench::run(a),
+        Cmd::Situ(a) => situ::run(a),
         Cmd::Check(a) => check::run(a),
         Cmd::Replay(a) => replay::run(a),
         Cmd::Router(a) => router::run(a),
@@ -321,7 +323,6 @@ fn main() -> anyhow::Result<()> {
             print!("program:\n{}", insystem_model::graph::lower(&g)?);
             Ok(())
         }
-        Cmd::Kbench(a) => kbench::run(a),
         Cmd::Peaks => {
             let bw = insystem_kernels::peaks::read_bandwidth(2 << 30, 5);
             let amx = insystem_kernels::peaks::amx_tflops(2_000_000);

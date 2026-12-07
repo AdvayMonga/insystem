@@ -1,9 +1,11 @@
 //! Step staging: page-locked host slots for a step's inputs and samples, the queue of steps on
 //! the stream, and the decode graphs.
 
+use std::time::Duration;
+
 use anyhow::{ensure, Context};
 use insystem_core::{BatchPlan, Sampled, StepResult};
-use insystem_gpu::cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
+use insystem_gpu::cudarc::driver::sys::{CUevent_flags, CUgraphInstantiate_flags, CUstreamCaptureMode};
 use insystem_gpu::cudarc::driver::CudaEvent;
 use insystem_gpu::{Graph, HostBuf};
 
@@ -28,10 +30,31 @@ pub(crate) struct Queued {
     /// Rows sampled, and the top-logprob alternatives of each (read before `submit` returns).
     pub(crate) top: Vec<Vec<(u32, f32)>>,
     pub(crate) failed_loads: Vec<u64>,
+    pub(crate) timing: Option<Timing>,
+}
+
+/// GPU events around a profiled step.
+pub(crate) struct Timing {
+    phase: &'static str,
+    start: CudaEvent,
+    end: CudaEvent,
+    /// One event before each op, when the step was op-timed; empty otherwise.
+    marks: Vec<(String, CudaEvent)>,
 }
 
 /// Steps in flight at once; one more waits for the oldest.
 pub(crate) const SLOTS: usize = 2;
+
+/// One profiled step in this many has every op timed. It runs its ops as separate launches at
+/// the size its graph was captured for, so it is left out of the whole-step times.
+pub(crate) const OP_EVERY: u64 = 8;
+
+/// Events that keep timestamps.
+pub(crate) const TIMED: CUevent_flags = CUevent_flags::CU_EVENT_DEFAULT;
+
+fn ms(d: f32) -> Duration {
+    Duration::from_secs_f64(f64::from(d.max(0.0)) / 1e3)
+}
 
 /// Batch sizes decode graphs are captured for, up to `max`.
 fn graph_sizes(max: usize) -> Vec<usize> {
@@ -165,11 +188,29 @@ impl CudaExecutor {
             None => (n, plan.num_sampled()),
         };
         let mut top = Vec::new();
+        let mut timing = None;
         if n > 0 {
+            let timed = self.times.is_some();
+            let op_timed = timed && self.steps_timed.is_multiple_of(OP_EVERY);
+            self.steps_timed += u64::from(timed);
+            let start = if timed { Some(self.stream.record_event(Some(TIMED))?) } else { None };
             let tops = self.stage(&plan, k, t_run, ns_run)?;
-            match graph {
-                Some(i) => self.graphs[i].1 .0.launch()?,
-                None => self.forward(t_run, ns_run)?,
+            if op_timed {
+                self.marks = Some(Vec::new());
+                let ran = self.forward(t_run, ns_run);
+                let marks = self.marks.take().unwrap_or_default();
+                ran?;
+                let end = self.stream.record_event(Some(TIMED))?;
+                timing = start.map(|start| Timing { phase: if decode { "decode" } else { "mixed" }, start, end, marks });
+            } else {
+                match graph {
+                    Some(i) => self.graphs[i].1 .0.launch()?,
+                    None => self.forward(t_run, ns_run)?,
+                }
+                if let Some(start) = start {
+                    let end = self.stream.record_event(Some(TIMED))?;
+                    timing = Some(Timing { phase: if decode { "decode" } else { "mixed" }, start, end, marks: Vec::new() });
+                }
             }
             let ns = tops.len();
             if ns > 0 {
@@ -193,7 +234,7 @@ impl CudaExecutor {
             }
             self.slots[k].done = Some(self.stream.record_event(None)?);
         }
-        self.queued.push_back(Queued { plan, slot: k, top, failed_loads });
+        self.queued.push_back(Queued { plan, slot: k, top, failed_loads, timing });
         Ok(())
     }
 
@@ -209,6 +250,17 @@ impl CudaExecutor {
             }
             for i in 0..ns {
                 sampled.push(Sampled { token: sl.tokens.view()[i] as u32, logprob: sl.logprobs.view()[i], top: q.top.get(i).cloned().unwrap_or_default() });
+            }
+        }
+        if let (Some(t), Some(times)) = (&q.timing, self.times.as_mut()) {
+            if t.marks.is_empty() {
+                times.add_step(t.phase, ms(t.start.elapsed_ms(&t.end)?));
+            } else {
+                let ends = t.marks.iter().skip(1).map(|m| &m.1).chain([&t.end]);
+                for ((label, a), b) in t.marks.iter().zip(ends) {
+                    times.add(label, t.phase, ms(a.elapsed_ms(b)?));
+                }
+                times.add_op_step(t.phase, q.plan.num_tokens());
             }
         }
         let mut res = self.rows.finish(&q.plan, &sampled)?;

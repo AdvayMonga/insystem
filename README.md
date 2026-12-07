@@ -19,7 +19,7 @@ An LLM inference engine, written from scratch in Rust.
 - **Observability:** `/metrics` in the Prometheus format (time to first token, inter-token latency, request latency, tokens, KV usage, queue, speculation, plan, responses by route and status), one log line per request, `--log-json`.
 - **Adaptive plan:** the engine measures its step costs and how often drafts would be right on the traffic it serves, and every `--adapt-every-s` (60) re-plans its speculation depth; `GET/POST /admin/plan` shows or sets the plan.
 - **Soak and chaos test:** `tools/soak.py` runs mixed traffic through the router while killing an engine, then checks nothing leaked.
-- **Measurement built in:** `insystem bench` (offline throughput), `bench/serve_bench.py` (InferenceX fixed-length sweep and an AgentX-like multi-turn load against any OpenAI server), `insystem check` (greedy equivalence against transformers fp32, `--repeat` to rerun through the prefix cache and store).
+- **Measurement built in:** `insystem bench` (offline throughput), `insystem situ` (real requests through the engine, with GPU time per step and per op inside those steps), `bench/serve_bench.py` (InferenceX fixed-length sweep and an AgentX-like multi-turn load against any OpenAI server), `insystem check` (greedy equivalence against transformers fp32, `--repeat` to rerun through the prefix cache and store).
 - **Autoresearch loop:** `tools/autoresearch.py` runs one experiment, `autoresearch/LOG.md` has one line per hypothesis and outcome, and `autoresearch/progress.png` charts the results.
 
 ```

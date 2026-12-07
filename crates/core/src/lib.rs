@@ -10,6 +10,7 @@ pub mod blockstore;
 pub mod engine;
 pub mod kv;
 pub mod kvcache;
+pub mod optimes;
 pub mod plan;
 pub mod profile;
 pub mod request;
@@ -20,6 +21,7 @@ pub mod store;
 
 pub use engine::{Engine, EngineConfig, EngineStats, ExportedBlock};
 pub use kvcache::{GroupSpec, KvCache, KvKind, Tables, NULL_BLOCK};
+pub use optimes::OpTimes;
 pub use profile::{Plan, WorkloadProfile};
 pub use plan::{BatchPlan, Fill, Sampled, SamplerSpec, SeqSlice};
 pub use request::{Constraint, FinishReason, Grammar, Request, RequestId, RequestOutput, SamplingParams};

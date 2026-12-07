@@ -1,0 +1,135 @@
+//! In-situ timing: real requests through the real engine, with GPU time per step and per op
+//! measured inside those steps.
+//!
+//! Requests are JSON lines in the Whetstone corpus format: `messages` (a chat), or `prompt` (one
+//! user message), and `expected_output_tokens` or `max_tokens` as the answer length. Each prompt
+//! is rendered with the model's chat template. `--concurrency` requests run at once, and each
+//! one that finishes is replaced by the next. Every answer runs to its length (`ignore_eos`).
+
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use clap::Args;
+use insystem_core::{Request, SamplingParams};
+use serde_json::{json, Value};
+
+use crate::{build_engine, http, text, EngineArgs};
+
+#[derive(Args, Debug)]
+pub struct SituArgs {
+    #[command(flatten)]
+    pub engine: EngineArgs,
+    /// Requests file (JSON lines).
+    #[arg(long)]
+    pub requests: PathBuf,
+    /// Requests in flight at once.
+    #[arg(long, default_value_t = 16)]
+    pub concurrency: usize,
+    /// Requests used, in file order (0: all).
+    #[arg(long, default_value_t = 0)]
+    pub limit: usize,
+    /// Longest answer, in tokens.
+    #[arg(long, default_value_t = 256)]
+    pub max_output_tokens: usize,
+    /// Append the result as one JSON line to this file.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+}
+
+/// The prompt tokens and answer length of one corpus line.
+fn request(codec: &text::TextCodec, line: &Value, max_out: usize) -> anyhow::Result<(Vec<u32>, usize)> {
+    let messages = match line.get("messages") {
+        Some(m) => m.clone(),
+        None => {
+            let p = line.get("prompt").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("a request with neither messages nor prompt"))?;
+            json!([{"role": "user", "content": p}])
+        }
+    };
+    let text = http::render_chat(codec, &json!({"messages": messages})).map_err(anyhow::Error::msg)?;
+    let out = ["expected_output_tokens", "max_tokens"].iter().find_map(|k| line.get(*k).and_then(Value::as_u64)).unwrap_or(max_out as u64);
+    Ok((codec.encode(&text)?, (out as usize).clamp(1, max_out)))
+}
+
+pub fn run(mut a: SituArgs) -> anyhow::Result<()> {
+    a.engine.profile = true;
+    let codec = text::TextCodec::load(&a.engine.model)?;
+    let mut eng = build_engine(&a.engine, false)?;
+    let room = eng.sched.cfg.max_model_len;
+
+    let mut queue = std::collections::VecDeque::new();
+    let mut skipped = 0usize;
+    for line in std::io::BufReader::new(std::fs::File::open(&a.requests)?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if a.limit > 0 && queue.len() == a.limit {
+            break;
+        }
+        let (prompt, out) = request(&codec, &serde_json::from_str(&line)?, a.max_output_tokens)?;
+        if prompt.len() + out > room {
+            skipped += 1;
+            continue;
+        }
+        let id = queue.len() as u64 + 1;
+        queue.push_back(Request { id, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: out as u32, ignore_eos: true, temperature: 0.0, ..Default::default() } });
+    }
+    anyhow::ensure!(!queue.is_empty(), "no request fits in {room} positions");
+    let n_req = queue.len();
+    let n_in: usize = queue.iter().map(|r| r.prompt.len()).sum();
+
+    // Warm up: one short request, so first-touch costs are not measured.
+    eng.add_request(Request { id: u64::MAX, prompt: vec![1, 2, 3, 4], cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 2, ignore_eos: true, ..Default::default() } })?;
+    while eng.has_work() {
+        eng.step()?;
+    }
+    eng.stats = Default::default();
+    if let Some(p) = eng.exec.profile() {
+        *p = Default::default();
+    }
+    eng.sched.kv.reset_prefix_cache();
+
+    let t0 = Instant::now();
+    for _ in 0..a.concurrency.max(1) {
+        if let Some(r) = queue.pop_front() {
+            eng.add_request(r)?;
+        }
+    }
+    let mut n_out = 0usize;
+    while eng.has_work() {
+        for o in eng.step()? {
+            n_out += o.new_tokens.len();
+            if o.finished.is_some() {
+                if let Some(r) = queue.pop_front() {
+                    eng.add_request(r)?;
+                }
+            }
+        }
+    }
+    let el = t0.elapsed().as_secs_f64();
+    let st = &eng.stats;
+    let res = json!({
+        "model": eng.exec.spec().name,
+        "requests_file": a.requests,
+        "requests": n_req, "skipped": skipped, "concurrency": a.concurrency,
+        "kernels": eng.exec.kernels(),
+        "elapsed_s": el,
+        "input_tokens": n_in, "cached_prompt_tokens": st.cached_prompt_tokens, "output_tokens": n_out,
+        "output_tok_s": n_out as f64 / el,
+        "total_tok_s": (n_in + n_out) as f64 / el,
+        "steps": st.steps,
+        "mean_tokens_per_step": st.scheduled_tokens as f64 / st.steps.max(1) as f64,
+        "times": eng.exec.profile().map(|p| p.to_json()),
+    });
+    eprintln!("{n_req} requests at {} in flight: {el:.1}s, output {:.1} tok/s, total {:.1} tok/s", a.concurrency, res["output_tok_s"].as_f64().unwrap_or(0.0), res["total_tok_s"].as_f64().unwrap_or(0.0));
+    if let Some(p) = eng.exec.profile() {
+        eprint!("{}", p.report());
+    }
+    println!("{res}");
+    if let Some(path) = &a.out {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(f, "{res}")?;
+    }
+    Ok(())
+}
