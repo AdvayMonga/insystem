@@ -595,3 +595,32 @@ engine and reports step time and tokens/s, with the time of each op measured ins
 Correctness is `insystem check` (D40), unchanged. Whetstone supplies the traffic and judges the
 result; the bench lives here because it must run this engine's own forward pass. It replaces
 `kbench` (D27).
+- Whetstone measured the same on its own engine (H200, Qwen3 MoE, ten kernel variants): timing a
+  region alone on captured inputs ranked variants as serving did (r = 0.99) but overstated the
+  gain (serving gain ≈ 0.41 × isolated, ≈ 0.58 × in-step), and one search winner scored 1.196×
+  alone and −0.02% in serving because the engine's code path had moved under it. Timing in the
+  engine cannot drift from it.
+
+**D60. A model on the GPU is one directory: its forward pass and its kernels; a change to either
+is judged by replaying real decode steps under the old and the new.** `models/gpt_oss` holds
+`forward.rs` (the whole forward pass as straight-line launches, each with its own grid and block
+size, so a kernel's launch shape is tuned where it is called) and `kernels/` (its CUDA sources).
+That directory is what a person or an agent edits. The executor runs a plan: a forward function,
+a kernel package and the decode graphs captured from them.
+- `bench --requests FILE --ab` loads a base plan beside the current one and replays every decode
+  step base, current, current, base on the same staged inputs, each replay timed by events. It
+  reports the base's time over the current's (ratio of sums after a warm-up), a 95% bootstrap
+  interval over steps, and medians per batch-size bucket; the base plan answers the requests.
+  The method is Whetstone's step A/B, which matched its live in-engine A/B to 0.11 points and
+  costs no engine start per measurement.
+- The base forward pass is compiled into the same binary (`INSYSTEM_AB_BASE=DIR` at build,
+  `tools/ab-base.sh REF ARCH` exports a commit's model directory and builds both kernel
+  packages). Unset, the base is this checkout's own, which makes the run an A/A.
+- Both plans share the weights on the GPU, so a candidate cannot yet change a weight layout.
+- Op times come from a second set of decode graphs that record an event before each op, replayed
+  for one step in eight; whole-step times come from the plain graphs on the other steps.
+- The bench refuses to run while another process computes on the GPU: Whetstone saw a serving
+  result move from +0.72% to +1.84% beside another job.
+- The result names the engine commit and a content hash of each plan's forward source and kernel
+  package.
+
