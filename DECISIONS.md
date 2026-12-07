@@ -590,7 +590,7 @@ editing the forward-pass source, and they deleted both. So:
 
 **D59. A kernel is judged in situ: inside the real forward pass, on real traffic.** Timing a
 kernel alone, or on random inputs, misstates its cost because the cache state and MoE routing
-differ: Together found 39–58% errors. `insystem situ` replays real requests through the real
+differ: Together found 39–58% errors. `insystem bench --requests` replays real requests through the real
 engine and reports step time and tokens/s, with the time of each op measured inside real steps.
 Correctness is `insystem check` (D40), unchanged. Whetstone supplies the traffic and judges the
 result; the bench lives here because it must run this engine's own forward pass. It replaces

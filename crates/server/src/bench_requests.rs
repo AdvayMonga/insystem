@@ -1,4 +1,4 @@
-//! In-situ timing: real requests through the real engine, with GPU time per step and per op
+//! `bench --requests`: real requests through the real engine, with GPU time per step and per op
 //! measured inside those steps.
 //!
 //! Requests are JSON lines in the Whetstone corpus format: `messages` (a chat), or `prompt` (one
@@ -7,35 +7,14 @@
 //! one that finishes is replaced by the next. Every answer runs to its length (`ignore_eos`).
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::Instant;
 
-use clap::Args;
 use insystem_core::{Request, SamplingParams};
 use serde_json::{json, Value};
 
-use crate::{build_engine, http, text, EngineArgs};
-
-#[derive(Args, Debug)]
-pub struct SituArgs {
-    #[command(flatten)]
-    pub engine: EngineArgs,
-    /// Requests file (JSON lines).
-    #[arg(long)]
-    pub requests: PathBuf,
-    /// Requests in flight at once.
-    #[arg(long, default_value_t = 16)]
-    pub concurrency: usize,
-    /// Requests used, in file order (0: all).
-    #[arg(long, default_value_t = 0)]
-    pub limit: usize,
-    /// Longest answer, in tokens.
-    #[arg(long, default_value_t = 256)]
-    pub max_output_tokens: usize,
-    /// Append the result as one JSON line to this file.
-    #[arg(long)]
-    pub out: Option<PathBuf>,
-}
+use crate::bench::BenchArgs;
+use crate::{build_engine, http, text};
 
 /// The prompt tokens and answer length of one corpus line.
 fn request(codec: &text::TextCodec, line: &Value, max_out: usize) -> anyhow::Result<(Vec<u32>, usize)> {
@@ -51,7 +30,7 @@ fn request(codec: &text::TextCodec, line: &Value, max_out: usize) -> anyhow::Res
     Ok((codec.encode(&text)?, (out as usize).clamp(1, max_out)))
 }
 
-pub fn run(mut a: SituArgs) -> anyhow::Result<()> {
+pub fn run(mut a: BenchArgs, requests: &Path) -> anyhow::Result<()> {
     a.engine.profile = true;
     let codec = text::TextCodec::load(&a.engine.model)?;
     let mut eng = build_engine(&a.engine, false)?;
@@ -59,7 +38,7 @@ pub fn run(mut a: SituArgs) -> anyhow::Result<()> {
 
     let mut queue = std::collections::VecDeque::new();
     let mut skipped = 0usize;
-    for line in std::io::BufReader::new(std::fs::File::open(&a.requests)?).lines() {
+    for line in std::io::BufReader::new(std::fs::File::open(requests)?).lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -111,7 +90,7 @@ pub fn run(mut a: SituArgs) -> anyhow::Result<()> {
     let st = &eng.stats;
     let res = json!({
         "model": eng.exec.spec().name,
-        "requests_file": a.requests,
+        "requests_file": requests,
         "requests": n_req, "skipped": skipped, "concurrency": a.concurrency,
         "kernels": eng.exec.kernels(),
         "elapsed_s": el,

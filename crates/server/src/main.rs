@@ -1,4 +1,5 @@
 mod bench;
+mod bench_requests;
 mod check;
 mod config;
 mod device;
@@ -6,7 +7,6 @@ mod engine_thread;
 mod http;
 mod replay;
 mod responses;
-mod situ;
 mod answer;
 mod grammar;
 mod log;
@@ -63,10 +63,8 @@ enum Cmd {
         model: std::path::PathBuf,
         request: std::path::PathBuf,
     },
-    /// Offline throughput on random prompts, run in-process.
+    /// Offline throughput, run in-process: random prompts, or real requests with step and op times.
     Bench(bench::BenchArgs),
-    /// Real requests through the engine, with GPU time per step and per op inside those steps.
-    Situ(situ::SituArgs),
     /// Compare greedy outputs against a reference file written by tools/reference.py.
     Check(check::CheckArgs),
     /// Replay agentic traces through the scheduler and KV cache with a simulated executor
@@ -308,7 +306,6 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Bench(a) => bench::run(a),
-        Cmd::Situ(a) => situ::run(a),
         Cmd::Check(a) => check::run(a),
         Cmd::Replay(a) => replay::run(a),
         Cmd::Router(a) => router::run(a),

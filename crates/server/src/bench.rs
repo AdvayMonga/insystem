@@ -1,6 +1,7 @@
 //! Offline throughput: every request is submitted at once and the engine runs until all finish,
 //! as `vllm bench throughput` does. Prompts are random token ids; lengths are drawn uniformly
-//! from `[range_ratio * len, len]`, as InferenceX draws them.
+//! from `[range_ratio * len, len]`, as InferenceX draws them. With `--requests` it runs real
+//! requests instead (`bench_requests`).
 
 use std::io::Write;
 use std::time::Instant;
@@ -28,6 +29,19 @@ pub struct BenchArgs {
     pub prefix_len: usize,
     #[arg(long, default_value_t = 0)]
     pub seed: u64,
+    /// Run the requests of this file (JSON lines, the Whetstone corpus format) instead of
+    /// random prompts, and time every step and op on the device.
+    #[arg(long)]
+    pub requests: Option<std::path::PathBuf>,
+    /// With `--requests`: requests in flight at once.
+    #[arg(long, default_value_t = 16)]
+    pub concurrency: usize,
+    /// With `--requests`: requests used, in file order (0: all).
+    #[arg(long, default_value_t = 0)]
+    pub limit: usize,
+    /// With `--requests`: the longest answer, in tokens.
+    #[arg(long, default_value_t = 256)]
+    pub max_output_tokens: usize,
     /// Append the result as one JSON line to this file.
     #[arg(long)]
     pub out: Option<std::path::PathBuf>,
@@ -44,7 +58,10 @@ impl Lcg {
     }
 }
 
-pub fn run(a: BenchArgs) -> anyhow::Result<()> {
+pub fn run(mut a: BenchArgs) -> anyhow::Result<()> {
+    if let Some(requests) = a.requests.take() {
+        return crate::bench_requests::run(a, &requests);
+    }
     let mut eng = build_engine(&a.engine, false)?;
     let vocab = eng.exec.spec().vocab_size.min(150_000) as u64;
     let mut rng = Lcg(a.seed + 1);
