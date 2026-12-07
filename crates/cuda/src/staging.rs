@@ -4,11 +4,13 @@
 use std::time::Duration;
 
 use anyhow::{ensure, Context};
+use insystem_core::optimes::AbStep;
 use insystem_core::{BatchPlan, Sampled, StepResult};
-use insystem_gpu::cudarc::driver::sys::{CUevent_flags, CUgraphInstantiate_flags, CUstreamCaptureMode};
+use insystem_gpu::cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
 use insystem_gpu::cudarc::driver::CudaEvent;
 use insystem_gpu::{Graph, HostBuf};
 
+use crate::plan::TIMED;
 use crate::CudaExecutor;
 
 /// Page-locked host memory for one step's inputs and samples.
@@ -33,24 +35,21 @@ pub(crate) struct Queued {
     pub(crate) timing: Option<Timing>,
 }
 
-/// GPU events around a profiled step.
-pub(crate) struct Timing {
-    phase: &'static str,
-    start: CudaEvent,
-    end: CudaEvent,
-    /// One event before each op, when the step was op-timed; empty otherwise.
-    marks: Vec<(String, CudaEvent)>,
+/// GPU events of a timed step.
+pub(crate) enum Timing {
+    /// The whole step.
+    Step { phase: &'static str, start: CudaEvent, end: CudaEvent },
+    /// Every op: an event before each and one at the end, held here or by the op graph `graph`.
+    Ops { phase: &'static str, graph: Option<usize>, events: Vec<(String, CudaEvent)> },
+    /// Four replays of the step, base, current, current, base, between five events.
+    Ab { bucket: usize, events: [CudaEvent; 5] },
 }
 
 /// Steps in flight at once; one more waits for the oldest.
 pub(crate) const SLOTS: usize = 2;
 
-/// One profiled step in this many has every op timed. It runs its ops as separate launches at
-/// the size its graph was captured for, so it is left out of the whole-step times.
+/// One profiled step in this many has every op timed, and is left out of the whole-step times.
 pub(crate) const OP_EVERY: u64 = 8;
-
-/// Events that keep timestamps.
-pub(crate) const TIMED: CUevent_flags = CUevent_flags::CU_EVENT_DEFAULT;
 
 fn ms(d: f32) -> Duration {
     Duration::from_secs_f64(f64::from(d.max(0.0)) / 1e3)
@@ -76,18 +75,39 @@ impl CudaExecutor {
             self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.s.slots[g])?;
         }
         self.stream.memcpy_htod(&(0..max as i32).collect::<Vec<_>>(), &mut self.s.sample_rows.slice_mut(0..max))?;
+        let op_timed = self.times.is_some() && self.base.is_none();
         for &b in &sizes {
-            self.forward(b, b)?;
-            self.stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let captured = self.forward(b, b);
-            let graph = self.stream.end_capture(CUgraphInstantiate_flags(0));
-            captured?;
-            let graph = graph?.with_context(|| format!("empty graph for batch {b}"))?;
-            graph.upload()?;
-            self.graphs.push((b, Graph(graph)));
+            let (graph, _) = self.capture(false, false, b)?;
+            self.plan.graphs.push((b, graph));
+            if op_timed {
+                let timed = self.capture(false, true, b)?;
+                self.plan.op_graphs.push(timed);
+            }
+            if self.base.is_some() {
+                let (graph, _) = self.capture(true, false, b)?;
+                self.base.as_mut().context("no base plan")?.graphs.push((b, graph));
+            }
         }
         self.stream.synchronize()?;
         Ok(())
+    }
+
+    /// A decode graph of the base or current plan for batch size `b`, captured after an eager
+    /// run of the same size; with `timed`, the graph also records the events returned.
+    fn capture(&mut self, base: bool, timed: bool, b: usize) -> anyhow::Result<(Graph, Vec<(String, CudaEvent)>)> {
+        self.forward(base, b, b)?;
+        self.stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        if timed {
+            self.marks.start(true);
+        }
+        let captured = self.forward(base, b, b);
+        let st = std::sync::Arc::clone(&self.stream);
+        let events = self.marks.finish(&st);
+        let graph = self.stream.end_capture(CUgraphInstantiate_flags(0));
+        captured?;
+        let graph = graph?.with_context(|| format!("empty graph for batch {b}"))?;
+        graph.upload()?;
+        Ok((Graph(graph), events?))
     }
 
     /// Writes the step's inputs to staging slot `k`, padded to `t_run` tokens and `ns_run`
@@ -182,36 +202,67 @@ impl CudaExecutor {
         self.next_slot = (k + 1) % SLOTS;
         let n = plan.num_tokens();
         let decode = n > 0 && plan.seqs.iter().all(|q| q.q_len == 1 && q.n_sample == 1);
-        let graph = if decode { self.graphs.iter().position(|(b, _)| *b >= n) } else { None };
+        let graph = if decode { self.plan.graphs.iter().position(|(b, _)| *b >= n) } else { None };
         let (t_run, ns_run) = match graph {
-            Some(i) => (self.graphs[i].0, self.graphs[i].0),
+            Some(i) => (self.plan.graphs[i].0, self.plan.graphs[i].0),
             None => (n, plan.num_sampled()),
         };
         let mut top = Vec::new();
         let mut timing = None;
         if n > 0 {
-            let timed = self.times.is_some();
-            let op_timed = timed && self.steps_timed.is_multiple_of(OP_EVERY);
-            self.steps_timed += u64::from(timed);
-            let start = if timed { Some(self.stream.record_event(Some(TIMED))?) } else { None };
             let tops = self.stage(&plan, k, t_run, ns_run)?;
-            if op_timed {
-                self.marks = Some(Vec::new());
-                let ran = self.forward(t_run, ns_run);
-                let marks = self.marks.take().unwrap_or_default();
-                ran?;
-                let end = self.stream.record_event(Some(TIMED))?;
-                timing = start.map(|start| Timing { phase: if decode { "decode" } else { "mixed" }, start, end, marks });
-            } else {
-                match graph {
-                    Some(i) => self.graphs[i].1 .0.launch()?,
-                    None => self.forward(t_run, ns_run)?,
+            let phase = if decode { "decode" } else { "mixed" };
+            let event = |x: &Self| x.stream.record_event(Some(TIMED));
+            timing = match (&self.base, graph) {
+                (Some(base), Some(i)) => {
+                    let (a, b) = (&base.graphs[i].1 .0, &self.plan.graphs[i].1 .0);
+                    let e0 = event(self)?;
+                    a.launch()?;
+                    let e1 = event(self)?;
+                    b.launch()?;
+                    let e2 = event(self)?;
+                    b.launch()?;
+                    let e3 = event(self)?;
+                    a.launch()?;
+                    Some(Timing::Ab { bucket: t_run, events: [e0, e1, e2, e3, event(self)?] })
                 }
-                if let Some(start) = start {
-                    let end = self.stream.record_event(Some(TIMED))?;
-                    timing = Some(Timing { phase: if decode { "decode" } else { "mixed" }, start, end, marks: Vec::new() });
+                (Some(_), None) => {
+                    self.forward(true, t_run, ns_run)?;
+                    None
                 }
-            }
+                (None, _) if self.times.is_none() => {
+                    match graph {
+                        Some(i) => self.plan.graphs[i].1 .0.launch()?,
+                        None => self.forward(false, t_run, ns_run)?,
+                    }
+                    None
+                }
+                (None, _) => {
+                    self.steps_timed += 1;
+                    match (self.steps_timed % OP_EVERY == 1, graph) {
+                        (true, Some(i)) => {
+                            self.plan.op_graphs[i].0 .0.launch()?;
+                            Some(Timing::Ops { phase, graph: Some(i), events: Vec::new() })
+                        }
+                        (true, None) => {
+                            self.marks.start(false);
+                            let ran = self.forward(false, t_run, ns_run);
+                            let st = std::sync::Arc::clone(&self.stream);
+                            let events = self.marks.finish(&st);
+                            ran?;
+                            Some(Timing::Ops { phase, graph: None, events: events? })
+                        }
+                        (false, _) => {
+                            let start = event(self)?;
+                            match graph {
+                                Some(i) => self.plan.graphs[i].1 .0.launch()?,
+                                None => self.forward(false, t_run, ns_run)?,
+                            }
+                            Some(Timing::Step { phase, start, end: event(self)? })
+                        }
+                    }
+                }
+            };
             let ns = tops.len();
             if ns > 0 {
                 let sl = &mut self.slots[k];
@@ -253,14 +304,22 @@ impl CudaExecutor {
             }
         }
         if let (Some(t), Some(times)) = (&q.timing, self.times.as_mut()) {
-            if t.marks.is_empty() {
-                times.add_step(t.phase, ms(t.start.elapsed_ms(&t.end)?));
-            } else {
-                let ends = t.marks.iter().skip(1).map(|m| &m.1).chain([&t.end]);
-                for ((label, a), b) in t.marks.iter().zip(ends) {
-                    times.add(label, t.phase, ms(a.elapsed_ms(b)?));
+            match t {
+                Timing::Step { phase, start, end } => times.add_step(phase, ms(start.elapsed_ms(end)?)),
+                Timing::Ops { phase, graph, events } => {
+                    let events = match graph {
+                        Some(i) => &self.plan.op_graphs[*i].1,
+                        None => events,
+                    };
+                    for w in events.windows(2) {
+                        times.add(&w[0].0, phase, ms(w[0].1.elapsed_ms(&w[1].1)?));
+                    }
+                    times.add_op_step(phase, q.plan.num_tokens());
                 }
-                times.add_op_step(t.phase, q.plan.num_tokens());
+                Timing::Ab { bucket, events: e } => {
+                    let d = |i: usize| -> anyhow::Result<f64> { Ok(f64::from(e[i].elapsed_ms(&e[i + 1])?)) };
+                    times.ab.push(AbStep { bucket: *bucket, rows: q.plan.num_tokens(), a: [d(0)?, d(3)?], b: [d(1)?, d(2)?] });
+                }
             }
         }
         let mut res = self.rows.finish(&q.plan, &sampled)?;

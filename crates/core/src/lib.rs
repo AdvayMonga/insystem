@@ -21,7 +21,7 @@ pub mod store;
 
 pub use engine::{Engine, EngineConfig, EngineStats, ExportedBlock};
 pub use kvcache::{GroupSpec, KvCache, KvKind, Tables, NULL_BLOCK};
-pub use optimes::OpTimes;
+pub use optimes::{ab_summary, AbStep, OpTimes};
 pub use profile::{Plan, WorkloadProfile};
 pub use plan::{BatchPlan, Fill, Sampled, SamplerSpec, SeqSlice};
 pub use request::{Constraint, FinishReason, Grammar, Request, RequestId, RequestOutput, SamplingParams};

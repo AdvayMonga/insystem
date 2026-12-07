@@ -7,7 +7,7 @@
 //! ```
 //!
 //! `name` is the kernel's symbol in its cubin. Kernels are compiled offline (`tools/build-kernels.sh`
-//! for the ones in `kernels/cuda`), so nothing is compiled when the engine starts.
+//! for a model's `kernels/` directory), so nothing is compiled when the engine starts.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -31,8 +31,14 @@ struct Entry {
     file: String,
 }
 
+fn fnv(h: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(h, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
+
 pub struct KernelPackage {
     pub arch: String,
+    /// A hash of the manifest and every kernel file.
+    pub id: String,
     funcs: HashMap<String, CudaFunction>,
 }
 
@@ -48,7 +54,9 @@ impl KernelPackage {
             Some(sub) if !dir.join("manifest.json").exists() => sub,
             _ => dir.to_path_buf(),
         };
-        let m: Manifest = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).with_context(|| format!("kernel package {}", dir.display()))?)?;
+        let manifest = std::fs::read_to_string(dir.join("manifest.json")).with_context(|| format!("kernel package {}", dir.display()))?;
+        let m: Manifest = serde_json::from_str(&manifest)?;
+        let mut id = fnv(0xcbf29ce484222325, manifest.as_bytes());
         if m.arch.trim_end_matches('a') != device_arch {
             bail!("kernel package {} is for {}, this GPU is {device_arch}", dir.display(), m.arch);
         }
@@ -59,6 +67,7 @@ impl KernelPackage {
                 Some(m) => Arc::clone(m),
                 None => {
                     let path = dir.join(&e.file);
+                    id = fnv(id, &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?);
                     let m = ctx.load_module(Ptx::from_file(&path)).with_context(|| format!("loading {}", path.display()))?;
                     modules.insert(e.file.clone(), Arc::clone(&m));
                     m
@@ -66,7 +75,7 @@ impl KernelPackage {
             };
             funcs.insert(e.name.clone(), module.load_function(&e.name).with_context(|| format!("kernel {} in {}", e.name, e.file))?);
         }
-        Ok(Self { arch: m.arch, funcs })
+        Ok(Self { arch: m.arch, id: format!("{id:016x}"), funcs })
     }
 
     pub fn get(&self, name: &str) -> anyhow::Result<&CudaFunction> {

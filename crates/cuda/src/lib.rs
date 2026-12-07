@@ -1,4 +1,4 @@
-//! The CUDA executor: runs a model's [`Program`] on one GPU.
+//! The CUDA executor: runs a model's forward pass (`models/<model>/forward.rs`) on one GPU.
 //!
 //! Dense matmuls go through cuBLAS; every other op is a kernel from the kernel package. The
 //! residual stream, projection outputs and routing are f32; weights, the KV cache and matmul
@@ -16,6 +16,7 @@
 //! with padding rows that write no KV.
 
 mod forward;
+mod plan;
 mod staging;
 mod store;
 mod weights;
@@ -27,12 +28,14 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context};
 use insystem_core::kvcache::{plan_groups, KvBudget};
 use insystem_core::{BlockCopy, BlockStore, CacheSpec, Executor, GroupSpec, KvKind, OpTimes, Rows, StepDelta, StepResult};
-use insystem_gpu::cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream};
+use insystem_gpu::cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use insystem_gpu::cudarc::driver::{result as cu, DevicePtr, DevicePtrMut};
-use insystem_gpu::{Gemm, Graph, HostBuf, KernelPackage};
-use insystem_model::{compile, ModelSpec, Program, WeightStore};
+use insystem_gpu::{Gemm, HostBuf, KernelPackage};
+use insystem_model::{ModelSpec, WeightStore};
 
 use forward::{rope_frequencies, Scratch};
+use plan::{Marks, Plan};
+pub use plan::{BASE_FORWARD_ID, FORWARD_ID, GIT_SHA};
 use staging::{Queued, Slot, SLOTS};
 use store::DeviceStore;
 use weights::{Ffn, GpuWeights};
@@ -53,16 +56,20 @@ pub struct CudaConfig {
     pub max_num_batched_tokens: usize,
     pub max_num_seqs: usize,
     pub max_model_len: usize,
-    /// Time whole steps on the GPU, and every op of one step in [`staging::OP_EVERY`].
+    /// Time whole steps on the GPU, and every op of one step in eight.
     pub profile: bool,
+    /// The base plan's kernel package: every decode step is replayed under the base plan and
+    /// the current one, each replay timed, and the base plan answers requests.
+    pub base_kernels: Option<PathBuf>,
 }
 
 pub struct CudaExecutor {
     pub spec: ModelSpec,
-    program: Program,
     stream: Arc<CudaStream>,
     gemm: Gemm,
-    pkg: KernelPackage,
+    plan: Plan,
+    /// The plan decode steps are also replayed under, and which answers requests, when comparing.
+    base: Option<Plan>,
     w: GpuWeights,
     k_cache: Vec<CudaSlice<u16>>,
     v_cache: Vec<CudaSlice<u16>>,
@@ -86,17 +93,20 @@ pub struct CudaExecutor {
     done: VecDeque<StepResult>,
     /// The last step that sampled on the device: what `tokens_out` holds.
     last_sampled_step: Option<u64>,
-    /// Decode graphs by batch size, ascending.
-    graphs: Vec<(usize, Graph)>,
     /// Step and op times, when profiling.
     pub times: Option<OpTimes>,
     /// Steps timed so far.
     steps_timed: u64,
-    /// Events recorded before each op while a step is op-timed.
-    marks: Option<Vec<(String, CudaEvent)>>,
+    marks: Marks,
 }
 
 impl CudaExecutor {
+    /// The forward-pass source and kernel package of the current plan, and of the base plan
+    /// when there is one: `(forward id, kernel package id)`.
+    pub fn plan_ids(&self) -> ((&'static str, &str), Option<(&'static str, &str)>) {
+        ((FORWARD_ID, &self.plan.pkg.id), self.base.as_ref().map(|b| (BASE_FORWARD_ID, b.pkg.id.as_str())))
+    }
+
     pub fn load(dir: &Path, cfg: CudaConfig) -> anyhow::Result<Self> {
         let spec = insystem_model::hf::load_spec(dir)?;
         let store = WeightStore::open(dir)?;
@@ -106,7 +116,11 @@ impl CudaExecutor {
         // Its own stream: the legacy default stream cannot be captured into a graph.
         let stream = ctx.new_stream()?;
         let (free_at_start, _) = ctx.mem_get_info()?;
-        let pkg = KernelPackage::load(&ctx, &cfg.kernels)?;
+        let plan = Plan::current(KernelPackage::load(&ctx, &cfg.kernels)?);
+        let base = match &cfg.base_kernels {
+            Some(dir) => Some(Plan::base(KernelPackage::load(&ctx, dir)?)),
+            None => None,
+        };
         let gemm = Gemm::new(Arc::clone(&stream))?;
         let w = GpuWeights::load(&stream, &store, &spec).context("loading weights onto the GPU")?;
         let a0 = &spec.layers[0].attn;
@@ -200,17 +214,16 @@ impl CudaExecutor {
         }
         let (inv, rope_scale) = rope_frequencies(&spec, a0.head_dim);
         let inv_freq = stream.clone_htod(&inv)?;
-        let program = compile(&spec, 1)?;
         let fingerprint = format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", spec.name, store.content_id(), cfg.block_size);
         let rows = Rows::new(cfg.block_size, groups.len());
         let cuda_graphs = cfg.cuda_graphs;
-        let times = cfg.profile.then(OpTimes::default);
+        let times = (cfg.profile || cfg.base_kernels.is_some()).then(OpTimes::default);
         let mut x = Self {
             spec,
-            program,
             stream,
             gemm,
-            pkg,
+            plan,
+            base,
             w,
             k_cache,
             v_cache,
@@ -231,10 +244,9 @@ impl CudaExecutor {
             queued: VecDeque::new(),
             done: VecDeque::new(),
             last_sampled_step: None,
-            graphs: Vec::new(),
             times,
             steps_timed: 0,
-            marks: None,
+            marks: Marks::default(),
         };
         if cuda_graphs {
             x.capture_graphs().context("capturing decode graphs")?;

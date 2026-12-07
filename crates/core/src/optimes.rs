@@ -12,6 +12,61 @@ pub struct OpTimes {
     pub op_steps: BTreeMap<String, (u64, u64)>,
     /// Phase -> total time and count of whole steps (filled by GPU executors).
     pub step_time: BTreeMap<String, (Duration, u64)>,
+    /// Decode steps replayed under a base plan and the current one.
+    pub ab: Vec<AbStep>,
+}
+
+/// One decode step replayed base, current, current, base: the milliseconds of each replay.
+#[derive(Clone, Debug)]
+pub struct AbStep {
+    /// The batch size of the graph replayed.
+    pub bucket: usize,
+    pub rows: usize,
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(f64::total_cmp);
+    if v.is_empty() {
+        return 0.0;
+    }
+    (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0
+}
+
+/// The base plan's time over the current plan's across `steps` after the first `warmup`: the
+/// ratio of sums, its 95% interval from 2000 bootstrap resamples of steps, and each bucket's
+/// median replay under either plan. A speedup above 1 means the current plan is faster.
+pub fn ab_summary(steps: &[AbStep], warmup: usize) -> serde_json::Value {
+    let steps = &steps[warmup.min(steps.len())..];
+    let ratio = |idx: &mut dyn Iterator<Item = usize>| {
+        let (a, b) = idx.fold((0.0, 0.0), |(a, b), i| (a + steps[i].a[0] + steps[i].a[1], b + steps[i].b[0] + steps[i].b[1]));
+        a / b
+    };
+    if steps.is_empty() {
+        return serde_json::json!({"steps": 0});
+    }
+    let n = steps.len();
+    let mut rng = 0x9e3779b97f4a7c15u64;
+    let mut draws: Vec<f64> = (0..2000)
+        .map(|_| {
+            ratio(&mut (0..n).map(|_| {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((rng >> 33) as usize) % n
+            }))
+        })
+        .collect();
+    draws.sort_by(f64::total_cmp);
+    let mut buckets = serde_json::Map::new();
+    let mut sizes: Vec<usize> = steps.iter().map(|s| s.bucket).collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    for size in sizes {
+        let of = |f: fn(&AbStep) -> [f64; 2]| median(&mut steps.iter().filter(|s| s.bucket == size).flat_map(f).collect::<Vec<_>>());
+        let count = steps.iter().filter(|s| s.bucket == size).count();
+        buckets.insert(size.to_string(), serde_json::json!({"a_median_ms": of(|s| s.a), "b_median_ms": of(|s| s.b), "steps": count}));
+    }
+    serde_json::json!({"speedup": ratio(&mut (0..n)), "ci95": [draws[49], draws[1949]], "steps": n, "warmup": warmup, "buckets": buckets})
 }
 
 impl OpTimes {
@@ -86,6 +141,20 @@ impl OpTimes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ab_summary_reads_a_faster_plan_and_an_equal_one() {
+        let step = |a: f64, b: f64, i: usize| AbStep { bucket: 16, rows: 12, a: [a + 0.01 * (i % 3) as f64, a], b: [b, b + 0.01 * (i % 2) as f64] };
+        let faster: Vec<AbStep> = (0..200).map(|i| step(10.0, 8.0, i)).collect();
+        let s = ab_summary(&faster, 16);
+        assert_eq!(s["steps"], 184);
+        let (lo, hi) = (s["ci95"][0].as_f64().unwrap(), s["ci95"][1].as_f64().unwrap());
+        assert!(lo > 1.2 && hi < 1.3 && lo <= s["speedup"].as_f64().unwrap(), "{s}");
+        assert_eq!(s["buckets"]["16"]["steps"], 184);
+        let same: Vec<AbStep> = (0..200).map(|i| step(10.0, 10.0, i)).collect();
+        let s = ab_summary(&same, 16);
+        assert!(s["ci95"][0].as_f64().unwrap() <= 1.001 && s["ci95"][1].as_f64().unwrap() >= 0.999, "{s}");
+    }
 
     #[test]
     fn op_times_are_per_step_of_their_phase() {

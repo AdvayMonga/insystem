@@ -65,7 +65,9 @@ impl Device for CudaExecutor {
     }
 
     fn kernels(&self) -> Value {
-        json!("cuda: cuBLAS and the kernel package")
+        let (current, base) = self.plan_ids();
+        let plan = |(forward, kernels): (&str, &str)| json!({"forward": forward, "kernels": kernels});
+        json!({"engine": insystem_cuda::GIT_SHA, "current": plan(current), "base": base.map(plan)})
     }
 
     fn profile(&mut self) -> Option<&mut OpTimes> {

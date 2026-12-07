@@ -13,7 +13,7 @@ RUN cargo build --release --locked --bin insystem && cp target/release/insystem 
 FROM nvidia/cuda:${CUDA}-devel-ubuntu24.04 AS kernels
 WORKDIR /src
 COPY tools/build-kernels.sh tools/
-COPY kernels kernels
+COPY models models
 RUN for a in sm_90a sm_100a; do tools/build-kernels.sh $a /kernels/$a; done
 
 FROM ubuntu:24.04 AS cpu

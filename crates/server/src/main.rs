@@ -164,6 +164,9 @@ pub struct EngineArgs {
     /// Kernel package directory (built by tools/build-kernels.sh) for `--device cuda`.
     #[arg(long)]
     pub kernels: Option<PathBuf>,
+    /// The base plan's kernel package, set by `bench --ab`.
+    #[arg(skip)]
+    pub ab_base_kernels: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
@@ -215,6 +218,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                     kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
                     max_model_len,
                     profile: a.profile,
+                    base_kernels: a.ab_base_kernels.clone(),
                 },
             )?)
         }

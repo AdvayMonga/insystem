@@ -42,6 +42,21 @@ pub struct BenchArgs {
     /// With `--requests`: the longest answer, in tokens.
     #[arg(long, default_value_t = 256)]
     pub max_output_tokens: usize,
+    /// With `--requests` on CUDA: replay every decode step under the base plan and the current
+    /// one (base, current, current, base) and report the base's time over the current's. The
+    /// base forward pass is the one compiled in (`INSYSTEM_AB_BASE` at build; this checkout's
+    /// own otherwise); the base plan answers the requests.
+    #[arg(long)]
+    pub ab: bool,
+    /// With `--ab`: the base plan's kernel package (default: `--kernels`).
+    #[arg(long)]
+    pub base_kernels: Option<std::path::PathBuf>,
+    /// With `--ab`: decode steps left out of the comparison at the start.
+    #[arg(long, default_value_t = 64)]
+    pub ab_warmup: usize,
+    /// With `--ab`: write one JSON line per replayed step to this file.
+    #[arg(long)]
+    pub steps_out: Option<std::path::PathBuf>,
     /// Append the result as one JSON line to this file.
     #[arg(long)]
     pub out: Option<std::path::PathBuf>,
