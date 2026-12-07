@@ -635,3 +635,8 @@ a kernel package and the decode graphs captured from them.
   from the event graphs sum to 43.9 ms against 42.2 ms for the plain graph step. The expert
   kernels are 84% of a decode step (gate/up 50%, down 33%), attention 9%. Every golden mode
   passes with the forward pass written as the model file.
+- Programmatic dependent launch on every kernel of the model against the same plan without it,
+  same H200: 1.0007 (95% interval 1.0004 to 1.0009) at 4 in flight, 1.0000 at 1. The step is
+  two expert kernels wide, so launch gaps are a negligible share of it; PDL stays on, and
+  the gain to find is inside gate/up and down. Every golden mode passes with weights, scratch
+  and launches in the model directory.
