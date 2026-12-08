@@ -3,7 +3,29 @@ name: images
 on:
   push:
     branches: [main]
+    paths:
+      - "crates/**"
+      - "models/**"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "tools/build-kernels.sh"
+      - ".github/workflows/images.yml"
   pull_request:
+    paths:
+      - "crates/**"
+      - "models/**"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "tools/build-kernels.sh"
+      - ".github/workflows/images.yml"
 
 permissions:
   contents: read
