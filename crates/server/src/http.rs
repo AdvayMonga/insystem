@@ -48,6 +48,8 @@ pub(crate) struct App {
     pub(crate) names: Vec<String>,
     pub(crate) api_key: Option<String>,
     pub(crate) vllm_metrics: bool,
+    /// The executor samples with top-k and top-p (the CUDA one does not yet).
+    pub(crate) top_cut: bool,
     pub(crate) draining: AtomicBool,
     pub(crate) transfer: Transfer,
 }
@@ -114,7 +116,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let api_key = opts.api_key.filter(|k| !k.is_empty());
     let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?, api_key.as_deref())?;
-    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer });
+    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, top_cut: args.device != crate::DeviceKind::Cuda, draining: AtomicBool::new(false), transfer });
     rt.block_on(async move {
         let keyed = Router::new()
             .route("/v1/models", get(models))
@@ -284,7 +286,7 @@ async fn set_plan(State(app): State<Shared>, Json(body): Json<Value>) -> Respons
 /// `top_logprobs: N`; a completion with `logprobs: N`.
 /// Chat output, unless limited, runs to the end of the context; a completion's to 16 tokens,
 /// as OpenAI's do.
-pub(crate) fn sampling_params(b: &Value, chat: bool, max_model_len: usize) -> Result<SamplingParams, String> {
+pub(crate) fn sampling_params(b: &Value, chat: bool, max_model_len: usize, top_cut: bool) -> Result<SamplingParams, String> {
     let f = |k: &str, d: f64| b.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
     let top_logprobs = if chat {
         let on = b.get("logprobs").and_then(Value::as_bool).unwrap_or(false);
@@ -299,10 +301,19 @@ pub(crate) fn sampling_params(b: &Value, chat: bool, max_model_len: usize) -> Re
     if top_logprobs > MAX_TOP_LOGPROBS {
         return Err(format!("at most {MAX_TOP_LOGPROBS} top logprobs"));
     }
+    let temperature = f("temperature", 1.0);
+    let (mut top_p, mut top_k) = (f("top_p", 1.0), b.get("top_k").and_then(Value::as_i64).filter(|&k| k > 0).unwrap_or(0) as u32);
+    if !top_cut && (top_p < 1.0 || top_k > 0) {
+        if temperature > 0.0 {
+            return Err("top_p and top_k are not supported on this device yet; leave them out or set temperature to 0".into());
+        }
+        // Greedy picks the top token whatever the cut.
+        (top_p, top_k) = (1.0, 0);
+    }
     Ok(SamplingParams {
-        temperature: f("temperature", 1.0),
-        top_p: f("top_p", 1.0),
-        top_k: b.get("top_k").and_then(Value::as_i64).filter(|&k| k > 0).unwrap_or(0) as u32,
+        temperature,
+        top_p,
+        top_k,
         seed: b.get("seed").and_then(Value::as_u64),
         max_tokens: b.get("max_tokens").or_else(|| b.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(if chat { max_model_len as u64 } else { 16 }).min(u32::MAX as u64) as u32,
         stop_token_ids: b.get("stop_token_ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as u32).collect()).unwrap_or_default(),
@@ -498,7 +509,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     if prompt.len() >= app.max_model_len {
         return err(StatusCode::BAD_REQUEST, format!("the prompt has {} tokens; this server's context is {}", prompt.len(), app.max_model_len));
     }
-    let params = match sampling_params(&body, is_chat, app.max_model_len) {
+    let params = match sampling_params(&body, is_chat, app.max_model_len, app.top_cut) {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
@@ -634,4 +645,19 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
         let _ = etx.send(Event::default().data("[DONE]"));
     });
     Sse::new(UnboundedReceiverStream::new(erx).map(Ok::<Event, Infallible>)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_cut_is_refused_where_the_device_lacks_it_unless_greedy() {
+        let b = json!({"temperature": 0.7, "top_p": 0.9});
+        assert!(sampling_params(&b, true, 64, false).is_err());
+        assert_eq!(sampling_params(&b, true, 64, true).unwrap().top_p, 0.9);
+        let p = sampling_params(&json!({"temperature": 0, "top_p": 0.9, "top_k": 40}), true, 64, false).unwrap();
+        assert_eq!((p.top_p, p.top_k), (1.0, 0));
+        assert!(sampling_params(&json!({"temperature": 0.7}), true, 64, false).is_ok());
+    }
 }
