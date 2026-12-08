@@ -1,4 +1,5 @@
-# A version tag (v1.2.3) publishes ghcr.io/OWNER/insystem:1.2.3-cpu and :1.2.3-cuda.
+# A version tag (v1.2.3) publishes ghcr.io/OWNER/insystem:1.2.3-cpu, -cuda and -vllm, and moves
+# the tags :cpu, :cuda and :vllm to them unless it is a pre-release (v1.2.3-rc1).
 name: release
 
 on:
@@ -14,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        target: [cpu, cuda]
+        target: [cpu, cuda, vllm]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -24,11 +25,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: tag
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_REF_NAME#v}-${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,} version=${GITHUB_REF_NAME#v}
+          { echo "tags<<EOF"; echo "$image:$version-${{ matrix.target }}"
+            case $version in *-*) ;; *) echo "$image:${{ matrix.target }}" ;; esac
+            echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
           target: ${{ matrix.target }}
           push: true
-          tags: ${{ steps.tag.outputs.image }}
+          tags: ${{ steps.tag.outputs.tags }}
           cache-from: type=gha,scope=${{ matrix.target }}

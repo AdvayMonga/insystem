@@ -69,8 +69,9 @@ impl Metrics {
         *self.0.lock().expect("metrics lock").http.entry((path.to_string(), status)).or_default() += 1;
     }
 
-    /// Prometheus text for these metrics and the engine's `stats` (the `/stats` object).
-    pub fn render(&self, stats: &Value) -> String {
+    /// Prometheus text for these metrics and the engine's `stats` (the `/stats` object); with
+    /// `vllm_model`, also under vLLM's names for that model.
+    pub fn render(&self, stats: &Value, vllm_model: Option<&str>) -> String {
         let m = self.0.lock().expect("metrics lock");
         let mut out = String::new();
         let mut counter = |name: &str, help: &str, v: f64| {
@@ -106,8 +107,49 @@ impl Metrics {
         m.ttft.render(&mut out, "insystem_time_to_first_token_seconds", "From request arrival to its first token.");
         m.itl.render(&mut out, "insystem_inter_token_latency_seconds", "Between consecutive output tokens.");
         m.e2e.render(&mut out, "insystem_request_latency_seconds", "From request arrival to its last token.");
+        if let Some(model) = vllm_model {
+            let aliases = vllm_names(&out, model);
+            out.push_str(&aliases);
+        }
         out
     }
+}
+
+/// insystem metrics and the vLLM names that report the same thing (old and new where vLLM
+/// renamed one).
+const VLLM: &[(&str, &[&str])] = &[
+    ("insystem_time_to_first_token_seconds", &["vllm:time_to_first_token_seconds"]),
+    ("insystem_inter_token_latency_seconds", &["vllm:inter_token_latency_seconds", "vllm:time_per_output_token_seconds"]),
+    ("insystem_request_latency_seconds", &["vllm:e2e_request_latency_seconds"]),
+    ("insystem_prompt_tokens_total", &["vllm:prompt_tokens_total", "vllm:prefix_cache_queries_total"]),
+    ("insystem_prompt_tokens_cached_total", &["vllm:prefix_cache_hits_total"]),
+    ("insystem_generation_tokens_total", &["vllm:generation_tokens_total"]),
+    ("insystem_requests_running", &["vllm:num_requests_running"]),
+    ("insystem_requests_waiting", &["vllm:num_requests_waiting"]),
+    ("insystem_requests_finished_total", &["vllm:request_success_total"]),
+    ("insystem_preemptions_total", &["vllm:num_preemptions_total"]),
+    ("insystem_kv_cache_usage_ratio", &["vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"]),
+];
+
+/// The lines of `text` for metrics vLLM also has, under its names and with its `model_name`
+/// label.
+fn vllm_names(text: &str, model: &str) -> String {
+    let mut out = String::new();
+    for (ours, name) in VLLM.iter().flat_map(|(ours, theirs)| theirs.iter().map(move |t| (ours, t))) {
+        for line in text.lines() {
+            let sample = line.strip_prefix("# HELP ").or_else(|| line.strip_prefix("# TYPE ")).unwrap_or(line);
+            let Some(rest) = sample.strip_prefix(ours) else { continue };
+            let suffix = ["_bucket", "_sum", "_count", ""].iter().find(|s| rest.strip_prefix(**s).is_some_and(|r| r.starts_with([' ', '{']))).copied();
+            let Some(suffix) = suffix else { continue };
+            let rest = &rest[suffix.len()..];
+            let _ = match (line.starts_with('#'), rest.strip_prefix('{')) {
+                (true, _) => writeln!(out, "{}{name}{suffix}{rest}", &line[..7]),
+                (false, Some(labels)) => writeln!(out, "{name}{suffix}{{model_name=\"{model}\",{}", labels.replace("reason=", "finished_reason=")),
+                (false, None) => writeln!(out, "{name}{suffix}{{model_name=\"{model}\"}}{rest}"),
+            };
+        }
+    }
+    out
 }
 
 /// One request's timing: fed each output as it arrives, recorded and logged when it ends. A
@@ -180,5 +222,41 @@ impl Tracker {
 impl Drop for Tracker {
     fn drop(&mut self) {
         self.finish("abort");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vllm_names_carry_the_model_label() {
+        let m = Metrics::default();
+        {
+            let mut i = m.0.lock().unwrap();
+            i.ttft.observe(0.02);
+            i.prompt_tokens = 3;
+            i.finished.insert("stop".into(), 1);
+        }
+        let text = m.render(&json!({"running": 2}), Some("m"));
+        for want in [
+            "# TYPE vllm:time_to_first_token_seconds histogram",
+            "vllm:time_to_first_token_seconds_bucket{model_name=\"m\",le=\"0.025\"} 1",
+            "vllm:time_to_first_token_seconds_count{model_name=\"m\"} 1",
+            "vllm:prompt_tokens_total{model_name=\"m\"} 3",
+            "vllm:request_success_total{model_name=\"m\",finished_reason=\"stop\"} 1",
+            "vllm:num_requests_running{model_name=\"m\"} 2",
+        ] {
+            assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
+        }
+        // Each vLLM name's lines are together, as the text format requires.
+        let families: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# TYPE vllm:")).collect();
+        let mut seen = families.clone();
+        seen.dedup();
+        assert_eq!(families.len(), seen.len());
+        let at = |n: &str| text.lines().position(|l| l.starts_with(n)).unwrap();
+        assert!(at("vllm:inter_token_latency_seconds_count") < at("# HELP vllm:time_per_output_token_seconds"));
+        assert!(!m.render(&Value::Null, None).contains("vllm:"));
+        assert!(!text.contains("vllm:prompt_tokens_cached"));
     }
 }

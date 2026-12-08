@@ -140,7 +140,7 @@ async fn prefill(s: &Shared, headers: &HeaderMap, path: &str, body: &Bytes, sess
     let p = s.0.lock().expect("router table lock").place_prefill(session)?;
     let base = s.0.lock().expect("router table lock").prefills[p].url.clone();
     let mut rb = s.1.post(format!("{base}{path}")).header("content-type", "application/json").body(req.to_string());
-    for k in SESSION_HEADERS {
+    for k in SESSION_HEADERS.iter().copied().chain(["authorization"]) {
         if let Some(v) = headers.get(k) {
             rb = rb.header(k, v);
         }
