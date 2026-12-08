@@ -3,7 +3,13 @@ name: chart
 on:
   push:
     branches: [main]
+    paths:
+      - "deploy/helm/**"
+      - ".github/workflows/chart.yml"
   pull_request:
+    paths:
+      - "deploy/helm/**"
+      - ".github/workflows/chart.yml"
 
 permissions:
   contents: read
