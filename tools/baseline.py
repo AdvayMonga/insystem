@@ -77,7 +77,7 @@ def main():
     a = ap.parse_args()
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model)
-    rows = [json.loads(x) for x in open(a.requests)][:a.limit]
+    rows = [r for r in map(json.loads, open(a.requests)) if r.get("messages")][:a.limit]
     prompts = [tok.apply_chat_template(r["messages"], tokenize=False, add_generation_prompt=True) for r in rows]
     run(a, prompts)
     print(json.dumps(run(a, prompts)))
