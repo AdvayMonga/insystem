@@ -10,7 +10,7 @@ Change the image, keep the command. The image's entrypoint is `vllm serve`, as i
 ```bash
 docker run --gpus all -p 8000:8000 -e HF_TOKEN \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
-  ghcr.io/advaymonga/insystem:0.1.1-vllm \
+  ghcr.io/advaymonga/insystem:0.1.2-vllm \
   openai/gpt-oss-20b --max-num-seqs 64 --api-key "$KEY"
 ```
 
@@ -26,7 +26,7 @@ listen on all interfaces (the native default is `127.0.0.1:8000`):
 ```bash
 docker run --gpus all -p 8000:8000 -e HF_TOKEN -e INSYSTEM_API_KEY="$KEY" \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
-  --entrypoint insystem ghcr.io/advaymonga/insystem:0.1.1-vllm \
+  --entrypoint insystem ghcr.io/advaymonga/insystem:0.1.2-vllm \
   serve --model openai/gpt-oss-20b --addr 0.0.0.0:8000 --vllm-metrics \
   --max-num-seqs 128 --max-num-batched-tokens 2048
 ```
