@@ -73,5 +73,15 @@ jobs:
         with:
           context: .
           target: ${{ matrix.target }}
+          load: ${{ matrix.target == 'cpu' }}
+          tags: insystem:${{ matrix.target }}
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+      - name: the image starts from a vLLM command and answers
+        if: matrix.target == 'cpu'
+        run: |
+          docker run -d --name engine -p 8000:8000 --entrypoint vllm insystem:cpu serve hf-internal-testing/tiny-random-LlamaForCausalLM --api-key k --seed 0
+          for i in $(seq 60); do curl -sf localhost:8000/ready && break; sleep 1; done
+          curl -sf -H 'Authorization: Bearer k' localhost:8000/v1/models | grep tiny-random || { docker logs engine; exit 1; }
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/v1/models)" = 401
+          curl -sf localhost:8000/metrics | grep -q '^vllm:'
