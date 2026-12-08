@@ -154,35 +154,6 @@ fn vllm_names(text: &str, model: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vllm_names_carry_the_model_label() {
-        let m = Metrics::default();
-        {
-            let mut i = m.0.lock().unwrap();
-            i.ttft.observe(0.02);
-            i.prompt_tokens = 3;
-            i.finished.insert("stop".into(), 1);
-        }
-        let text = m.render(&json!({"running": 2}), Some("m"));
-        for want in [
-            "# TYPE vllm:time_to_first_token_seconds histogram",
-            "vllm:time_to_first_token_seconds_bucket{model_name=\"m\",le=\"0.025\"} 1",
-            "vllm:time_to_first_token_seconds_count{model_name=\"m\"} 1",
-            "vllm:prompt_tokens_total{model_name=\"m\"} 3",
-            "vllm:request_success_total{model_name=\"m\",finished_reason=\"stop\"} 1",
-            "vllm:num_requests_running{model_name=\"m\"} 2",
-        ] {
-            assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
-        }
-        assert!(!m.render(&Value::Null, None).contains("vllm:"));
-        assert!(!text.contains("vllm:prompt_tokens_cached"));
-    }
-}
-
 /// One request's timing: fed each output as it arrives, recorded and logged when it ends. A
 /// request dropped before its end (its client went away) is recorded as `abort`.
 pub struct Tracker {
@@ -253,5 +224,34 @@ impl Tracker {
 impl Drop for Tracker {
     fn drop(&mut self) {
         self.finish("abort");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vllm_names_carry_the_model_label() {
+        let m = Metrics::default();
+        {
+            let mut i = m.0.lock().unwrap();
+            i.ttft.observe(0.02);
+            i.prompt_tokens = 3;
+            i.finished.insert("stop".into(), 1);
+        }
+        let text = m.render(&json!({"running": 2}), Some("m"));
+        for want in [
+            "# TYPE vllm:time_to_first_token_seconds histogram",
+            "vllm:time_to_first_token_seconds_bucket{model_name=\"m\",le=\"0.025\"} 1",
+            "vllm:time_to_first_token_seconds_count{model_name=\"m\"} 1",
+            "vllm:prompt_tokens_total{model_name=\"m\"} 3",
+            "vllm:request_success_total{model_name=\"m\",finished_reason=\"stop\"} 1",
+            "vllm:num_requests_running{model_name=\"m\"} 2",
+        ] {
+            assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
+        }
+        assert!(!m.render(&Value::Null, None).contains("vllm:"));
+        assert!(!text.contains("vllm:prompt_tokens_cached"));
     }
 }
