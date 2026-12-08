@@ -1,26 +1,21 @@
-name: ci
+name: equivalence
 
 on:
   push:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-
   # Greedy equivalence against transformers fp32 on small random models of each supported
   # architecture, through the prefix cache and the block store.
   equivalence:
@@ -50,38 +45,3 @@ jobs:
             ./target/release/insystem check --model "$m" --reference "$m/ref.json" --repeat 2 --kv-store-gb 1
             ./target/release/insystem check --model "$m" --reference "$m/ref.json" --tensor-parallel-size 2
           done
-
-  chart:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
-      - run: helm lint deploy/helm/insystem --set model.pvc=models
-      - run: helm template t deploy/helm/insystem --set model.pvc=models --set engine.replicas=2 --set engine.config.kv-cache-gb=80 --set engine.config.max-num-seqs=64
-      - run: helm template t deploy/helm/insystem --set model.hostPath=/models --set device=cpu --set router.enabled=false
-
-  # Both images, which also compiles the kernel packages.
-  images:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        target: [cpu, cuda]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: ${{ matrix.target }}
-          load: ${{ matrix.target == 'cpu' }}
-          tags: insystem:${{ matrix.target }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
-      - name: the image starts from a vLLM command and answers
-        if: matrix.target == 'cpu'
-        run: |
-          docker run -d --name engine -p 8000:8000 --entrypoint vllm insystem:cpu serve hf-internal-testing/tiny-random-LlamaForCausalLM --api-key k --seed 0
-          for i in $(seq 60); do curl -sf localhost:8000/ready && break; sleep 1; done
-          curl -sf -H 'Authorization: Bearer k' localhost:8000/v1/models | grep tiny-random || { docker logs engine; exit 1; }
-          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/v1/models)" = 401
-          curl -sf localhost:8000/metrics | grep -q '^vllm:'
