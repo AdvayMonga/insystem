@@ -653,8 +653,9 @@ another engine. So the compatibility is in the binary, not in a wrapper script:
 - A model named `org/name` is read from the Hugging Face hub cache in the hub's own layout,
   so a cache vLLM filled is used as it is; missing files are downloaded (top-level configs
   and safetensors only), and with no network the cached snapshot is served.
-- `--api-key` guards `/v1` and `/admin`. `/health`, `/ready`, `/metrics`, `/stats` and `/kv`
-  stay open: probes, scrapers, routers and peer engines carry no key.
+- `--api-key` guards every route but `/health`, `/ready` and `/metrics`, which probes and
+  scrapers call without one. The KV routes hold other requests' state, so they are guarded
+  too: an engine sends its own key to its peers, and the router passes the client's on.
 - `--vllm-metrics` repeats the metrics vLLM also has under its names with its `model_name`
   label; the `insystem_` names remain the source.
 - The `vllm` image is the cuda image with vLLM's entrypoint (`vllm serve`), user (root) and

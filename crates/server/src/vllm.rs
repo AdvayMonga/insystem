@@ -53,13 +53,17 @@ pub fn translate(args: Vec<OsString>) -> anyhow::Result<Vec<OsString>> {
 fn serve_args(args: &[String], env_api_key: Option<String>) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     ensure!(args.first().is_some_and(|a| a == "serve"), "run as `vllm`, only `vllm serve MODEL [flags]` is supported");
     // `--flag=value` and `--flag value` read the same.
-    let mut it = args[1..].iter().flat_map(|a| match a.split_once('=') {
+    let mut args: Vec<String> = args[1..].iter().flat_map(|a| match a.split_once('=') {
         Some((f, v)) if f.starts_with("--") => vec![f.to_string(), v.to_string()],
         _ => vec![a.clone()],
-    }).peekable();
+    }).collect();
+    // The model may also come last, after the flags.
+    let leads = args.first().is_some_and(|a| !a.starts_with('-'));
+    let trailing = if !leads && !args.iter().any(|a| a == "--model") { args.pop_if(|a| !a.starts_with('-')) } else { None };
+    let mut it = args.into_iter().peekable();
     let mut out = vec!["insystem".to_string(), "serve".into(), "--vllm-metrics".into()];
     let (mut host, mut port) = ("0.0.0.0".to_string(), "8000".to_string());
-    let (mut model, mut api_key, mut ignored) = (None, env_api_key, Vec::new());
+    let (mut model, mut api_key, mut ignored) = (trailing, env_api_key, Vec::new());
     if let Some(m) = it.next_if(|a| !a.starts_with('-')) {
         model = Some(m);
     }
@@ -109,6 +113,7 @@ fn serve_args(args: &[String], env_api_key: Option<String>) -> anyhow::Result<(V
         }
     }
     out.extend(["--model".to_string(), model.context("no model given: `vllm serve MODEL` or `--model MODEL`")?]);
+    let host = if host.contains(':') { format!("[{host}]") } else { host };
     out.extend(["--addr".to_string(), format!("{host}:{port}")]);
     if let Some(k) = api_key {
         out.extend(["--api-key".to_string(), k]);
@@ -132,6 +137,13 @@ mod tests {
             assert!(line.contains(want), "{want} not in {line}");
         }
         assert_eq!(ignored, ["--trust-remote-code", "--seed"]);
+    }
+
+    #[test]
+    fn model_last_and_ipv6_host() {
+        let line = run("serve --host :: --port 9000 --trust-remote-code org/m").unwrap().0.join(" ");
+        assert!(line.contains("--model org/m") && line.contains("--addr [::]:9000"), "{line}");
+        assert!(run("serve --port 9000 8001 --model m").is_err());
     }
 
     #[test]

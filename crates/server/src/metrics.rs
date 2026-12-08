@@ -135,20 +135,18 @@ const VLLM: &[(&str, &[&str])] = &[
 /// label.
 fn vllm_names(text: &str, model: &str) -> String {
     let mut out = String::new();
-    for (ours, theirs) in VLLM {
+    for (ours, name) in VLLM.iter().flat_map(|(ours, theirs)| theirs.iter().map(move |t| (ours, t))) {
         for line in text.lines() {
             let sample = line.strip_prefix("# HELP ").or_else(|| line.strip_prefix("# TYPE ")).unwrap_or(line);
             let Some(rest) = sample.strip_prefix(ours) else { continue };
             let suffix = ["_bucket", "_sum", "_count", ""].iter().find(|s| rest.strip_prefix(**s).is_some_and(|r| r.starts_with([' ', '{']))).copied();
             let Some(suffix) = suffix else { continue };
             let rest = &rest[suffix.len()..];
-            for name in *theirs {
-                let _ = match (line.starts_with('#'), rest.strip_prefix('{')) {
-                    (true, _) => writeln!(out, "{}{name}{suffix}{rest}", &line[..7]),
-                    (false, Some(labels)) => writeln!(out, "{name}{suffix}{{model_name=\"{model}\",{}", labels.replace("reason=", "finished_reason=")),
-                    (false, None) => writeln!(out, "{name}{suffix}{{model_name=\"{model}\"}}{rest}"),
-                };
-            }
+            let _ = match (line.starts_with('#'), rest.strip_prefix('{')) {
+                (true, _) => writeln!(out, "{}{name}{suffix}{rest}", &line[..7]),
+                (false, Some(labels)) => writeln!(out, "{name}{suffix}{{model_name=\"{model}\",{}", labels.replace("reason=", "finished_reason=")),
+                (false, None) => writeln!(out, "{name}{suffix}{{model_name=\"{model}\"}}{rest}"),
+            };
         }
     }
     out
@@ -251,6 +249,13 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
         }
+        // Each vLLM name's lines are together, as the text format requires.
+        let families: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# TYPE vllm:")).collect();
+        let mut seen = families.clone();
+        seen.dedup();
+        assert_eq!(families.len(), seen.len());
+        let at = |n: &str| text.lines().position(|l| l.starts_with(n)).unwrap();
+        assert!(at("vllm:inter_token_latency_seconds_count") < at("# HELP vllm:time_per_output_token_seconds"));
         assert!(!m.render(&Value::Null, None).contains("vllm:"));
         assert!(!text.contains("vllm:prompt_tokens_cached"));
     }

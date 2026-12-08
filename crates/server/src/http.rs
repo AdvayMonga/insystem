@@ -67,7 +67,8 @@ pub struct ServeArgs {
     /// Hugging Face id or directory name.
     #[arg(long)]
     served_model_name: Vec<String>,
-    /// Require `Authorization: Bearer KEY` on `/v1` and `/admin` routes.
+    /// Require `Authorization: Bearer KEY` on every route but `/health`, `/ready` and
+    /// `/metrics`; peer engines are sent the same key.
     #[arg(long, env = "INSYSTEM_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
     /// Also report metrics under vLLM's names (`vllm:...`), for dashboards built on them.
@@ -111,8 +112,9 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let stall = (args.stall_timeout_s > 0).then(|| std::time::Duration::from_secs(args.stall_timeout_s));
     let engine = engine_thread::spawn(engine, adapt, stall);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?)?;
-    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key: opts.api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer });
+    let api_key = opts.api_key.filter(|k| !k.is_empty());
+    let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?, api_key.as_deref())?;
+    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer });
     rt.block_on(async move {
         let keyed = Router::new()
             .route("/v1/models", get(models))
@@ -121,17 +123,17 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
             .route("/v1/responses", post(crate::responses::responses))
             .route("/admin/kernels", post(swap_kernels))
             .route("/admin/plan", get(get_plan).post(set_plan))
+            .route("/stats", get(stats))
+            .route("/kv/events", get(kv_events))
+            .route("/kv/info", get(kv_info))
+            .route("/kv/blocks", post(crate::transfer::kv_blocks))
+            .route("/kv/locate", post(crate::transfer::kv_locate))
             .route_layer(axum::middleware::from_fn_with_state(app.clone(), check_key));
         let router = Router::new()
             .route("/health", get(|| async { "ok" }))
             .route("/ready", get(ready))
             .route("/metrics", get(metrics))
-            .route("/stats", get(stats))
             .merge(keyed)
-            .route("/kv/events", get(kv_events))
-            .route("/kv/info", get(kv_info))
-            .route("/kv/blocks", post(crate::transfer::kv_blocks))
-            .route("/kv/locate", post(crate::transfer::kv_locate))
             .layer(axum::middleware::from_fn_with_state(app.clone(), count_responses))
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;

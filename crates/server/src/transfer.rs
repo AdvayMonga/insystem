@@ -109,10 +109,15 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    pub fn new(allowed: &[String], own: &KvInfo) -> anyhow::Result<Self> {
+    /// `api_key` is sent to peers, which run with the same key as this engine.
+    pub fn new(allowed: &[String], own: &KvInfo, api_key: Option<&str>) -> anyhow::Result<Self> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(k) = api_key {
+            headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {k}").parse()?);
+        }
         Ok(Self {
             allowed: allowed.iter().map(|p| p.trim_end_matches('/').to_string()).collect(),
-            client: reqwest::Client::builder().no_proxy().connect_timeout(std::time::Duration::from_secs(2)).build()?,
+            client: reqwest::Client::builder().no_proxy().default_headers(headers).connect_timeout(std::time::Duration::from_secs(2)).build()?,
             fingerprint: own.fingerprint.clone(),
             store_kind: own.shared_store.as_ref().map(|s| s.kind),
             peers: Mutex::new(HashMap::new()),

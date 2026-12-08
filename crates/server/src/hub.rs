@@ -19,6 +19,20 @@ fn wanted(name: &str) -> bool {
     !name.contains('/') && [".json", ".jinja", ".safetensors"].iter().any(|e| name.ends_with(e))
 }
 
+/// `files` with one set of weights: the shards an index names, else `model.safetensors`, else
+/// every weight file there is.
+fn one_weight_set(files: Vec<&str>) -> Vec<&str> {
+    let weights = |f: &str| f.ends_with(".safetensors");
+    let keep: Box<dyn Fn(&str) -> bool> = if files.contains(&"model.safetensors.index.json") {
+        Box::new(|f| f.starts_with("model-"))
+    } else if files.contains(&"model.safetensors") {
+        Box::new(|f| f == "model.safetensors")
+    } else {
+        Box::new(|_| true)
+    };
+    files.into_iter().filter(|f| !weights(f) || keep(f)).collect()
+}
+
 /// The directory of `model`: itself if it is one, else the snapshot of that Hugging Face
 /// repository at `revision`, downloading the files it lacks.
 pub fn resolve(model: &Path, download_dir: Option<PathBuf>, revision: &str) -> anyhow::Result<PathBuf> {
@@ -43,7 +57,8 @@ pub fn resolve(model: &Path, download_dir: Option<PathBuf>, revision: &str) -> a
 async fn fetch(id: &str, repo: &Path, revision: &str) -> anyhow::Result<PathBuf> {
     let endpoint = std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into());
     let token = ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"].iter().find_map(|k| std::env::var(k).ok().filter(|t| !t.is_empty()));
-    let client = reqwest::Client::new();
+    let secs = std::time::Duration::from_secs;
+    let client = reqwest::Client::builder().connect_timeout(secs(30)).read_timeout(secs(120)).build()?;
     let get = |url: String| {
         let r = client.get(url);
         match &token {
@@ -56,6 +71,7 @@ async fn fetch(id: &str, repo: &Path, revision: &str) -> anyhow::Result<PathBuf>
     let sha = info["sha"].as_str().context("no sha in the repository listing")?;
     ensure!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "unexpected sha {sha}");
     let files: Vec<&str> = info["siblings"].as_array().context("no file listing")?.iter().filter_map(|s| s["rfilename"].as_str()).filter(|f| wanted(f)).collect();
+    let files = one_weight_set(files);
     let dir = repo.join("snapshots").join(sha);
     std::fs::create_dir_all(&dir)?;
     let missing: Vec<&str> = files.into_iter().filter(|f| !dir.join(f).exists()).collect();
@@ -65,8 +81,9 @@ async fn fetch(id: &str, repo: &Path, revision: &str) -> anyhow::Result<PathBuf>
     futures_util::future::try_join_all(missing.iter().map(|f| {
         let (req, to, dir) = (get(format!("{endpoint}/{id}/resolve/{sha}/{f}")), dir.join(f), &dir);
         async move {
-            // Written beside its place and renamed, so a file that exists is whole.
-            let part = dir.join(format!("{f}.incomplete"));
+            // Written beside its place under this process's own name and renamed, so a file
+            // that exists is whole even when engines start together on one cache.
+            let part = dir.join(format!("{f}.{}.incomplete", std::process::id()));
             let mut out = std::fs::File::create(&part)?;
             let mut body = req.send().await?.error_for_status()?.bytes_stream();
             while let Some(chunk) = body.next().await {
@@ -92,5 +109,9 @@ mod tests {
         assert!(resolve(Path::new("/no/such/dir"), None, "main").is_err());
         assert!(wanted("model-00001-of-00003.safetensors") && wanted("chat_template.jinja") && wanted("config.json"));
         assert!(!wanted("original/model.safetensors") && !wanted("README.md"));
+        let shards = ["config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"];
+        assert_eq!(one_weight_set([&shards[..], &["model.fp16.safetensors"]].concat()), shards);
+        assert_eq!(one_weight_set(vec!["model.safetensors", "adapter.safetensors", "config.json"]), ["model.safetensors", "config.json"]);
+        assert_eq!(one_weight_set(vec!["a.safetensors", "b.safetensors"]).len(), 2);
     }
 }
