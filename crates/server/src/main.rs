@@ -5,6 +5,7 @@ mod config;
 mod device;
 mod engine_thread;
 mod http;
+mod hub;
 mod replay;
 mod responses;
 mod answer;
@@ -15,6 +16,7 @@ mod reply;
 mod router;
 mod text;
 mod transfer;
+mod vllm;
 
 use std::path::PathBuf;
 
@@ -40,8 +42,8 @@ enum Cmd {
     Serve {
         #[command(flatten)]
         engine: EngineArgs,
-        #[arg(long, default_value = "127.0.0.1:8000")]
-        addr: String,
+        #[command(flatten)]
+        serve: http::ServeArgs,
     },
     /// Generate from one prompt and print the text.
     Generate {
@@ -84,7 +86,8 @@ enum Cmd {
 
 #[derive(Args, Clone, Debug)]
 pub struct EngineArgs {
-    /// Model directory (config.json or insystem.json, safetensors, tokenizer.json).
+    /// Model directory (config.json or insystem.json, safetensors, tokenizer.json); `serve` also
+    /// takes a Hugging Face `org/name`.
     #[arg(long)]
     pub model: PathBuf,
     #[arg(long, default_value_t = 64)]
@@ -159,10 +162,10 @@ pub struct EngineArgs {
     #[arg(long, default_value_t = 512)]
     pub decode_reserve_tokens: usize,
     /// Run on the CPU, or on CUDA device 0 with the kernel package at `--kernels`.
-    #[arg(long, value_enum, default_value_t = DeviceKind::Cpu)]
+    #[arg(long, value_enum, default_value_t = DeviceKind::Cpu, env = "INSYSTEM_DEVICE")]
     pub device: DeviceKind,
     /// Kernel package directory (built by tools/build-kernels.sh) for `--device cuda`.
-    #[arg(long)]
+    #[arg(long, env = "INSYSTEM_KERNELS")]
     pub kernels: Option<PathBuf>,
     /// The base plan's kernel package, set by `bench --ab`.
     #[arg(skip)]
@@ -281,10 +284,10 @@ fn main() -> anyhow::Result<()> {
         report(info);
         std::process::exit(101);
     }));
-    let cli = Cli::parse_from(config::expand(std::env::args_os().collect())?);
+    let cli = Cli::parse_from(config::expand(vllm::translate(std::env::args_os().collect())?)?);
     log::set_json(cli.log_json);
     match cli.cmd {
-        Cmd::Serve { engine, addr } => http::serve(engine, addr),
+        Cmd::Serve { engine, serve } => http::serve(engine, serve),
         Cmd::ChatPrompt { model, request } => {
             let body = if request.as_os_str() == "-" { std::io::read_to_string(std::io::stdin())? } else { std::fs::read_to_string(&request)? };
             let text = http::render_chat(&text::TextCodec::load(&model)?, &serde_json::from_str(&body)?).map_err(anyhow::Error::msg)?;

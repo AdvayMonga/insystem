@@ -1,0 +1,19 @@
+# gpt-oss-20b on Baseten, served by insystem: a Truss custom server. It is a vLLM Truss with one
+# change, the image (vLLM's is vllm/vllm-openai).
+#   truss push deploy/baseten
+model_name: gpt-oss-20b
+base_image:
+  image: ghcr.io/advaymonga/insystem:vllm
+docker_server:
+  start_command: sh -c "HF_TOKEN=$(cat /secrets/hf_access_token) vllm serve openai/gpt-oss-20b --host 0.0.0.0 --port 8000 --served-model-name gpt-oss-20b"
+  readiness_endpoint: /health
+  liveness_endpoint: /health
+  predict_endpoint: /v1/chat/completions
+  server_port: 8000
+resources:
+  accelerator: H100
+  use_gpu: true
+runtime:
+  predict_concurrency: 64
+secrets:
+  hf_access_token: null

@@ -44,6 +44,12 @@ pub(crate) struct App {
     pub(crate) timeout: Option<std::time::Duration>,
     pub(crate) next_id: AtomicU64,
     pub(crate) model: String,
+    /// Every name the model is listed under; `model` is the first.
+    pub(crate) names: Vec<String>,
+    pub(crate) api_key: Option<String>,
+    pub(crate) vllm_metrics: bool,
+    /// The executor samples with top-k and top-p (the CUDA one does not yet).
+    pub(crate) top_cut: bool,
     pub(crate) draining: AtomicBool,
     pub(crate) transfer: Transfer,
 }
@@ -54,7 +60,37 @@ pub(crate) fn err(code: StatusCode, msg: impl ToString) -> Response {
     (code, Json(json!({"error": {"message": msg.to_string()}}))).into_response()
 }
 
-pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
+/// What `serve` takes beside the engine's settings.
+#[derive(clap::Args)]
+pub struct ServeArgs {
+    #[arg(long, default_value = "127.0.0.1:8000")]
+    addr: String,
+    /// Name the model is listed and answered under (repeat for more); defaults to the model's
+    /// Hugging Face id or directory name.
+    #[arg(long)]
+    served_model_name: Vec<String>,
+    /// Require `Authorization: Bearer KEY` on every route but `/health`, `/ready` and
+    /// `/metrics`; peer engines are sent the same key.
+    #[arg(long, env = "INSYSTEM_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+    /// Also report metrics under vLLM's names (`vllm:...`), for dashboards built on them.
+    #[arg(long)]
+    vllm_metrics: bool,
+    /// Where a Hugging Face model is cached; defaults to the Hugging Face hub cache.
+    #[arg(long)]
+    download_dir: Option<std::path::PathBuf>,
+    /// Revision of a Hugging Face model.
+    #[arg(long, default_value = "main")]
+    revision: String,
+}
+
+pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
+    let addr = opts.addr;
+    let dir = crate::hub::resolve(&args.model, opts.download_dir, &opts.revision)?;
+    // A Hugging Face id is the model's name; a directory is named by its last part.
+    let name = if dir == args.model { dir.file_name().map_or("model".into(), |s| s.to_string_lossy().to_string()) } else { args.model.to_string_lossy().to_string() };
+    args.model = dir;
+    let names = if opts.served_model_name.is_empty() { vec![name] } else { opts.served_model_name };
     let codec = match TextCodec::load(&args.model) {
         Ok(c) => Some(c),
         Err(e) => {
@@ -62,7 +98,6 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
             None
         }
     };
-    let model = args.model.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
     // The server publishes prefix changes at /kv/events.
     let engine = crate::build_engine(&args, true)?;
     let max_model_len = engine.sched.cfg.max_model_len;
@@ -79,24 +114,28 @@ pub fn serve(args: EngineArgs, addr: String) -> anyhow::Result<()> {
     let stall = (args.stall_timeout_s > 0).then(|| std::time::Duration::from_secs(args.stall_timeout_s));
     let engine = engine_thread::spawn(engine, adapt, stall);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?)?;
-    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model, draining: AtomicBool::new(false), transfer });
+    let api_key = opts.api_key.filter(|k| !k.is_empty());
+    let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?, api_key.as_deref())?;
+    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, top_cut: args.device != crate::DeviceKind::Cuda, draining: AtomicBool::new(false), transfer });
     rt.block_on(async move {
-        let router = Router::new()
-            .route("/health", get(|| async { "ok" }))
-            .route("/ready", get(ready))
+        let keyed = Router::new()
             .route("/v1/models", get(models))
             .route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat))
             .route("/v1/responses", post(crate::responses::responses))
-            .route("/metrics", get(metrics))
-            .route("/stats", get(stats))
             .route("/admin/kernels", post(swap_kernels))
             .route("/admin/plan", get(get_plan).post(set_plan))
+            .route("/stats", get(stats))
             .route("/kv/events", get(kv_events))
             .route("/kv/info", get(kv_info))
             .route("/kv/blocks", post(crate::transfer::kv_blocks))
             .route("/kv/locate", post(crate::transfer::kv_locate))
+            .route_layer(axum::middleware::from_fn_with_state(app.clone(), check_key));
+        let router = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/ready", get(ready))
+            .route("/metrics", get(metrics))
+            .merge(keyed)
             .layer(axum::middleware::from_fn_with_state(app.clone(), count_responses))
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -158,7 +197,7 @@ async fn ready(State(app): State<Shared>) -> Response {
 }
 
 async fn models(State(app): State<Shared>) -> Json<Value> {
-    Json(json!({"object": "list", "data": [{"id": app.model, "object": "model", "owned_by": "insystem"}]}))
+    Json(json!({"object": "list", "data": app.names.iter().map(|id| json!({"id": id, "object": "model", "owned_by": "insystem"})).collect::<Vec<_>>()}))
 }
 
 /// The engine's counters and gauges as JSON.
@@ -169,7 +208,20 @@ async fn stats(State(app): State<Shared>) -> Response {
 /// Request and engine metrics in the Prometheus text format.
 async fn metrics(State(app): State<Shared>) -> Response {
     let stats = app.engine.stats().await.unwrap_or(Value::Null);
-    ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], app.metrics.render(&stats)).into_response()
+    ([(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")], app.metrics.render(&stats, app.vllm_metrics.then_some(app.model.as_str()))).into_response()
+}
+
+/// Answers 401 unless the request carries the server's API key, when it has one.
+async fn check_key(State(app): State<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if let Some(key) = &app.api_key {
+        let given = req.headers().get(axum::http::header::AUTHORIZATION).and_then(|v| v.as_bytes().strip_prefix(b"Bearer ")).unwrap_or_default();
+        // Compared without stopping at the first difference.
+        let same = given.len() == key.len() && given.iter().zip(key.as_bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
+        if !same {
+            return err(StatusCode::UNAUTHORIZED, "invalid or missing API key");
+        }
+    }
+    next.run(req).await
 }
 
 /// Counts every response by its route and status.
@@ -234,7 +286,7 @@ async fn set_plan(State(app): State<Shared>, Json(body): Json<Value>) -> Respons
 /// `top_logprobs: N`; a completion with `logprobs: N`.
 /// Chat output, unless limited, runs to the end of the context; a completion's to 16 tokens,
 /// as OpenAI's do.
-pub(crate) fn sampling_params(b: &Value, chat: bool, max_model_len: usize) -> Result<SamplingParams, String> {
+pub(crate) fn sampling_params(b: &Value, chat: bool, max_model_len: usize, top_cut: bool) -> Result<SamplingParams, String> {
     let f = |k: &str, d: f64| b.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
     let top_logprobs = if chat {
         let on = b.get("logprobs").and_then(Value::as_bool).unwrap_or(false);
@@ -249,10 +301,19 @@ pub(crate) fn sampling_params(b: &Value, chat: bool, max_model_len: usize) -> Re
     if top_logprobs > MAX_TOP_LOGPROBS {
         return Err(format!("at most {MAX_TOP_LOGPROBS} top logprobs"));
     }
+    let temperature = f("temperature", 1.0);
+    let (mut top_p, mut top_k) = (f("top_p", 1.0), b.get("top_k").and_then(Value::as_i64).filter(|&k| k > 0).unwrap_or(0) as u32);
+    if !top_cut && (top_p < 1.0 || top_k > 0) {
+        if temperature > 0.0 {
+            return Err("top_p and top_k are not supported on this device yet; leave them out or set temperature to 0".into());
+        }
+        // Greedy picks the top token whatever the cut.
+        (top_p, top_k) = (1.0, 0);
+    }
     Ok(SamplingParams {
-        temperature: f("temperature", 1.0),
-        top_p: f("top_p", 1.0),
-        top_k: b.get("top_k").and_then(Value::as_i64).filter(|&k| k > 0).unwrap_or(0) as u32,
+        temperature,
+        top_p,
+        top_k,
         seed: b.get("seed").and_then(Value::as_u64),
         max_tokens: b.get("max_tokens").or_else(|| b.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(if chat { max_model_len as u64 } else { 16 }).min(u32::MAX as u64) as u32,
         stop_token_ids: b.get("stop_token_ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as u32).collect()).unwrap_or_default(),
@@ -448,7 +509,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     if prompt.len() >= app.max_model_len {
         return err(StatusCode::BAD_REQUEST, format!("the prompt has {} tokens; this server's context is {}", prompt.len(), app.max_model_len));
     }
-    let params = match sampling_params(&body, is_chat, app.max_model_len) {
+    let params = match sampling_params(&body, is_chat, app.max_model_len, app.top_cut) {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
@@ -584,4 +645,19 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
         let _ = etx.send(Event::default().data("[DONE]"));
     });
     Sse::new(UnboundedReceiverStream::new(erx).map(Ok::<Event, Infallible>)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_cut_is_refused_where_the_device_lacks_it_unless_greedy() {
+        let b = json!({"temperature": 0.7, "top_p": 0.9});
+        assert!(sampling_params(&b, true, 64, false).is_err());
+        assert_eq!(sampling_params(&b, true, 64, true).unwrap().top_p, 0.9);
+        let p = sampling_params(&json!({"temperature": 0, "top_p": 0.9, "top_k": 40}), true, 64, false).unwrap();
+        assert_eq!((p.top_p, p.top_k), (1.0, 0));
+        assert!(sampling_params(&json!({"temperature": 0.7}), true, 64, false).is_ok());
+    }
 }

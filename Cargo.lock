@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "insystem-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "insystem-kvkey",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "insystem-cuda"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "insystem-core",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "insystem-gpu"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "cudarc",
@@ -964,14 +964,14 @@ dependencies = [
 
 [[package]]
 name = "insystem-kernels"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "insystem-kvkey"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde",
  "xxhash-rust",
@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "insystem-model"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "memmap2",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "insystem-runtime"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "insystem-core",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "insystem-server"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",

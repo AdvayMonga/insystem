@@ -1,26 +1,41 @@
-name: ci
+name: equivalence
 
 on:
   push:
     branches: [main]
+    paths:
+      - "crates/**"
+      - "models/**"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "tools/**"
+      - "tests/**"
+      - ".github/workflows/equivalence.yml"
   pull_request:
+    paths:
+      - "crates/**"
+      - "models/**"
+      - ".cargo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "tools/**"
+      - "tests/**"
+      - ".github/workflows/equivalence.yml"
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-
   # Greedy equivalence against transformers fp32 on small random models of each supported
   # architecture, through the prefix cache and the block store.
   equivalence:
@@ -31,6 +46,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/equivalence.yml
       - run: pip install --index-url https://download.pytorch.org/whl/cpu torch && pip install transformers safetensors accelerate
       - run: cargo build --release --locked
       - name: chat templates render as transformers renders them
@@ -50,28 +67,3 @@ jobs:
             ./target/release/insystem check --model "$m" --reference "$m/ref.json" --repeat 2 --kv-store-gb 1
             ./target/release/insystem check --model "$m" --reference "$m/ref.json" --tensor-parallel-size 2
           done
-
-  chart:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
-      - run: helm lint deploy/helm/insystem --set model.pvc=models
-      - run: helm template t deploy/helm/insystem --set model.pvc=models --set engine.replicas=2 --set engine.config.kv-cache-gb=80 --set engine.config.max-num-seqs=64
-      - run: helm template t deploy/helm/insystem --set model.hostPath=/models --set device=cpu --set router.enabled=false
-
-  # Both images, which also compiles the kernel packages.
-  images:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        target: [cpu, cuda]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: ${{ matrix.target }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.target }}

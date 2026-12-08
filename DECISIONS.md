@@ -640,3 +640,25 @@ a kernel package and the decode graphs captured from them.
   two expert kernels wide, so launch gaps are a negligible share of it; PDL stays on, and
   the gain to find is inside gate/up and down. Every golden mode passes with weights, scratch
   and launches in the model directory.
+
+**D61. A vLLM deployment adopts insystem by changing its image.** Teams that serve vLLM on
+Modal, Baseten or Kubernetes have a `vllm serve` command, a mounted Hugging Face cache, an API
+key and dashboards on `vllm:` metrics; each thing they must change is a reason not to try
+another engine. So the compatibility is in the binary, not in a wrapper script:
+- Run under the name `vllm`, the binary rewrites `vllm serve MODEL [flags]` to its own flags.
+  A flag insystem has is mapped. A flag whose loss would change results or safety (LoRA,
+  quantization, a KV dtype, TLS, another chat template or tokenizer, a tool parser it lacks)
+  stops the server with the reason: a server that starts and quietly behaves differently is
+  worse than one that does not start. Every other flag is ignored with one warning.
+- A model named `org/name` is read from the Hugging Face hub cache in the hub's own layout,
+  so a cache vLLM filled is used as it is; missing files are downloaded (top-level configs
+  and safetensors only), and with no network the cached snapshot is served.
+- `--api-key` guards every route but `/health`, `/ready` and `/metrics`, which probes and
+  scrapers call without one. The KV routes hold other requests' state, so they are guarded
+  too: an engine sends its own key to its peers, and the router passes the client's on.
+- `--vllm-metrics` repeats the metrics vLLM also has under its names with its `model_name`
+  label; the `insystem_` names remain the source.
+- The `vllm` image is the cuda image with vLLM's entrypoint (`vllm serve`), user (root) and
+  cache path (`/root/.cache/huggingface`). The `cuda` image keeps its unprivileged user.
+What does not carry over is stated, not hidden: one GPU, the model families of D39, no vision
+input, no LoRA.
