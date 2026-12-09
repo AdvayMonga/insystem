@@ -14,8 +14,8 @@ docker run --gpus all -p 8000:8000 -e HF_TOKEN \
   openai/gpt-oss-20b --max-num-seqs 64 --api-key "$KEY"
 ```
 
-vLLM flags insystem has are mapped; ones it cannot honor (LoRA, quantization, another tokenizer)
-stop it with a message; the rest are ignored, each named in one warning at
+vLLM flags insystem has are mapped; ones it cannot honor (quantization, another tokenizer, more
+than one LoRA adapter) stop it with a message; the rest are ignored, each named in one warning at
 startup. This form does not take insystem's own flags.
 
 ## A tuned insystem command
@@ -35,6 +35,9 @@ docker run --gpus all -p 8000:8000 -e HF_TOKEN -e INSYSTEM_API_KEY="$KEY" \
 - `--served-model-name NAME` answers under the name your clients already send.
 - `--config FILE.toml` holds the flags as keys (`max-num-seqs = 128`) instead of the command line.
 - `--chat-template FILE` and `--ssl-keyfile`/`--ssl-certfile` (HTTPS) work in both forms.
+- `--lora ADAPTER` (a PEFT directory or Hugging Face id; `--lora-modules NAME=PATH` in the vLLM form)
+  merges one LoRA adapter into the weights at load, so every request gets it. Adapters on the
+  MXFP4 expert weights are refused.
 - An unknown flag stops the server at startup.
 
 ## Checking it

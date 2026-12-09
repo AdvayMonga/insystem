@@ -58,6 +58,8 @@ pub struct CudaConfig {
     pub max_model_len: usize,
     /// Time whole steps on the GPU, and every op of one step in eight.
     pub profile: bool,
+    /// A PEFT LoRA adapter directory merged into the weights at load.
+    pub lora: Option<PathBuf>,
     /// The base plan's kernel package: every decode step is replayed under the base plan and
     /// the current one, each replay timed, and the base plan answers requests.
     pub base_kernels: Option<PathBuf>,
@@ -106,7 +108,7 @@ impl CudaExecutor {
 
     pub fn load(dir: &Path, cfg: CudaConfig) -> anyhow::Result<Self> {
         let spec = insystem_model::hf::load_spec(dir)?;
-        let store = WeightStore::open(dir)?;
+        let store = WeightStore::open_with(dir, cfg.lora.as_deref())?;
         let ctx = CudaContext::new(0).context("CUDA device 0")?;
         // One stream orders every copy and launch, so slices need no events of their own.
         unsafe { ctx.disable_event_tracking() };

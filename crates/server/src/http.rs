@@ -92,10 +92,13 @@ pub struct ServeArgs {
 
 pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let addr = opts.addr;
-    let dir = crate::hub::resolve(&args.model, opts.download_dir, &opts.revision)?;
+    let dir = crate::hub::resolve(&args.model, opts.download_dir.clone(), &opts.revision)?;
     // A Hugging Face id is the model's name; a directory is named by its last part.
     let name = if dir == args.model { dir.file_name().map_or("model".into(), |s| s.to_string_lossy().to_string()) } else { args.model.to_string_lossy().to_string() };
     args.model = dir;
+    if let Some(l) = &args.lora {
+        args.lora = Some(crate::hub::resolve(l, opts.download_dir.clone(), "main")?);
+    }
     let names = if opts.served_model_name.is_empty() { vec![name] } else { opts.served_model_name };
     let chat_template = match opts.chat_template {
         Some(t) if std::path::Path::new(&t).is_file() => Some(std::fs::read_to_string(&t)?),
