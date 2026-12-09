@@ -26,12 +26,12 @@ tokio-stream = "0.1"
 axum = "0.8"
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 minijinja = { version = "3.1", features = ["serde", "preserve_order", "loop_controls"] }
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 futures-util = "0.3"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-toml = "0.8"
+toml = "1.2"
 memmap2 = "0.9"
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 llguidance = "1.9.1"
