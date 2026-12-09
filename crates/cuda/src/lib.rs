@@ -139,18 +139,20 @@ impl CudaExecutor {
             sample_rows: stream.alloc_zeros(max_sampled)?,
             temperature: stream.alloc_zeros(max_sampled)?,
             seeds: stream.alloc_zeros(max_sampled)?,
+            top_k: stream.alloc_zeros(max_sampled)?,
+            top_p: stream.alloc_zeros(max_sampled)?,
             masked: stream.alloc_zeros(max_sampled)?,
             allow: stream.alloc_zeros(max_sampled * words)?,
             logits: stream.alloc_zeros(max_sampled * spec.vocab_size)?,
             tokens_out: stream.alloc_zeros(max_sampled)?,
             logprobs_out: stream.alloc_zeros(max_sampled)?,
         };
-        let i32_len = 5 * t + num_groups * (t + cfg.max_num_seqs * max_blocks_per_seq) + 2 * max_sampled;
+        let i32_len = 5 * t + num_groups * (t + cfg.max_num_seqs * max_blocks_per_seq) + 3 * max_sampled;
         let slots = (0..SLOTS)
             .map(|_| -> anyhow::Result<Slot> {
                 Ok(Slot {
                     i32s: HostBuf::new(&ctx, i32_len)?,
-                    f32s: HostBuf::new(&ctx, max_sampled)?,
+                    f32s: HostBuf::new(&ctx, 2 * max_sampled)?,
                     u64s: HostBuf::new(&ctx, max_sampled)?,
                     allow: HostBuf::new(&ctx, max_sampled * words)?,
                     tokens: HostBuf::new(&ctx, max_sampled)?,
