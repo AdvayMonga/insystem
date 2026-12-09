@@ -1,0 +1,32 @@
+name: required
+
+# The one check main requires. The other workflows run only for their own paths, so this waits
+# for whichever of them ran on the PR's commit and fails if any did.
+on:
+  pull_request:
+
+permissions:
+  checks: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  required:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          sleep 30                                                          # the other checks appear
+          while :; do
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | select(.name != "required") | "\(.status) \(.conclusion) \(.name)"')
+            echo "$runs" | grep -qE '^(queued|in_progress|waiting|pending|requested) ' || break
+            sleep 20
+          done
+          echo "$runs"
+          ! echo "$runs" | grep -qE '^completed (failure|cancelled|timed_out|action_required) '
