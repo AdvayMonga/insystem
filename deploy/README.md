@@ -14,8 +14,8 @@ docker run --gpus all -p 8000:8000 -e HF_TOKEN \
   openai/gpt-oss-20b --max-num-seqs 64 --api-key "$KEY"
 ```
 
-vLLM flags insystem has are mapped; ones it cannot honor (LoRA, quantization, TLS, another chat
-template or tokenizer) stop it with a message; the rest are ignored, each named in one warning at
+vLLM flags insystem has are mapped; ones it cannot honor (LoRA, quantization, another tokenizer)
+stop it with a message; the rest are ignored, each named in one warning at
 startup. This form does not take insystem's own flags.
 
 ## A tuned insystem command
@@ -34,6 +34,7 @@ docker run --gpus all -p 8000:8000 -e HF_TOKEN -e INSYSTEM_API_KEY="$KEY" \
 - `--vllm-metrics` repeats `/metrics` under vLLM's names, for dashboards and autoscalers built on them.
 - `--served-model-name NAME` answers under the name your clients already send.
 - `--config FILE.toml` holds the flags as keys (`max-num-seqs = 128`) instead of the command line.
+- `--chat-template FILE` and `--ssl-keyfile`/`--ssl-certfile` (HTTPS) work in both forms.
 - An unknown flag stops the server at startup.
 
 ## Checking it
@@ -50,8 +51,6 @@ cache; later starts load from it.
 ## Differences from vLLM to know
 
 - The answer is in `message.content` and reasoning in `message.reasoning_content`.
-- `top_p` and `top_k` with a temperature above 0 are answered 400 on the GPU; temperature sampling
-  and greedy work.
 - Sampling defaults are OpenAI's (temperature 1), not the model's `generation_config.json`.
 
 ## Platforms

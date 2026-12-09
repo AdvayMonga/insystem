@@ -262,7 +262,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let params = match sampling_params(&chat, true, app.max_model_len, app.top_cut) {
+    let params = match sampling_params(&chat, true, app.max_model_len) {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };

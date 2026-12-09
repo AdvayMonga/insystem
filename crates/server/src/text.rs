@@ -36,6 +36,12 @@ impl TextCodec {
         })
     }
 
+    /// Uses `template`, when given, in place of the model's.
+    pub fn with_chat_template(mut self, template: Option<String>) -> Self {
+        self.chat_template = template.or(self.chat_template);
+        self
+    }
+
     pub fn encode(&self, text: &str) -> anyhow::Result<Vec<u32>> {
         Ok(self.tok.encode(text, false).map_err(|e| anyhow::anyhow!("{e}"))?.get_ids().to_vec())
     }

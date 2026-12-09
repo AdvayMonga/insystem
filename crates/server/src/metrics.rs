@@ -132,7 +132,7 @@ const VLLM: &[(&str, &[&str])] = &[
 ];
 
 /// The lines of `text` for metrics vLLM also has, under its names and with its `model_name`
-/// label.
+/// and `engine` labels.
 fn vllm_names(text: &str, model: &str) -> String {
     let mut out = String::new();
     for (ours, name) in VLLM.iter().flat_map(|(ours, theirs)| theirs.iter().map(move |t| (ours, t))) {
@@ -144,8 +144,8 @@ fn vllm_names(text: &str, model: &str) -> String {
             let rest = &rest[suffix.len()..];
             let _ = match (line.starts_with('#'), rest.strip_prefix('{')) {
                 (true, _) => writeln!(out, "{}{name}{suffix}{rest}", &line[..7]),
-                (false, Some(labels)) => writeln!(out, "{name}{suffix}{{model_name=\"{model}\",{}", labels.replace("reason=", "finished_reason=")),
-                (false, None) => writeln!(out, "{name}{suffix}{{model_name=\"{model}\"}}{rest}"),
+                (false, Some(labels)) => writeln!(out, "{name}{suffix}{{model_name=\"{model}\",engine=\"0\",{}", labels.replace("reason=", "finished_reason=")),
+                (false, None) => writeln!(out, "{name}{suffix}{{model_name=\"{model}\",engine=\"0\"}}{rest}"),
             };
         }
     }
@@ -241,11 +241,11 @@ mod tests {
         let text = m.render(&json!({"running": 2}), Some("m"));
         for want in [
             "# TYPE vllm:time_to_first_token_seconds histogram",
-            "vllm:time_to_first_token_seconds_bucket{model_name=\"m\",le=\"0.025\"} 1",
-            "vllm:time_to_first_token_seconds_count{model_name=\"m\"} 1",
-            "vllm:prompt_tokens_total{model_name=\"m\"} 3",
-            "vllm:request_success_total{model_name=\"m\",finished_reason=\"stop\"} 1",
-            "vllm:num_requests_running{model_name=\"m\"} 2",
+            "vllm:time_to_first_token_seconds_bucket{model_name=\"m\",engine=\"0\",le=\"0.025\"} 1",
+            "vllm:time_to_first_token_seconds_count{model_name=\"m\",engine=\"0\"} 1",
+            "vllm:prompt_tokens_total{model_name=\"m\",engine=\"0\"} 3",
+            "vllm:request_success_total{model_name=\"m\",engine=\"0\",finished_reason=\"stop\"} 1",
+            "vllm:num_requests_running{model_name=\"m\",engine=\"0\"} 2",
         ] {
             assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
         }

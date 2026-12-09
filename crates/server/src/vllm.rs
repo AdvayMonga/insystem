@@ -17,6 +17,9 @@ const SAME: &[&str] = &[
     "--max-num-batched-tokens",
     "--download-dir",
     "--revision",
+    "--chat-template",
+    "--ssl-keyfile",
+    "--ssl-certfile",
 ];
 
 /// vLLM flags insystem has no equivalent of and must not drop silently.
@@ -24,10 +27,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("--enable-lora", "LoRA adapters are not supported"),
     ("--lora-modules", "LoRA adapters are not supported"),
     ("--quantization", "weights are served in the precision they are stored in"),
-    ("--chat-template", "the model's own chat template is used"),
     ("--tokenizer", "the model's own tokenizer is used"),
-    ("--ssl-keyfile", "TLS is not served; terminate it in front of the engine"),
-    ("--ssl-certfile", "TLS is not served; terminate it in front of the engine"),
 ];
 
 /// Tool-call formats insystem parses; it picks one from the chat template.
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_honor() {
-        for cmd in ["serve m --enable-lora", "serve m -q awq", "serve m --kv-cache-dtype fp8", "serve m --tool-call-parser mistral", "serve m --chat-template t.jinja", "serve", "chat m"] {
+        for cmd in ["serve m --enable-lora", "serve m -q awq", "serve m --kv-cache-dtype fp8", "serve m --tool-call-parser mistral", "serve", "chat m"] {
             assert!(run(cmd).is_err(), "{cmd}");
         }
     }
