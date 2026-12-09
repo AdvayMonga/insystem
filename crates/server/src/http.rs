@@ -48,8 +48,6 @@ pub(crate) struct App {
     pub(crate) names: Vec<String>,
     pub(crate) api_key: Option<String>,
     pub(crate) vllm_metrics: bool,
-    /// The executor samples with top-k and top-p (the CUDA one does not yet).
-    pub(crate) top_cut: bool,
     pub(crate) draining: AtomicBool,
     pub(crate) transfer: Transfer,
 }
@@ -82,17 +80,36 @@ pub struct ServeArgs {
     /// Revision of a Hugging Face model.
     #[arg(long, default_value = "main")]
     revision: String,
+    /// Chat template to use instead of the model's: a Jinja file, or the template itself.
+    #[arg(long)]
+    chat_template: Option<String>,
+    /// Serve HTTPS with this PEM private key and `--ssl-certfile`.
+    #[arg(long, requires = "ssl_certfile")]
+    ssl_keyfile: Option<std::path::PathBuf>,
+    #[arg(long, requires = "ssl_keyfile")]
+    ssl_certfile: Option<std::path::PathBuf>,
 }
 
 pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let addr = opts.addr;
-    let dir = crate::hub::resolve(&args.model, opts.download_dir, &opts.revision)?;
+    let dir = crate::hub::resolve(&args.model, opts.download_dir.clone(), &opts.revision)?;
     // A Hugging Face id is the model's name; a directory is named by its last part.
     let name = if dir == args.model { dir.file_name().map_or("model".into(), |s| s.to_string_lossy().to_string()) } else { args.model.to_string_lossy().to_string() };
     args.model = dir;
+    if let Some(l) = &args.lora {
+        args.lora = Some(crate::hub::resolve(l, opts.download_dir.clone(), "main")?);
+    }
     let names = if opts.served_model_name.is_empty() { vec![name] } else { opts.served_model_name };
+    let chat_template = match opts.chat_template {
+        Some(t) if std::path::Path::new(&t).is_file() => Some(std::fs::read_to_string(&t)?),
+        Some(t) => {
+            anyhow::ensure!(t.contains('{'), "--chat-template {t}: no such file");
+            Some(t)
+        }
+        None => None,
+    };
     let codec = match TextCodec::load(&args.model) {
-        Ok(c) => Some(c),
+        Ok(c) => Some(c.with_chat_template(chat_template)),
         Err(e) => {
             log::warn("no tokenizer; prompts must be token id arrays", json!({"error": e.to_string()}));
             None
@@ -116,7 +133,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let api_key = opts.api_key.filter(|k| !k.is_empty());
     let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?, api_key.as_deref())?;
-    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, top_cut: args.device != crate::DeviceKind::Cuda, draining: AtomicBool::new(false), transfer });
+    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer });
     rt.block_on(async move {
         let keyed = Router::new()
             .route("/v1/models", get(models))
@@ -140,8 +157,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         log::info("serving", json!({"addr": addr}));
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
+        let drained = async move {
                 shutdown_signal().await;
                 log::info("draining", Value::Null);
                 app.draining.store(true, Ordering::Relaxed);
@@ -154,8 +170,21 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
                         break;
                     }
                 }
-            })
-            .await?;
+            };
+        match opts.ssl_keyfile.zip(opts.ssl_certfile) {
+            None => axum::serve(listener, router).with_graceful_shutdown(drained).await?,
+            Some((key, cert)) => {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
+                let handle = axum_server::Handle::new();
+                let stop = handle.clone();
+                tokio::spawn(async move {
+                    drained.await;
+                    stop.graceful_shutdown(None);
+                });
+                axum_server::from_tcp_rustls(listener.into_std()?, tls)?.handle(handle).serve(router.into_make_service()).await?
+            }
+        }
         Ok(())
     })
 }
@@ -286,7 +315,7 @@ async fn set_plan(State(app): State<Shared>, Json(body): Json<Value>) -> Respons
 /// `top_logprobs: N`; a completion with `logprobs: N`.
 /// Chat output, unless limited, runs to the end of the context; a completion's to 16 tokens,
 /// as OpenAI's do.
-pub(crate) fn sampling_params(b: &Value, chat: bool, max_model_len: usize, top_cut: bool) -> Result<SamplingParams, String> {
+pub(crate) fn sampling_params(b: &Value, chat: bool, max_model_len: usize) -> Result<SamplingParams, String> {
     let f = |k: &str, d: f64| b.get(k).and_then(Value::as_f64).unwrap_or(d) as f32;
     let top_logprobs = if chat {
         let on = b.get("logprobs").and_then(Value::as_bool).unwrap_or(false);
@@ -301,19 +330,10 @@ pub(crate) fn sampling_params(b: &Value, chat: bool, max_model_len: usize, top_c
     if top_logprobs > MAX_TOP_LOGPROBS {
         return Err(format!("at most {MAX_TOP_LOGPROBS} top logprobs"));
     }
-    let temperature = f("temperature", 1.0);
-    let (mut top_p, mut top_k) = (f("top_p", 1.0), b.get("top_k").and_then(Value::as_i64).filter(|&k| k > 0).unwrap_or(0) as u32);
-    if !top_cut && (top_p < 1.0 || top_k > 0) {
-        if temperature > 0.0 {
-            return Err("top_p and top_k are not supported on this device yet; leave them out or set temperature to 0".into());
-        }
-        // Greedy picks the top token whatever the cut.
-        (top_p, top_k) = (1.0, 0);
-    }
     Ok(SamplingParams {
-        temperature,
-        top_p,
-        top_k,
+        temperature: f("temperature", 1.0),
+        top_p: f("top_p", 1.0),
+        top_k: b.get("top_k").and_then(Value::as_i64).filter(|&k| k > 0).unwrap_or(0) as u32,
         seed: b.get("seed").and_then(Value::as_u64),
         max_tokens: b.get("max_tokens").or_else(|| b.get("max_completion_tokens")).and_then(Value::as_u64).unwrap_or(if chat { max_model_len as u64 } else { 16 }).min(u32::MAX as u64) as u32,
         stop_token_ids: b.get("stop_token_ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as u32).collect()).unwrap_or_default(),
@@ -509,7 +529,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     if prompt.len() >= app.max_model_len {
         return err(StatusCode::BAD_REQUEST, format!("the prompt has {} tokens; this server's context is {}", prompt.len(), app.max_model_len));
     }
-    let params = match sampling_params(&body, is_chat, app.max_model_len, app.top_cut) {
+    let params = match sampling_params(&body, is_chat, app.max_model_len) {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
@@ -645,19 +665,4 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
         let _ = etx.send(Event::default().data("[DONE]"));
     });
     Sse::new(UnboundedReceiverStream::new(erx).map(Ok::<Event, Infallible>)).into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn top_cut_is_refused_where_the_device_lacks_it_unless_greedy() {
-        let b = json!({"temperature": 0.7, "top_p": 0.9});
-        assert!(sampling_params(&b, true, 64, false).is_err());
-        assert_eq!(sampling_params(&b, true, 64, true).unwrap().top_p, 0.9);
-        let p = sampling_params(&json!({"temperature": 0, "top_p": 0.9, "top_k": 40}), true, 64, false).unwrap();
-        assert_eq!((p.top_p, p.top_k), (1.0, 0));
-        assert!(sampling_params(&json!({"temperature": 0.7}), true, 64, false).is_ok());
-    }
 }

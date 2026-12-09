@@ -25,6 +25,7 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=24)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cpu", help="cpu, or cuda for models too large for the CPU in fp32")
+    ap.add_argument("--lora", help="a PEFT LoRA adapter directory to merge into the model")
     a = ap.parse_args()
 
     torch.manual_seed(a.seed)
@@ -36,6 +37,9 @@ def main():
         from transformers import Mxfp4Config
         kw["quantization_config"] = Mxfp4Config(dequantize=True)
     model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float32, attn_implementation="eager", device_map=a.device, **kw)
+    if a.lora:
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(model, a.lora).merge_and_unload()
     model.eval()
     vocab = min(model.config.vocab_size, 150000)
     shared = [rng.randrange(vocab) for _ in range(40)]

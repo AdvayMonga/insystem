@@ -175,6 +175,8 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
             .ptr(&x.io.masked)
             .ptr(&x.io.allow)
             .int(words)
+            .ptr(&x.io.top_k)
+            .ptr(&x.io.top_p)
             .ptr_mut(&mut x.io.tokens_out)
             .ptr_mut(&mut x.io.logprobs_out)
             .int(v)

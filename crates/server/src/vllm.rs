@@ -17,17 +17,15 @@ const SAME: &[&str] = &[
     "--max-num-batched-tokens",
     "--download-dir",
     "--revision",
+    "--chat-template",
+    "--ssl-keyfile",
+    "--ssl-certfile",
 ];
 
 /// vLLM flags insystem has no equivalent of and must not drop silently.
 const REFUSED: &[(&str, &str)] = &[
-    ("--enable-lora", "LoRA adapters are not supported"),
-    ("--lora-modules", "LoRA adapters are not supported"),
     ("--quantization", "weights are served in the precision they are stored in"),
-    ("--chat-template", "the model's own chat template is used"),
     ("--tokenizer", "the model's own tokenizer is used"),
-    ("--ssl-keyfile", "TLS is not served; terminate it in front of the engine"),
-    ("--ssl-certfile", "TLS is not served; terminate it in front of the engine"),
 ];
 
 /// Tool-call formats insystem parses; it picks one from the chat template.
@@ -95,7 +93,12 @@ fn serve_args(args: &[String], env_api_key: Option<String>) -> anyhow::Result<(V
                 out.extend(values.iter().flat_map(|v| ["--served-model-name".to_string(), v.clone()]));
             }
             // Prefix caching is on unless turned off; the tool parser comes from the template.
-            "--enable-prefix-caching" | "--enable-auto-tool-choice" => {}
+            "--enable-prefix-caching" | "--enable-auto-tool-choice" | "--enable-lora" => {}
+            // One adapter, merged into the weights: every request gets it, under its name too.
+            "--lora-modules" => {
+                let (name, path) = one().ok().and_then(|m| m.split_once('=')).context("--lora-modules takes one NAME=PATH: a single adapter is merged at load")?;
+                out.extend(["--lora", path, "--served-model-name", name].map(String::from));
+            }
             "--no-enable-prefix-caching" => out.push("--no-prefix-caching".into()),
             "--tool-call-parser" => {
                 let p = one()?;
@@ -155,7 +158,7 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_honor() {
-        for cmd in ["serve m --enable-lora", "serve m -q awq", "serve m --kv-cache-dtype fp8", "serve m --tool-call-parser mistral", "serve m --chat-template t.jinja", "serve", "chat m"] {
+        for cmd in ["serve m --lora-modules a=x b=y", "serve m -q awq", "serve m --kv-cache-dtype fp8", "serve m --tool-call-parser mistral", "serve", "chat m"] {
             assert!(run(cmd).is_err(), "{cmd}");
         }
     }

@@ -21,6 +21,9 @@ pub(crate) struct StepIo {
     pub(crate) sample_rows: CudaSlice<i32>,
     pub(crate) temperature: CudaSlice<f32>,
     pub(crate) seeds: CudaSlice<u64>,
+    /// Per sampled row: the top-k (0: none) and top-p (1: none) cuts.
+    pub(crate) top_k: CudaSlice<i32>,
+    pub(crate) top_p: CudaSlice<f32>,
     /// Per sampled row: whether `allow` limits it, and its bitmask of allowed tokens.
     pub(crate) masked: CudaSlice<i32>,
     pub(crate) allow: CudaSlice<u32>,

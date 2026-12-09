@@ -131,9 +131,8 @@ impl CudaExecutor {
                 tok_bt[(q.q_start + i) as usize] = q.bt_start as i32;
             }
             if let Some(sp) = q.sample {
-                ensure!(sp.top_k == 0 && sp.top_p >= 1.0, "top-k and top-p sampling are not implemented on the CUDA executor");
                 for r in 0..q.n_sample {
-                    sampled.push(((q.q_start + q.q_len - q.n_sample + r) as i32, sp.temperature, sp.rng_seed, q.mask.as_deref(), sp.top_logprobs));
+                    sampled.push(((q.q_start + q.q_len - q.n_sample + r) as i32, sp.temperature, sp.rng_seed, q.mask.as_deref(), sp.top_logprobs, sp.top_k as i32, sp.top_p));
                 }
             }
         }
@@ -165,7 +164,10 @@ impl CudaExecutor {
         let extra = ns_run - sampled.len();
         let r_rows = put(b, &mut at, sampled.iter().map(|s| s.0).chain((sampled.len()..ns_run).map(|r| r as i32)));
         let r_masked = put(b, &mut at, sampled.iter().map(|s| s.3.is_some() as i32).chain(std::iter::repeat_n(0, extra)));
-        let r_temp = put(sl.f32s.host(), &mut 0, sampled.iter().map(|s| s.1).chain(std::iter::repeat_n(0.0, extra)));
+        let r_top_k = put(b, &mut at, sampled.iter().map(|s| s.5).chain(std::iter::repeat_n(0, extra)));
+        let (f, mut f_at) = (sl.f32s.host(), 0);
+        let r_temp = put(f, &mut f_at, sampled.iter().map(|s| s.1).chain(std::iter::repeat_n(0.0, extra)));
+        let r_top_p = put(f, &mut f_at, sampled.iter().map(|s| s.6).chain(std::iter::repeat_n(1.0, extra)));
         let r_seed = put(sl.u64s.host(), &mut 0, sampled.iter().map(|s| s.2).chain(std::iter::repeat_n(0, extra)));
         sl.i32s.to_device(st, r_ids, &mut self.io.token_ids)?;
         sl.i32s.to_device(st, r_fill, &mut self.io.fill_src)?;
@@ -177,7 +179,9 @@ impl CudaExecutor {
         }
         sl.i32s.to_device(st, r_rows, &mut self.io.sample_rows)?;
         sl.i32s.to_device(st, r_masked, &mut self.io.masked)?;
+        sl.i32s.to_device(st, r_top_k, &mut self.io.top_k)?;
         sl.f32s.to_device(st, r_temp, &mut self.io.temperature)?;
+        sl.f32s.to_device(st, r_top_p, &mut self.io.top_p)?;
         sl.u64s.to_device(st, r_seed, &mut self.io.seeds)?;
         if sampled.iter().any(|s| s.3.is_some()) {
             let words = self.spec.vocab_size.div_ceil(32);
