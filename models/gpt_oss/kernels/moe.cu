@@ -104,6 +104,51 @@ extern "C" __global__ void topk_softmax_bias(const float* logits, const __nv_bfl
     }
 }
 
+// topk_softmax_bias over logits given as the sum of `parts` partial planes `stride` apart.
+extern "C" __global__ void topk_softmax_bias_parts(const float* logits, int parts, int stride, const __nv_bfloat16* bias, int* idx, float* w, int n_experts, int k) {
+    pdl_wait();
+    int lane = threadIdx.x & 31;
+    const float* l = logits + (size_t)blockIdx.x * n_experts;
+    int* oi = idx + (size_t)blockIdx.x * k;
+    float* ow = w + (size_t)blockIdx.x * k;
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int e = lane + 32 * i;
+        float acc = 0.f;
+        if (e < n_experts)
+            for (int p = 0; p < parts; p++) acc += l[(size_t)p * stride + e];
+        v[i] = e < n_experts ? acc + bf(bias[e]) : -INFINITY;
+    }
+    for (int j = 0; j < k; j++) {
+        float bv = -INFINITY;
+        int bi = lane;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            if (v[i] > bv) { bv = v[i]; bi = lane + 32 * i; }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffff, bv, o);
+            int oidx = __shfl_xor_sync(0xffffffff, bi, o);
+            if (ov > bv || (ov == bv && oidx < bi)) { bv = ov; bi = oidx; }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            if (lane + 32 * i == bi) v[i] = -INFINITY;
+        }
+        if (lane == 0) {
+            oi[j] = bi;
+            ow[j] = bv;
+        }
+    }
+    if (lane == 0) {
+        float m = ow[0], z = 0.f;
+        for (int j = 0; j < k; j++) z += __expf(ow[j] - m);
+        for (int j = 0; j < k; j++) ow[j] = __expf(ow[j] - m) / z;
+    }
+}
+
 // gu[(t k + j), o] = W_gate_up[e] row o . x[t] + bias, for e = idx[t k + j], o < 2 inter.
 // Grid: (tokens * k, ceil(2 inter / 256)); block: 256.
 extern "C" __global__ void moe_gate_up_mxfp4(const __nv_bfloat16* x, const int* idx, const uint8_t* blocks, const uint8_t* scales, const __nv_bfloat16* bias, float* gu, int hidden, int inter, int k) {
@@ -198,6 +243,33 @@ __device__ __forceinline__ void q8_store(float v, int8_t* q, float* d, int lane)
     if (lane == 0) *d = s;
 }
 
+// Two-plane q8 for the tensor-core path: v ~= d * (256 q + r), d = amax / 127 / 256. Groups are
+// stored in pairs: in the 64-byte block of groups (2p, 2p+1), word j (elements 8j..8j+7) of group
+// 2p + h sits at 16 j + 8 h. `q` points at the group pair's block, `h` = g & 1.
+__device__ __forceinline__ void q8_store2(float v, int8_t* q, int8_t* q2, int h, float* d, int lane) {
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+    float s = amax / 127.f;
+    int qi = amax > 0.f ? __float2int_rn(v / s) : 0;
+    qi = max(-127, min(127, qi));
+    int ri = amax > 0.f ? __float2int_rn((v - (float)qi * s) * 256.f / s) : 0;
+    ri = max(-127, min(127, ri));
+    int pos = (lane >> 3) * 16 + h * 8 + (lane & 7);
+    q[pos] = (int8_t)qi;
+    q2[pos] = (int8_t)ri;
+    if (lane == 0) *d = amax > 0.f ? s * (1.f / 256.f) : 1e-30f;
+}
+
+// Grid: (rows, ceil(n / 256)); block: 256. n multiple of 32.
+extern "C" __global__ void quantize_q8x2_bf16(const __nv_bfloat16* x, int8_t* q, int8_t* q2, float* d, int n) {
+    pdl_wait();
+    int groups = n / 32, g = blockIdx.y * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (g >= groups) return;
+    size_t row = blockIdx.x;
+    float v = bf(x[row * n + g * 32 + lane]);
+    q8_store2(v, q + row * n + (g >> 1) * 64, q2 + row * n + (g >> 1) * 64, g & 1, d + row * groups + g, lane);
+}
+
 // Grid: (rows, ceil(n / 256)); block: 256. n multiple of 32.
 extern "C" __global__ void quantize_q8_bf16(const __nv_bfloat16* x, int8_t* q, float* d, int n) {
     pdl_wait();
@@ -288,10 +360,36 @@ extern "C" __global__ void moe_gate_up_swiglu_q8_em(const int8_t* xq, const floa
     __shared__ int cnt;
     const uint32_t* tb = (const uint32_t*)MXFP4_I8;
     uint32_t t0 = tb[0], t1 = tb[1], t2 = tb[2], t3 = tb[3];
-    pdl_wait();
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     size_t e = blockIdx.y;
     int groups = hidden / 32, ig = inter / 32;
+    // Weights are immutable: start streaming the first row pair before waiting on the router.
+    uint4 wa[3], wb[3];
+    uint32_t sa[3], sb[3];
+    auto load = [&](int r, uint4* xa_, uint4* xb_, uint32_t* ya, uint32_t* yb) {
+        int i = blockIdx.x * 32 + warp * 4 + r;
+        size_t rg = e * 2 * inter + 2 * (size_t)i;
+        const uint4* wg = (const uint4*)(blocks + rg * groups * 16);
+        const uint4* wu = wg + groups;
+        const uint8_t* sg = scales + rg * groups;
+        const uint8_t* su = sg + groups;
+#pragma unroll
+        for (int u = 0; u < 3; u++) {
+            int g = lane + 32 * u;
+            xa_[u] = make_uint4(0, 0, 0, 0);
+            xb_[u] = make_uint4(0, 0, 0, 0);
+            ya[u] = 127;
+            yb[u] = 127;
+            if (g < groups) {
+                xa_[u] = __ldg(wg + g);
+                xb_[u] = __ldg(wu + g);
+                ya[u] = sg[g];
+                yb[u] = su[g];
+            }
+        }
+    };
+    load(0, wa, wb, sa, sb);
+    pdl_wait();
     for (int base = 0; base < n_pairs; base += EM_CH) {
         if (threadIdx.x == 0) cnt = 0;
         __syncthreads();
@@ -303,30 +401,14 @@ extern "C" __global__ void moe_gate_up_swiglu_q8_em(const int8_t* xq, const floa
         int n = cnt;
         __syncthreads();
         if (n > 0) {
-#pragma unroll 1
+            bool more = base + EM_CH < n_pairs;
+#pragma unroll
             for (int r = 0; r < 4; r++) {
+                uint4 na[3], nb[3];
+                uint32_t nsa[3], nsb[3];
+                if (r < 3 || more) load((r + 1) & 3, na, nb, nsa, nsb);
                 int i = blockIdx.x * 32 + warp * 4 + r;
                 size_t rg = e * 2 * inter + 2 * (size_t)i;
-                const uint4* wg = (const uint4*)(blocks + rg * groups * 16);
-                const uint4* wu = wg + groups;
-                const uint8_t* sg = scales + rg * groups;
-                const uint8_t* su = sg + groups;
-                uint4 wa[3], wb[3];
-                uint32_t sa[3], sb[3];
-#pragma unroll
-                for (int u = 0; u < 3; u++) {
-                    int g = lane + 32 * u;
-                    wa[u] = make_uint4(0, 0, 0, 0);
-                    wb[u] = make_uint4(0, 0, 0, 0);
-                    sa[u] = 127;
-                    sb[u] = 127;
-                    if (g < groups) {
-                        wa[u] = __ldg(wg + g);
-                        wb[u] = __ldg(wu + g);
-                        sa[u] = sg[g];
-                        sb[u] = su[g];
-                    }
-                }
                 float bg = bf(bias[rg]), bu = bf(bias[rg + 1]);
 #pragma unroll 1
                 for (int j = 0; j < n; j++) {
@@ -356,6 +438,10 @@ extern "C" __global__ void moe_gate_up_swiglu_q8_em(const int8_t* xq, const floa
                         a[j][warp * 4 + r] = (uv + 1.f) * gv / (1.f + __expf(-alpha * gv));
                     }
                 }
+                if (r < 3 || more) {
+#pragma unroll
+                    for (int u = 0; u < 3; u++) { wa[u] = na[u]; wb[u] = nb[u]; sa[u] = nsa[u]; sb[u] = nsb[u]; }
+                }
             }
             __syncthreads();
             for (int j = warp; j < n; j += 8) {
@@ -374,7 +460,6 @@ extern "C" __global__ void moe_down_q8_em(const int8_t* aq, const float* ad, con
     __shared__ int cnt;
     const uint32_t* tb = (const uint32_t*)MXFP4_I8;
     uint32_t t0 = tb[0], t1 = tb[1], t2 = tb[2], t3 = tb[3];
-    pdl_wait();
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int ob = (blockIdx.x * 8 + warp) * 2;
     bool valid = ob < hidden;
@@ -386,6 +471,25 @@ extern "C" __global__ void moe_down_q8_em(const int8_t* aq, const float* ad, con
     const uint4* w1 = w0 + groups;
     const uint8_t* sc0 = scales + row0 * groups;
     const uint8_t* sc1 = sc0 + groups;
+    uint4 wa[3], wb[3];
+    uint32_t sa[3], sb[3];
+#pragma unroll
+    for (int u = 0; u < 3; u++) {
+        int g = lane + 32 * u;
+        wa[u] = make_uint4(0, 0, 0, 0);
+        wb[u] = make_uint4(0, 0, 0, 0);
+        sa[u] = 127;
+        sb[u] = 127;
+        if (valid && g < groups) {
+            wa[u] = __ldg(w0 + g);
+            sa[u] = sc0[g];
+            if (has1) {
+                wb[u] = __ldg(w1 + g);
+                sb[u] = sc1[g];
+            }
+        }
+    }
+    pdl_wait();
     for (int base = 0; base < n_pairs; base += EM_CH) {
         if (threadIdx.x == 0) cnt = 0;
         __syncthreads();
@@ -397,24 +501,6 @@ extern "C" __global__ void moe_down_q8_em(const int8_t* aq, const float* ad, con
         int n = cnt;
         __syncthreads();
         if (n > 0 && valid) {
-            uint4 wa[3], wb[3];
-            uint32_t sa[3], sb[3];
-#pragma unroll
-            for (int u = 0; u < 3; u++) {
-                int g = lane + 32 * u;
-                wa[u] = make_uint4(0, 0, 0, 0);
-                wb[u] = make_uint4(0, 0, 0, 0);
-                sa[u] = 127;
-                sb[u] = 127;
-                if (g < groups) {
-                    wa[u] = __ldg(w0 + g);
-                    sa[u] = sc0[g];
-                    if (has1) {
-                        wb[u] = __ldg(w1 + g);
-                        sb[u] = sc1[g];
-                    }
-                }
-            }
             float b0 = bf(bias[row0]), b1 = has1 ? bf(bias[row0 + 1]) : 0.f;
 #pragma unroll 1
             for (int j = 0; j < n; j++) {
@@ -512,5 +598,210 @@ extern "C" __global__ void moe_combine(const float* y, const float* w, float* de
         float s = 0.f;
         for (int j = 0; j < k; j++) s += w[blockIdx.x * k + j] * y[((size_t)blockIdx.x * k + j) * hidden + i];
         o[i] = s;
+    }
+}
+
+// Manifest entries (the definitions carry launch bounds).
+extern "C" __global__ void moe_gate_up_swiglu_q8_tc(const int8_t*, const int8_t*, const float*, const int*, const uint8_t*, const uint8_t*, const __nv_bfloat16*, int8_t*, int8_t*, float*, int, int, int, float, float, int);
+extern "C" __global__ void moe_down_q8_tc(const int8_t*, const int8_t*, const float*, const int*, const uint8_t*, const uint8_t*, const __nv_bfloat16*, float*, int, int, int);
+
+// ---- Tensor-core expert-major path (decode batches, n_pairs <= 128) ----
+// One mma.m16n8k32 (s8) covers 16 weight rows x 8 routed columns x one 32-value MXFP4 group.
+// Thread (gid = lane / 4, tid = lane % 4) supplies word tid of its rows' 16-byte group: the LUT's
+// even elements fill k 4tid..4tid+3, the odd ones k 16+4tid..; the permuted q8 activations give
+// the same split as the ints at 8tid and 8tid+4.
+
+__device__ __forceinline__ uint32_t ldg_w32(const uint8_t* p) {
+    uint32_t r;
+    asm("ld.global.nc.L1::evict_last.u32 %0, [%1];" : "=r"(r) : "l"(p));
+    return r;
+}
+
+// Elements 0..3 and 4..7 of an MXFP4 word as int8 (x2) in natural order.
+__device__ __forceinline__ int2 lut_nat(uint32_t q4, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
+    uint32_t m = q4 & 0x77777777u;
+    uint32_t sel = 0x32103210u | ((q4 >> 1) & 0x44444444u);
+    uint32_t lo0 = __byte_perm(t0, t1, m), hi0 = __byte_perm(t2, t3, m);
+    uint32_t lo1 = __byte_perm(t0, t1, m >> 16), hi1 = __byte_perm(t2, t3, m >> 16);
+    return make_int2((int)__byte_perm(lo0, hi0, sel), (int)__byte_perm(lo1, hi1, sel >> 16));
+}
+
+__device__ __forceinline__ void mma_s8(int* d, int a0, int a1, int a2, int a3, int b0, int b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+}
+
+#define TC_GS 10            // groups per stage
+#define TC_RS 176           // padded smem bytes per row per stage (10 * 16 + 16)
+#define TC_NST 3            // stages in the ring
+#define TC_WSM (16 * TC_RS * TC_NST + 16 * 96)  // per-warp smem: ring + scales (16 rows x up to 96 groups)
+
+__device__ __forceinline__ void cp_async16(void* dst, const void* src) {
+    uint32_t d = (uint32_t)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;" ::"r"(d), "l"(src));
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;"); }
+template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N)); }
+
+// One warp streams 16 consecutive weight rows (row r at wrow + r * groups * 16, scales at srow + r * groups)
+// through a cp.async ring and multiplies them by up to 8 q8x2 columns. Slot s (0..15) of the mma
+// is row slot_row(s): interleaved (gate/up) puts rows 2s and 2s+1 in slots s and s + 8.
+// acc[0..1]: slot gid, cols 2tid, 2tid+1; acc[2..3]: slot gid + 8. groups % TC_GS == 0, groups <= 96.
+template <bool TWO>
+__device__ __forceinline__ void tc_stream(uint8_t* sm, const uint8_t* wrow, const uint8_t* srow, int groups, bool inter_rows, const int8_t* xcol, const int8_t* xcol2,
+                                          const float* d0, const float* d1, float* acc, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
+    int lane = threadIdx.x & 31, gid = lane >> 2, tid = lane & 3;
+    uint8_t* sc = sm + 16 * TC_RS * TC_NST;
+    int nst = groups / TC_GS;
+    size_t rb = (size_t)groups * 16;
+    uint32_t soff[5], doff[5];
+#pragma unroll
+    for (int j = 0; j < 5; j++) {
+        int c = lane + 32 * j, r = c / TC_GS, gg = c % TC_GS;
+        soff[j] = r * (uint32_t)rb + gg * 16;
+        doff[j] = r * TC_RS + gg * 16;
+    }
+    auto issue = [&](int st) {
+        uint8_t* buf = sm + (st % TC_NST) * 16 * TC_RS;
+        const uint8_t* src = wrow + st * TC_GS * 16;
+#pragma unroll
+        for (int j = 0; j < 5; j++) cp_async16(buf + doff[j], src + soff[j]);
+    };
+    // scales of the 16 rows: 16 * groups bytes, contiguous and 16-byte aligned
+    for (int c = lane; c < groups; c += 32) cp_async16(sc + c * 16, srow + c * 16);
+    issue(0);
+    cp_commit();
+    if (nst > 1) issue(1);
+    cp_commit();
+    int ra = inter_rows ? 2 * gid : gid, rbw = inter_rows ? 2 * gid + 1 : gid + 8;
+    acc[0] = acc[1] = acc[2] = acc[3] = 0.f;
+    for (int st = 0; st < nst; st++) {
+        if (st + 2 < nst) issue(st + 2);
+        cp_commit();
+        cp_wait<2>();
+        __syncwarp();
+        const uint8_t* buf = sm + (st % TC_NST) * 16 * TC_RS;
+        const uint16_t* sa16 = (const uint16_t*)(sc + ra * groups + st * TC_GS);
+        const uint16_t* sb16 = (const uint16_t*)(sc + rbw * groups + st * TC_GS);
+        const int4* xp = (const int4*)(xcol + st * TC_GS * 32 + 16 * tid);
+        const int4* xp2 = (const int4*)(xcol2 + st * TC_GS * 32 + 16 * tid);
+        const float2* dp0 = (const float2*)(d0 + st * TC_GS);
+        const float2* dp1 = (const float2*)(d1 + st * TC_GS);
+#pragma unroll
+        for (int pp = 0; pp < TC_GS / 2; pp++) {
+            int4 xb = xp[pp * 4], xr = make_int4(0, 0, 0, 0);
+            if (TWO) xr = xp2[pp * 4];
+            float2 x0 = dp0[pp], x1 = dp1[pp];
+            uint32_t sab = sa16[pp], sbb = sb16[pp];
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                int gg = 2 * pp + h;
+                uint32_t wa = *(const uint32_t*)(buf + ra * TC_RS + gg * 16 + 4 * tid);
+                uint32_t wb = *(const uint32_t*)(buf + rbw * TC_RS + gg * 16 + 4 * tid);
+                int2 va = lut_nat(wa, t0, t1, t2, t3);
+                int2 vb = lut_nat(wb, t0, t1, t2, t3);
+                int b0 = h ? xb.z : xb.x, b1 = h ? xb.w : xb.y;
+                int r0 = h ? xr.z : xr.x, r1 = h ? xr.w : xr.y;
+                int d[4], dr[4];
+                mma_s8(d, va.x, vb.x, va.y, vb.y, b0, b1);
+                // 2^(s - 128) applied as an exponent add (scales are e8m0, x scales are normal floats)
+                int ea = (int)((h ? (sab >> 8) : sab) & 255) - 128, eb = (int)((h ? (sbb >> 8) : sbb) & 255) - 128;
+                if (TWO) {
+                    mma_s8(dr, va.x, vb.x, va.y, vb.y, r0, r1);
+#pragma unroll
+                    for (int q = 0; q < 4; q++) d[q] = d[q] * 256 + dr[q];
+                } else {
+                    ea += 8;  // one plane: x = 256 d q
+                    eb += 8;
+                }
+                int xa0 = __float_as_int(h ? x0.y : x0.x), xa1 = __float_as_int(h ? x1.y : x1.x);
+                acc[0] += (float)d[0] * __int_as_float(xa0 + (ea << 23));
+                acc[1] += (float)d[1] * __int_as_float(xa1 + (ea << 23));
+                acc[2] += (float)d[2] * __int_as_float(xa0 + (eb << 23));
+                acc[3] += (float)d[3] * __int_as_float(xa1 + (eb << 23));
+            }
+        }
+        __syncwarp();
+    }
+}
+
+// Grid: (inter / 32, n_experts); block: 128. Warp w: outputs i0 + 8w + gid (gate row 2i, up row 2i+1).
+extern "C" __launch_bounds__(128, 4) __global__ void moe_gate_up_swiglu_q8_tc(const int8_t* xq, const int8_t* xq2, const float* xd, const int* idx, const uint8_t* blocks, const uint8_t* scales, const __nv_bfloat16* bias,
+                                                    int8_t* aq, int8_t* aq2, float* ad, int hidden, int inter, int k, float alpha, float limit, int n_pairs) {
+    __shared__ int sel[128];
+    __shared__ int cnt;
+    __shared__ float a[8][33];
+    __shared__ __align__(16) uint8_t smw[4][TC_WSM];
+    const uint32_t* tb = (const uint32_t*)MXFP4_I8;
+    uint32_t t0 = tb[0], t1 = tb[1], t2 = tb[2], t3 = tb[3];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tid = lane & 3;
+    int e = blockIdx.y;
+    if (threadIdx.x == 0) cnt = 0;
+    pdl_wait();
+    __syncthreads();
+    if ((int)threadIdx.x < n_pairs && idx[threadIdx.x] == e) sel[atomicAdd(&cnt, 1)] = threadIdx.x;
+    __syncthreads();
+    int n = cnt;
+    if (n == 0) return;
+    int groups = hidden / 32, ig = inter / 32;
+    int i = blockIdx.x * 32 + warp * 8 + gid;
+    size_t rg = (size_t)e * 2 * inter + 2 * (size_t)i;
+    size_t rt = (size_t)e * 2 * inter + 2 * (size_t)(blockIdx.x * 32 + warp * 8);
+    float bg = bf(bias[rg]), bu = bf(bias[rg + 1]);
+    for (int c0 = 0; c0 < n; c0 += 8) {
+        int cg = min(c0 + gid, n - 1), ca = min(c0 + 2 * tid, n - 1), cb = min(c0 + 2 * tid + 1, n - 1);
+        int tg = sel[cg] / k, ta = sel[ca] / k, tbk = sel[cb] / k;
+        float acc[4];
+        tc_stream<false>(smw[warp], blocks + rt * groups * 16, scales + rt * groups, groups, true, xq + (size_t)tg * hidden, xq2 + (size_t)tg * hidden, xd + (size_t)ta * groups, xd + (size_t)tbk * groups, acc, t0, t1, t2, t3);
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            float gv = fminf(acc[h] + bg, limit), uv = fminf(fmaxf(acc[2 + h] + bu, -limit), limit);
+            a[2 * tid + h][warp * 8 + gid] = (uv + 1.f) * gv / (1.f + __expf(-alpha * gv));
+        }
+        __syncthreads();
+        for (int j = warp; j < 8 && c0 + j < n; j += 4) {
+            int pair = sel[c0 + j];
+            q8_store2(a[j][lane], aq + (size_t)pair * inter + (blockIdx.x >> 1) * 64, aq2 + (size_t)pair * inter + (blockIdx.x >> 1) * 64, blockIdx.x & 1, ad + (size_t)pair * ig + blockIdx.x, lane);
+        }
+        __syncthreads();
+    }
+}
+
+// Grid: (hidden / 64, n_experts); block: 128. Warp w: rows o0 + 16w + gid and + 8.
+extern "C" __launch_bounds__(128, 4) __global__ void moe_down_q8_tc(const int8_t* aq, const int8_t* aq2, const float* ad, const int* idx, const uint8_t* blocks, const uint8_t* scales, const __nv_bfloat16* bias, float* y,
+                                          int hidden, int inter, int n_pairs) {
+    __shared__ int sel[128];
+    __shared__ int cnt;
+    __shared__ __align__(16) uint8_t smw[4][TC_WSM];
+    const uint32_t* tb = (const uint32_t*)MXFP4_I8;
+    uint32_t t0 = tb[0], t1 = tb[1], t2 = tb[2], t3 = tb[3];
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tid = lane & 3;
+    int e = blockIdx.y;
+    if (threadIdx.x == 0) cnt = 0;
+    pdl_wait();
+    __syncthreads();
+    if ((int)threadIdx.x < n_pairs && idx[threadIdx.x] == e) sel[atomicAdd(&cnt, 1)] = threadIdx.x;
+    __syncthreads();
+    int n = cnt;
+    if (n == 0) return;
+    int groups = inter / 32;
+    int o0 = blockIdx.x * 64 + warp * 16 + gid, o1 = o0 + 8;
+    size_t r0 = (size_t)e * hidden + o0, r1 = (size_t)e * hidden + o1;
+    float b0 = bf(bias[r0]), b1 = bf(bias[r1]);
+    for (int c0 = 0; c0 < n; c0 += 8) {
+        int cg = min(c0 + gid, n - 1), ca = min(c0 + 2 * tid, n - 1), cb = min(c0 + 2 * tid + 1, n - 1);
+        int pg = sel[cg], pa = sel[ca], pb = sel[cb];
+        float acc[4];
+        size_t rt = (size_t)e * hidden + blockIdx.x * 64 + warp * 16;
+        tc_stream<false>(smw[warp], blocks + rt * groups * 16, scales + rt * groups, groups, false, aq + (size_t)pg * inter, aq2 + (size_t)pg * inter, ad + (size_t)pa * groups, ad + (size_t)pb * groups, acc, t0, t1, t2, t3);
+        if (c0 + 2 * tid < n) {
+            y[(size_t)pa * hidden + o0] = acc[0] + b0;
+            y[(size_t)pa * hidden + o1] = acc[2] + b1;
+        }
+        if (c0 + 2 * tid + 1 < n) {
+            y[(size_t)pb * hidden + o0] = acc[1] + b0;
+            y[(size_t)pb * hidden + o1] = acc[3] + b1;
+        }
     }
 }

@@ -11,7 +11,7 @@ extern "C" __global__ void rope_bias_kv_f32(float* qkv, const __nv_bfloat16* bia
     float pos = (float)positions[blockIdx.x];
     int slot = slots[blockIdx.x];
     int blk = slot >= 0 ? slot / bs : 0, sl = slot >= 0 ? slot % bs : 0;
-    for (int i = threadIdx.x; i < (n_heads + n_kv) * half; i += blockDim.x) {
+    for (int i = blockIdx.y * blockDim.x + threadIdx.x; i < (n_heads + n_kv) * half; i += blockDim.x * gridDim.y) {
         int h = i / half, j = i % half;
         float s, c;
         sincosf(pos * inv_freq[j], &s, &c);
@@ -31,7 +31,7 @@ extern "C" __global__ void rope_bias_kv_f32(float* qkv, const __nv_bfloat16* bia
         }
     }
     if (slot >= 0) {
-        for (int i = threadIdx.x; i < n_kv * d; i += blockDim.x) {
+        for (int i = blockIdx.y * blockDim.x + threadIdx.x; i < n_kv * d; i += blockDim.x * gridDim.y) {
             int g = i / d, jj = i % d;
             size_t o = (((size_t)blk * n_kv + g) * bs + sl) * d + jj;
             vc[o] = __float2bfloat16(row[(n_heads + n_kv) * d + i] + __bfloat162float(bias[(n_heads + n_kv) * d + i]));

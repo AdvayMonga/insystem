@@ -29,9 +29,12 @@ pub struct Scratch {
     last: CudaSlice<f32>,
     last_bf16: CudaSlice<u16>,
     router: CudaSlice<f32>,
+    router_parts: CudaSlice<f32>,
     topk_idx: CudaSlice<i32>,
     topk_w: CudaSlice<f32>,
     xq: CudaSlice<u8>,
+    xq2: CudaSlice<u8>,
+    aq2: CudaSlice<u8>,
     xd: CudaSlice<f32>,
     aq: CudaSlice<u8>,
     ad: CudaSlice<f32>,
@@ -42,6 +45,10 @@ pub struct Scratch {
     tick: CudaSlice<u32>,
     inv_freq: CudaSlice<f32>,
     rope_scale: f32,
+    samp_m: CudaSlice<f32>,
+    samp_z: CudaSlice<f32>,
+    samp_v: CudaSlice<f32>,
+    samp_i: CudaSlice<i32>,
 }
 
 // KV partitions per (token, head) for split-K attention: enough blocks to fill the GPU at small
@@ -65,9 +72,12 @@ pub fn scratch(st: &Arc<CudaStream>, spec: &ModelSpec, w: &Weights, t: usize, ns
         last: st.alloc_zeros(ns * h)?,
         last_bf16: st.alloc_zeros(ns * h)?,
         router: st.alloc_zeros(t * n_experts)?,
+        router_parts: st.alloc_zeros(16 * n_experts * ROUTER_KS)?,
         topk_idx: st.alloc_zeros(t * top_k)?,
         topk_w: st.alloc_zeros(t * top_k)?,
         xq: st.alloc_zeros(t * h)?,
+        xq2: st.alloc_zeros(t * h)?,
+        aq2: st.alloc_zeros(t * top_k * inter)?,
         xd: st.alloc_zeros(t * h.div_ceil(32))?,
         aq: st.alloc_zeros(t * top_k * inter)?,
         ad: st.alloc_zeros(t * top_k * inter.div_ceil(32))?,
@@ -78,7 +88,22 @@ pub fn scratch(st: &Arc<CudaStream>, spec: &ModelSpec, w: &Weights, t: usize, ns
         tick: st.alloc_zeros(t * a.n_heads)?,
         inv_freq: st.clone_htod(&inv)?,
         rope_scale,
+        samp_m: st.alloc_zeros(ns.max(1) * SAMPLE_SPLIT)?,
+        samp_z: st.alloc_zeros(ns.max(1) * SAMPLE_SPLIT)?,
+        samp_v: st.alloc_zeros(ns.max(1) * SAMPLE_SPLIT)?,
+        samp_i: st.alloc_zeros(ns.max(1) * SAMPLE_SPLIT)?,
     })
+}
+
+// Chunks per row of the split sampler (sample_partial).
+const SAMPLE_SPLIT: usize = 64;
+
+// Small-batch projections run on gemv_bf16_mma (gemv.cu) instead of cuBLAS.
+// K-split blocks for the router projection on gemv_bf16_mma (its partial planes are summed by top-k).
+const ROUTER_KS: usize = 8;
+
+fn gemv_ok(t: usize, n: usize, k: usize) -> bool {
+    (1..=16).contains(&t) && n % 16 == 0 && k % 64 == 0
 }
 
 pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut Scratch, t: usize, ns: usize) -> anyhow::Result<()> {
@@ -90,6 +115,8 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
     let bs = x.cfg.block_size as i32;
     let tn = t as u32;
     let rows = Shape::blocks(tn, 256).pdl();
+    let rows1k = Shape { grid: (tn, 1, 1), block: 1024, pdl: true };
+    let fast = x.spec.hidden <= 8 * 1024 && x.spec.hidden % 32 == 0 && w.layers.iter().all(|l| matches!(&l.ffn, Ffn::Moe { top_k, .. } if *top_k <= 8));
 
     x.marks.op(&st, "fill")?;
     unsafe { kernel(&st, pkg.get("fill_tokens")?).ptr_mut(&mut x.io.token_ids).ptr(&x.io.fill_src).ptr(&x.io.tokens_out).int(t as i32).run(Shape::blocks(tn.div_ceil(256), 256)) }?;
@@ -104,18 +131,45 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         // attention over the cache, output projection.
         x.marks.op(&st, "norm")?;
         if layer == 0 {
-            unsafe { kernel(&st, pkg.get("rmsnorm_bf16")?).ptr(&s.resid).ptr(&lw.attn_norm).ptr_mut(&mut s.normed).int(h).float(eps).run(rows) }?;
+            unsafe { kernel(&st, pkg.get(if fast { "rmsnorm_fast" } else { "rmsnorm_bf16" })?).ptr(&s.resid).ptr(&lw.attn_norm).ptr_mut(&mut s.normed).int(h).float(eps).run(if fast { rows1k } else { rows }) }?;
         } else {
             let Ffn::Moe { top_k: tk, .. } = &lw.ffn;
-            unsafe { kernel(&st, pkg.get("add_combine_rmsnorm_bf16")?).ptr_mut(&mut s.resid).ptr(&s.expert_out).ptr(&s.topk_w).ptr(&lw.attn_norm).ptr_mut(&mut s.normed).int(h).float(eps).int(*tk as i32).run(rows) }?;
+            unsafe { kernel(&st, pkg.get(if fast { "add_combine_rmsnorm_fast" } else { "add_combine_rmsnorm_bf16" })?).ptr_mut(&mut s.resid).ptr(&s.expert_out).ptr(&s.topk_w).ptr(&lw.attn_norm).ptr_mut(&mut s.normed).int(h).float(eps).int(*tk as i32).run(if fast { rows1k } else { rows }) }?;
         }
 
-        x.marks.op(&st, "qkv")?;
-        x.gemm.bf16_f32(&s.normed, &lw.qkv, &mut s.qkv, t, lw.qkv_n, x.spec.hidden)?;
         let bias = lw.qkv_bias.as_ref().context("gpt-oss has q/k/v biases")?;
-
-        x.marks.op(&st, "rope")?;
-        unsafe { kernel(&st, pkg.get("rope_bias_kv_f32")?).ptr_mut(&mut s.qkv).ptr(bias).ptr(&x.io.positions).ptr(&s.inv_freq).float(s.rope_scale).ptr(&x.io.slots[g]).ptr_mut(&mut x.k_cache[layer]).ptr_mut(&mut x.v_cache[layer]).int(nh).int(nkv).int(d).int(bs).run(rows) }?;
+        x.marks.op(&st, "qkv")?;
+        if gemv_ok(t, lw.qkv_n, x.spec.hidden) && d % 16 == 0 {
+            unsafe {
+                kernel(&st, pkg.get("gemv_qkv_rope")?)
+                    .ptr(&s.normed)
+                    .ptr(&lw.qkv)
+                    .ptr_mut(&mut s.qkv)
+                    .int(t as i32)
+                    .int(lw.qkv_n as i32)
+                    .int(h)
+                    .ptr(bias)
+                    .ptr(&x.io.positions)
+                    .ptr(&s.inv_freq)
+                    .float(s.rope_scale)
+                    .ptr(&x.io.slots[g])
+                    .ptr_mut(&mut x.k_cache[layer])
+                    .ptr_mut(&mut x.v_cache[layer])
+                    .int(nh)
+                    .int(nkv)
+                    .int(d)
+                    .int(bs)
+                    .run(Shape { grid: ((lw.qkv_n / 16) as u32, 1, 1), block: 256, pdl: true })
+            }?;
+        } else {
+            if gemv_ok(t, lw.qkv_n, x.spec.hidden) {
+                unsafe { kernel(&st, pkg.get("gemv_bf16_mma")?).ptr(&s.normed).ptr(&lw.qkv).ptr_mut(&mut s.qkv).int(t as i32).int(lw.qkv_n as i32).int(h).int(1).run(Shape { grid: ((lw.qkv_n / 16) as u32, 1, 1), block: 256, pdl: true }) }?;
+            } else {
+                x.gemm.bf16_f32(&s.normed, &lw.qkv, &mut s.qkv, t, lw.qkv_n, x.spec.hidden)?;
+            }
+            x.marks.op(&st, "rope")?;
+        unsafe { kernel(&st, pkg.get("rope_bias_kv_f32")?).ptr_mut(&mut s.qkv).ptr(bias).ptr(&x.io.positions).ptr(&s.inv_freq).float(s.rope_scale).ptr(&x.io.slots[g]).ptr_mut(&mut x.k_cache[layer]).ptr_mut(&mut x.v_cache[layer]).int(nh).int(nkv).int(d).int(bs).run(Shape { grid: (tn, (((nh + nkv) * d / 2) as u32).div_ceil(1024).max(1), 1), block: 1024, pdl: true }) }?;
+        }
 
         x.marks.op(&st, "attention")?;
         let window = x.spec.layers[layer].attn.sliding_window.unwrap_or(0) as i32;
@@ -159,30 +213,74 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         }
 
         x.marks.op(&st, "o")?;
-        x.gemm.bf16_f32(&s.attn, &lw.o, &mut s.delta, t, x.spec.hidden, (nh * d) as usize)?;
+        if gemv_ok(t, x.spec.hidden, (nh * d) as usize) {
+            unsafe { kernel(&st, pkg.get("gemv_bf16_mma")?).ptr(&s.attn).ptr(&lw.o).ptr_mut(&mut s.delta).int(t as i32).int(h).int(nh * d).int(1).run(Shape { grid: ((x.spec.hidden / 16) as u32, 1, 1), block: 256, pdl: true }) }?;
+        } else {
+            x.gemm.bf16_f32(&s.attn, &lw.o, &mut s.delta, t, x.spec.hidden, (nh * d) as usize)?;
+        }
         let obias = lw.o_bias.as_ref().context("gpt-oss has an output bias")?;
 
         // Experts: norm (with the attention residual add), router, top-k, gate/up, SwiGLU, down,
         // weighted sum.
         x.marks.op(&st, "norm")?;
-        unsafe { kernel(&st, pkg.get("add_bias_rmsnorm_bf16")?).ptr_mut(&mut s.resid).ptr(&s.delta).ptr(obias).ptr(&lw.ffn_norm).ptr_mut(&mut s.normed).int(h).float(eps).run(rows) }?;
+        let tc = {
+            let Ffn::Moe { top_k, inter, .. } = &lw.ffn;
+            let (pairs, i) = ((t * *top_k) as u32, *inter as i32);
+            pairs <= 128 && pairs >= 16 && i % 64 == 0 && h % 64 == 0 && i / 32 <= 96 && h / 32 <= 96 && (h / 32) % 10 == 0 && (i / 32) % 10 == 0
+        };
+        if fast {
+            unsafe { kernel(&st, pkg.get("add_bias_rmsnorm_q8_bf16")?).ptr_mut(&mut s.resid).ptr(&s.delta).ptr(obias).ptr(&lw.ffn_norm).ptr_mut(&mut s.normed).ptr_mut(&mut s.xq).ptr_mut(&mut s.xd).int(h).float(eps).int(tc as i32).run(rows1k) }?;
+        } else {
+            unsafe { kernel(&st, pkg.get("add_bias_rmsnorm_bf16")?).ptr_mut(&mut s.resid).ptr(&s.delta).ptr(obias).ptr(&lw.ffn_norm).ptr_mut(&mut s.normed).int(h).float(eps).run(rows) }?;
+        }
 
         let Ffn::Moe { router, router_bias, gu_blocks, gu_scales, gu_bias, down_blocks, down_scales, down_bias, n_experts, top_k, inter, alpha, limit } = &lw.ffn;
         let (e, k, i) = (*n_experts as i32, *top_k as i32, *inter as i32);
         let pairs = (t * *top_k) as u32;
 
         x.marks.op(&st, "moe.router")?;
-        x.gemm.bf16_f32(&s.normed, router, &mut s.router, t, *n_experts, x.spec.hidden)?;
         let bias = router_bias.as_ref().context("gpt-oss has a router bias")?;
-
-        x.marks.op(&st, "moe.topk")?;
-        unsafe { kernel(&st, pkg.get("topk_softmax_bias")?).ptr(&s.router).ptr(bias).ptr_mut(&mut s.topk_idx).ptr_mut(&mut s.topk_w).int(e).int(k).run(Shape::blocks(tn, 32).pdl()) }?;
+        if gemv_ok(t, *n_experts, x.spec.hidden) && *n_experts <= 256 {
+            unsafe { kernel(&st, pkg.get("gemv_bf16_mma")?).ptr(&s.normed).ptr(router).ptr_mut(&mut s.router_parts).int(t as i32).int(e).int(h).int(ROUTER_KS as i32).run(Shape { grid: ((*n_experts / 16) as u32, ROUTER_KS as u32, 1), block: 256, pdl: true }) }?;
+            x.marks.op(&st, "moe.topk")?;
+            unsafe { kernel(&st, pkg.get("topk_softmax_bias_parts")?).ptr(&s.router_parts).int(ROUTER_KS as i32).int(t as i32 * e).ptr(bias).ptr_mut(&mut s.topk_idx).ptr_mut(&mut s.topk_w).int(e).int(k).run(Shape::blocks(tn, 32).pdl()) }?;
+        } else {
+            x.gemm.bf16_f32(&s.normed, router, &mut s.router, t, *n_experts, x.spec.hidden)?;
+            x.marks.op(&st, "moe.topk")?;
+            unsafe { kernel(&st, pkg.get("topk_softmax_bias")?).ptr(&s.router).ptr(bias).ptr_mut(&mut s.topk_idx).ptr_mut(&mut s.topk_w).int(e).int(k).run(Shape::blocks(tn, 32).pdl()) }?;
+        }
 
         x.marks.op(&st, "moe.gate_up")?;
         let groups_h = (h as u32) / 32;
-        unsafe { kernel(&st, pkg.get("quantize_q8_bf16")?).ptr(&s.normed).ptr_mut(&mut s.xq).ptr_mut(&mut s.xd).int(h).run(Shape { grid: (tn, groups_h.div_ceil(8), 1), block: 256, pdl: true }) }?;
-        let em = (pairs as usize) >= *n_experts && (h / 32) <= 96 && (i / 32) <= 96;
-        if em {
+        if tc && !fast {
+            unsafe { kernel(&st, pkg.get("quantize_q8x2_bf16")?).ptr(&s.normed).ptr_mut(&mut s.xq).ptr_mut(&mut s.xq2).ptr_mut(&mut s.xd).int(h).run(Shape { grid: (tn, groups_h.div_ceil(8), 1), block: 256, pdl: true }) }?;
+        } else if !fast {
+            unsafe { kernel(&st, pkg.get("quantize_q8_bf16")?).ptr(&s.normed).ptr_mut(&mut s.xq).ptr_mut(&mut s.xd).int(h).run(Shape { grid: (tn, groups_h.div_ceil(8), 1), block: 256, pdl: true }) }?;
+        }
+        let em = !tc && (pairs as usize) >= *n_experts && (h / 32) <= 96 && (i / 32) <= 96;
+        if tc {
+            let shape = Shape { grid: ((*inter as u32) / 32, *n_experts as u32, 1), block: 128, pdl: true };
+            unsafe {
+                kernel(&st, pkg.get("moe_gate_up_swiglu_q8_tc")?)
+                    .ptr(&s.xq)
+                    .ptr(&s.xq2)
+                    .ptr(&s.xd)
+                    .ptr(&s.topk_idx)
+                    .ptr(gu_blocks)
+                    .ptr(gu_scales)
+                    .ptr(gu_bias)
+                    .ptr_mut(&mut s.aq)
+                    .ptr_mut(&mut s.aq2)
+                    .ptr_mut(&mut s.ad)
+                    .int(h)
+                    .int(i)
+                    .int(k)
+                    .float(*alpha)
+                    .float(*limit)
+                    .int(pairs as i32)
+                    .run(shape)
+            }?;
+        } else if em {
             let shape = Shape { grid: ((*inter as u32) / 32, *n_experts as u32, 1), block: 256, pdl: true };
             unsafe {
                 kernel(&st, pkg.get("moe_gate_up_swiglu_q8_em")?)
@@ -224,7 +322,10 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         }
 
         x.marks.op(&st, "moe.down")?;
-        if em {
+        if tc {
+            let shape = Shape { grid: ((h as u32) / 64, *n_experts as u32, 1), block: 128, pdl: true };
+            unsafe { kernel(&st, pkg.get("moe_down_q8_tc")?).ptr(&s.aq).ptr(&s.aq2).ptr(&s.ad).ptr(&s.topk_idx).ptr(down_blocks).ptr(down_scales).ptr(down_bias).ptr_mut(&mut s.expert_out).int(h).int(i).int(pairs as i32).run(shape) }?;
+        } else if em {
             let shape = Shape { grid: ((h as u32).div_ceil(16), *n_experts as u32, 1), block: 256, pdl: true };
             unsafe { kernel(&st, pkg.get("moe_down_q8_em")?).ptr(&s.aq).ptr(&s.ad).ptr(&s.topk_idx).ptr(down_blocks).ptr(down_scales).ptr(down_bias).ptr_mut(&mut s.expert_out).int(h).int(i).int(pairs as i32).run(shape) }?;
         } else {
@@ -248,7 +349,7 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
     unsafe { kernel(&st, pkg.get("gather_add_f32")?).ptr(&s.resid).ptr(&s.delta).ptr(&x.io.sample_rows).ptr_mut(&mut s.last).int(h).run(sampled) }?;
 
     x.marks.op(&st, "norm")?;
-    unsafe { kernel(&st, pkg.get("rmsnorm_bf16")?).ptr(&s.last).ptr(&w.final_norm).ptr_mut(&mut s.last_bf16).int(h).float(eps).run(sampled) }?;
+    unsafe { kernel(&st, pkg.get(if fast { "rmsnorm_fast" } else { "rmsnorm_bf16" })?).ptr(&s.last).ptr(&w.final_norm).ptr_mut(&mut s.last_bf16).int(h).float(eps).run(if fast { Shape { grid: (ns as u32, 1, 1), block: 1024, pdl: true } } else { sampled }) }?;
 
     x.marks.op(&st, "lm_head")?;
     x.gemm.bf16_f32(&s.last_bf16, &w.lm_head, &mut x.io.logits, ns, x.spec.vocab_size, x.spec.hidden)?;
@@ -257,7 +358,7 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
     let v = x.spec.vocab_size as i32;
     let words = x.spec.vocab_size.div_ceil(32) as i32;
     unsafe {
-        kernel(&st, pkg.get("sample_rows")?)
+        kernel(&st, pkg.get("sample_partial")?)
             .ptr(&x.io.logits)
             .ptr(&x.io.temperature)
             .ptr(&x.io.seeds)
@@ -266,6 +367,27 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
             .int(words)
             .ptr(&x.io.top_k)
             .ptr(&x.io.top_p)
+            .ptr_mut(&mut s.samp_m)
+            .ptr_mut(&mut s.samp_z)
+            .ptr_mut(&mut s.samp_v)
+            .ptr_mut(&mut s.samp_i)
+            .int(v)
+            .run(Shape { grid: (ns as u32, SAMPLE_SPLIT as u32, 1), block: 256, pdl: true })
+    }?;
+    unsafe {
+        kernel(&st, pkg.get("sample_final")?)
+            .ptr(&x.io.logits)
+            .ptr(&x.io.temperature)
+            .ptr(&x.io.seeds)
+            .ptr(&x.io.masked)
+            .ptr(&x.io.allow)
+            .int(words)
+            .ptr(&x.io.top_k)
+            .ptr(&x.io.top_p)
+            .ptr(&s.samp_m)
+            .ptr(&s.samp_z)
+            .ptr(&s.samp_v)
+            .ptr(&s.samp_i)
             .ptr_mut(&mut x.io.tokens_out)
             .ptr_mut(&mut x.io.logprobs_out)
             .int(v)
