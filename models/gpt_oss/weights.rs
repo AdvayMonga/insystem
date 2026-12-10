@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure};
 use insystem_gpu::cudarc::driver::{CudaSlice, CudaStream};
-use insystem_model::{Activation, DType, FfnSpec, ModelSpec, Routing, WeightStore};
+use insystem_model::{mxfp4_pack, Activation, DType, FfnSpec, ModelSpec, Routing, WeightStore};
+use rayon::prelude::*;
 
 pub enum Ffn {
     /// MXFP4 experts: per expert, `gate_up` is `[2 inter, hidden]` (gate and up alternating) and
@@ -60,6 +61,26 @@ fn bytes(st: &Arc<CudaStream>, store: &WeightStore, name: &str) -> anyhow::Resul
     Ok(st.clone_htod(t.bytes)?)
 }
 
+/// An expert matrix as MXFP4 blocks and scales: read as stored, or packed here from a dense
+/// `[experts, in, out]` checkpoint.
+fn mxfp4(st: &Arc<CudaStream>, store: &WeightStore, name: &str) -> anyhow::Result<(CudaSlice<u8>, CudaSlice<u8>)> {
+    if store.contains(&format!("{name}_blocks")) {
+        return Ok((bytes(st, store, &format!("{name}_blocks"))?, bytes(st, store, &format!("{name}_scales"))?));
+    }
+    let (w, shape) = store.f32(name)?;
+    ensure!(shape.len() == 3 && shape[1] % 32 == 0, "`{name}` has shape {shape:?}, not [experts, in, out] with `in` a multiple of 32");
+    let (n_in, n_out) = (shape[1], shape[2]);
+    let packed: Vec<_> = w
+        .par_chunks(n_in * n_out)
+        .map(|e| {
+            let rows: Vec<f32> = (0..n_out).flat_map(|o| (0..n_in).map(move |i| e[i * n_out + o])).collect();
+            mxfp4_pack(&rows)
+        })
+        .collect();
+    let (blocks, scales): (Vec<_>, Vec<_>) = packed.into_iter().unzip();
+    Ok((st.clone_htod(&blocks.concat())?, st.clone_htod(&scales.concat())?))
+}
+
 impl Weights {
     pub fn load(st: &Arc<CudaStream>, store: &WeightStore, spec: &ModelSpec) -> anyhow::Result<Self> {
         let pre = &spec.weight_prefix;
@@ -72,14 +93,16 @@ impl Weights {
             let ffn = match l.ffn {
                 FfnSpec::Moe { n_experts, top_k, intermediate, routing: Routing::TopKSoftmax, activation: Activation::ClampedSwiGlu { alpha, limit }, router_bias, expert_bias: true } => {
                     let e = format!("{p}mlp.experts.");
+                    let (gu_blocks, gu_scales) = mxfp4(st, store, &format!("{e}gate_up_proj"))?;
+                    let (down_blocks, down_scales) = mxfp4(st, store, &format!("{e}down_proj"))?;
                     Ffn::Moe {
                         router: bf16(st, store, &[format!("{p}mlp.router.weight")])?,
                         router_bias: if router_bias { Some(bf16(st, store, &[format!("{p}mlp.router.bias")])?) } else { None },
-                        gu_blocks: bytes(st, store, &format!("{e}gate_up_proj_blocks"))?,
-                        gu_scales: bytes(st, store, &format!("{e}gate_up_proj_scales"))?,
+                        gu_blocks,
+                        gu_scales,
                         gu_bias: bf16(st, store, &[format!("{e}gate_up_proj_bias")])?,
-                        down_blocks: bytes(st, store, &format!("{e}down_proj_blocks"))?,
-                        down_scales: bytes(st, store, &format!("{e}down_proj_scales"))?,
+                        down_blocks,
+                        down_scales,
                         down_bias: bf16(st, store, &[format!("{e}down_proj_bias")])?,
                         n_experts,
                         top_k,
