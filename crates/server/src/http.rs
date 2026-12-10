@@ -83,6 +83,9 @@ pub struct ServeArgs {
     /// Chat template to use instead of the model's: a Jinja file, or the template itself.
     #[arg(long)]
     chat_template: Option<String>,
+    /// Directory or Hugging Face id of the tokenizer and chat template, when not the model's.
+    #[arg(long)]
+    tokenizer: Option<std::path::PathBuf>,
     /// Serve HTTPS with this PEM private key and `--ssl-certfile`.
     #[arg(long, requires = "ssl_certfile")]
     ssl_keyfile: Option<std::path::PathBuf>,
@@ -92,12 +95,12 @@ pub struct ServeArgs {
 
 pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let addr = opts.addr;
-    let dir = crate::hub::resolve(&args.model, opts.download_dir.clone(), &opts.revision)?;
+    let dir = crate::hub::resolve(&args.model, opts.download_dir.clone(), &opts.revision, true)?;
     // A Hugging Face id is the model's name; a directory is named by its last part.
     let name = if dir == args.model { dir.file_name().map_or("model".into(), |s| s.to_string_lossy().to_string()) } else { args.model.to_string_lossy().to_string() };
     args.model = dir;
     if let Some(l) = &args.lora {
-        args.lora = Some(crate::hub::resolve(l, opts.download_dir.clone(), "main")?);
+        args.lora = Some(crate::hub::resolve(l, opts.download_dir.clone(), "main", true)?);
     }
     let names = if opts.served_model_name.is_empty() { vec![name] } else { opts.served_model_name };
     let chat_template = match opts.chat_template {
@@ -108,7 +111,11 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
         }
         None => None,
     };
-    let codec = match TextCodec::load(&args.model) {
+    let text_dir = match &opts.tokenizer {
+        Some(t) => crate::hub::resolve(t, opts.download_dir.clone(), "main", false)?,
+        None => args.model.clone(),
+    };
+    let codec = match TextCodec::load(&text_dir) {
         Ok(c) => Some(c.with_chat_template(chat_template)),
         Err(e) => {
             log::warn("no tokenizer; prompts must be token id arrays", json!({"error": e.to_string()}));
@@ -119,7 +126,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let engine = crate::build_engine(&args, true)?;
     let max_model_len = engine.sched.cfg.max_model_len;
     let spec = engine.exec.spec();
-    let grammars = match codec.as_ref().map(|_| Grammars::new(&args.model.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids)) {
+    let grammars = match codec.as_ref().map(|_| Grammars::new(&text_dir.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids)) {
         Some(Ok(g)) => Some(g),
         Some(Err(e)) => {
             log::warn("no structured output", json!({"error": e.to_string()}));

@@ -1013,6 +1013,7 @@ dependencies = [
  "insystem-gpu",
  "insystem-kvkey",
  "insystem-model",
+ "rayon",
 ]
 
 [[package]]

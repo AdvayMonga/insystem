@@ -67,6 +67,27 @@ struct Lora {
     scale: f32,
 }
 
+/// The magnitudes a 4-bit MXFP4 code names; bit 3 is the sign.
+pub const FP4: [f32; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
+
+/// `w` as MXFP4: per 32 values, 16 bytes of 4-bit codes (low nibble first), and one scale byte,
+/// the power of two (bias 127) that loses least.
+pub fn mxfp4_pack(w: &[f32]) -> (Vec<u8>, Vec<u8>) {
+    let code = |y: f32| [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.].iter().filter(|&&t| y > t).count();
+    let (mut blocks, mut scales) = (Vec::with_capacity(w.len() / 2), Vec::with_capacity(w.len() / 32));
+    for g in w.chunks_exact(32) {
+        let max = g.iter().fold(0f32, |m, x| m.max(x.abs()));
+        // The largest value lands in [4, 8) or, one power up, in [2, 4).
+        let e0 = if max > 0. { max.log2().floor() as i32 - 2 } else { 0 };
+        let err = |e: i32| g.iter().map(|x| (x.abs() - FP4[code(x.abs() * 2f32.powi(-e))] * 2f32.powi(e)).powi(2)).sum::<f32>();
+        let e = if err(e0 + 1) < err(e0) { e0 + 1 } else { e0 }.clamp(-127, 128);
+        let nib = |x: f32| (code(x.abs() * 2f32.powi(-e)) | if x < 0. { 8 } else { 0 }) as u8;
+        blocks.extend(g.chunks_exact(2).map(|p| nib(p[0]) | nib(p[1]) << 4));
+        scales.push((e + 127) as u8);
+    }
+    (blocks, scales)
+}
+
 pub fn bf16_to_f32(x: u16) -> f32 {
     f32::from_bits((x as u32) << 16)
 }
@@ -264,6 +285,26 @@ mod tests {
         }
         assert_eq!(f16_to_f32(0x3c00), 1.0);
         assert_eq!(f16_to_f32(0xc000), -2.0);
+    }
+
+    #[test]
+    fn mxfp4_packs_what_it_can_hold_exactly() {
+        let unpack = |b: &[u8], s: &[u8]| -> Vec<f32> {
+            let v = |n: u8, s: u8| FP4[(n & 7) as usize] * if n & 8 != 0 { -1. } else { 1. } * 2f32.powi(s as i32 - 127);
+            b.iter().enumerate().flat_map(|(i, &x)| [v(x & 15, s[i / 16]), v(x >> 4, s[i / 16])]).collect()
+        };
+        // Every code at two scales, then a group of small values and one of zeros.
+        let mut w: Vec<f32> = (0..64).map(|i| FP4[i % 8] * if i % 16 < 8 { 1. } else { -1. } * if i < 32 { 0.125 } else { 1024. }).collect();
+        w.extend((0..32).map(|i| if i == 5 { 0.75 } else { 0.25 }));
+        w.extend([0.; 32]);
+        let (b, s) = mxfp4_pack(&w);
+        assert_eq!((b.len(), s.len()), (64, 4));
+        assert_eq!(unpack(&b, &s), w);
+        // Anything else lands within half a step of the group's scale.
+        let w: Vec<f32> = (0..32).map(|i| (i as f32 * 0.37).sin() * 0.02).collect();
+        let (b, s) = mxfp4_pack(&w);
+        let step = 2f32.powi(s[0] as i32 - 127);
+        assert!(unpack(&b, &s).iter().zip(&w).all(|(a, x)| (a - x).abs() <= step), "{s:?}");
     }
 
     fn safetensors(path: &Path, tensors: &[(&str, Vec<usize>, Vec<f32>)]) {

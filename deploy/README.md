@@ -14,7 +14,7 @@ docker run --gpus all -p 8000:8000 -e HF_TOKEN \
   openai/gpt-oss-20b --max-num-seqs 64 --api-key "$KEY"
 ```
 
-vLLM flags insystem has are mapped; ones it cannot honor (quantization, another tokenizer, more
+vLLM flags insystem has are mapped; ones it cannot honor (quantization other than MXFP4, more
 than one LoRA adapter) stop it with a message; the rest are ignored, each named in one warning at
 startup. This form does not take insystem's own flags.
 
@@ -34,7 +34,9 @@ docker run --gpus all -p 8000:8000 -e HF_TOKEN -e INSYSTEM_API_KEY="$KEY" \
 - `--vllm-metrics` repeats `/metrics` under vLLM's names, for dashboards and autoscalers built on them.
 - `--served-model-name NAME` answers under the name your clients already send.
 - `--config FILE.toml` holds the flags as keys (`max-num-seqs = 128`) instead of the command line.
-- `--chat-template FILE` and `--ssl-keyfile`/`--ssl-certfile` (HTTPS) work in both forms.
+- `--chat-template FILE`, `--tokenizer DIR_OR_ID` and `--ssl-keyfile`/`--ssl-certfile` (HTTPS) work in both forms.
+- A dense (BF16 or FP16) gpt-oss checkpoint, such as a merged fine-tune, has its experts packed
+  to MXFP4 as it loads; this rounds them, so outputs differ slightly from the dense model's.
 - `--lora ADAPTER` (a PEFT directory or Hugging Face id; `--lora-modules NAME=PATH` in the vLLM form)
   merges one LoRA adapter into the weights at load, so every request gets it. Adapters on the
   MXFP4 expert weights are refused.

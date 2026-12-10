@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 
-use anyhow::{bail, ensure, Context};
+use anyhow::{ensure, Context};
 use serde_json::json;
 
 /// vLLM flags that take one value and mean the same here.
@@ -20,12 +20,7 @@ const SAME: &[&str] = &[
     "--chat-template",
     "--ssl-keyfile",
     "--ssl-certfile",
-];
-
-/// vLLM flags insystem has no equivalent of and must not drop silently.
-const REFUSED: &[(&str, &str)] = &[
-    ("--quantization", "weights are served in the precision they are stored in"),
-    ("--tokenizer", "the model's own tokenizer is used"),
+    "--tokenizer",
 ];
 
 /// Tool-call formats insystem parses; it picks one from the chat template.
@@ -79,9 +74,6 @@ fn serve_args(args: &[String], env_api_key: Option<String>) -> anyhow::Result<(V
             ensure!(values.len() == 1, "{flag} takes one value");
             Ok(&values[0])
         };
-        if let Some((_, why)) = REFUSED.iter().find(|(f, _)| *f == flag) {
-            bail!("{flag}: {why}");
-        }
         match flag.as_str() {
             "--model" => model = Some(one()?.clone()),
             "--host" => host = one()?.clone(),
@@ -104,6 +96,7 @@ fn serve_args(args: &[String], env_api_key: Option<String>) -> anyhow::Result<(V
                 let p = one()?;
                 ensure!(TOOL_PARSERS.contains(&p.as_str()), "--tool-call-parser {p}: tool calls are parsed as {TOOL_PARSERS:?} only, chosen from the chat template");
             }
+            "--quantization" => ensure!(["mxfp4", "gpt_oss_mxfp4"].contains(&one()?.as_str()), "--quantization {}: experts run as MXFP4, packed at load from a dense checkpoint", values[0]),
             "--kv-cache-dtype" => ensure!(one()? == "auto", "--kv-cache-dtype {}: the KV cache is bf16", values[0]),
             "--dtype" => ensure!(["auto", "bfloat16"].contains(&one()?.as_str()), "--dtype {}: weights run as bf16", values[0]),
             "--speculative-config" => {
@@ -147,6 +140,7 @@ mod tests {
         let line = run("serve --host :: --port 9000 --trust-remote-code org/m").unwrap().0.join(" ");
         assert!(line.contains("--model org/m") && line.contains("--addr [::]:9000"), "{line}");
         assert!(run("serve --port 9000 8001 --model m").is_err());
+        assert!(run("serve m -q mxfp4 --tokenizer org/t").unwrap().0.join(" ").contains("--tokenizer org/t"));
     }
 
     #[test]
