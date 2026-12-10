@@ -39,16 +39,10 @@ pub struct Scratch {
     part_m: CudaSlice<f32>,
     part_l: CudaSlice<f32>,
     part_o: CudaSlice<f32>,
-    samp_m: CudaSlice<f32>,
-    samp_z: CudaSlice<f32>,
-    samp_v: CudaSlice<f32>,
-    samp_i: CudaSlice<i32>,
     tick: CudaSlice<u32>,
     inv_freq: CudaSlice<f32>,
     rope_scale: f32,
 }
-
-const SAMPLE_SLICES: usize = 64;
 
 // KV partitions per (token, head) for split-K attention: enough blocks to fill the GPU at small
 // batches, one partition when the batch alone fills it.
@@ -81,10 +75,6 @@ pub fn scratch(st: &Arc<CudaStream>, spec: &ModelSpec, w: &Weights, t: usize, ns
         part_m: st.alloc_zeros((t * a.n_heads).max(8192))?,
         part_l: st.alloc_zeros((t * a.n_heads).max(8192))?,
         part_o: st.alloc_zeros((t * a.n_heads).max(8192) * a.head_dim)?,
-        samp_m: st.alloc_zeros(ns.max(1) * SAMPLE_SLICES)?,
-        samp_z: st.alloc_zeros(ns.max(1) * SAMPLE_SLICES)?,
-        samp_v: st.alloc_zeros(ns.max(1) * SAMPLE_SLICES)?,
-        samp_i: st.alloc_zeros(ns.max(1) * SAMPLE_SLICES)?,
         tick: st.alloc_zeros(t * a.n_heads)?,
         inv_freq: st.clone_htod(&inv)?,
         rope_scale,
@@ -267,32 +257,19 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
     let v = x.spec.vocab_size as i32;
     let words = x.spec.vocab_size.div_ceil(32) as i32;
     unsafe {
-        kernel(&st, pkg.get("sample_partial")?)
+        kernel(&st, pkg.get("sample_rows")?)
             .ptr(&x.io.logits)
             .ptr(&x.io.temperature)
             .ptr(&x.io.seeds)
             .ptr(&x.io.masked)
             .ptr(&x.io.allow)
             .int(words)
-            .ptr_mut(&mut s.samp_m)
-            .ptr_mut(&mut s.samp_z)
-            .ptr_mut(&mut s.samp_v)
-            .ptr_mut(&mut s.samp_i)
-            .int(v)
-            .run(Shape { grid: (ns as u32, SAMPLE_SLICES as u32, 1), block: 256, pdl: true })
-    }?;
-    unsafe {
-        kernel(&st, pkg.get("sample_final")?)
-            .ptr(&x.io.logits)
-            .ptr(&s.samp_m)
-            .ptr(&s.samp_z)
-            .ptr(&s.samp_v)
-            .ptr(&s.samp_i)
+            .ptr(&x.io.top_k)
+            .ptr(&x.io.top_p)
             .ptr_mut(&mut x.io.tokens_out)
             .ptr_mut(&mut x.io.logprobs_out)
             .int(v)
-            .int(SAMPLE_SLICES as i32)
-            .run(Shape { grid: (ns as u32, 1, 1), block: SAMPLE_SLICES as u32, pdl: true })
+            .run(Shape::blocks(ns as u32, 1024).pdl())
     }?;
     Ok(())
 }

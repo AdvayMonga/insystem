@@ -34,27 +34,27 @@ fn one_weight_set(files: Vec<&str>) -> Vec<&str> {
 }
 
 /// The directory of `model`: itself if it is one, else the snapshot of that Hugging Face
-/// repository at `revision`, downloading the files it lacks.
-pub fn resolve(model: &Path, download_dir: Option<PathBuf>, revision: &str) -> anyhow::Result<PathBuf> {
+/// repository at `revision`, downloading the files it lacks, its weights only if `weights`.
+pub fn resolve(model: &Path, download_dir: Option<PathBuf>, revision: &str, weights: bool) -> anyhow::Result<PathBuf> {
     if model.exists() {
         return Ok(model.to_path_buf());
     }
     let id = model.to_str().filter(|s| s.split('/').count() == 2 && !s.starts_with(['.', '/'])).with_context(|| format!("model {}: not a directory or a Hugging Face `org/name`", model.display()))?;
     let repo = download_dir.unwrap_or_else(cache_dir).join(format!("models--{}", id.replace('/', "--")));
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    match rt.block_on(fetch(id, &repo, revision)) {
+    match rt.block_on(fetch(id, &repo, revision, weights)) {
         Ok(dir) => Ok(dir),
         Err(e) => {
             // No network or no access: serve what an earlier run or another server cached.
             let cached = std::fs::read_to_string(repo.join("refs").join(revision)).ok().map(|sha| repo.join("snapshots").join(sha.trim()));
-            let dir = cached.filter(|d| d.join("config.json").exists()).ok_or(e).with_context(|| format!("downloading {id}"))?;
+            let dir = cached.filter(|d| d.join(if weights { "config.json" } else { "tokenizer.json" }).exists()).ok_or(e).with_context(|| format!("downloading {id}"))?;
             crate::log::warn("Hugging Face not reached; serving the cached snapshot", json!({"model": id, "dir": dir}));
             Ok(dir)
         }
     }
 }
 
-async fn fetch(id: &str, repo: &Path, revision: &str) -> anyhow::Result<PathBuf> {
+async fn fetch(id: &str, repo: &Path, revision: &str, weights: bool) -> anyhow::Result<PathBuf> {
     let endpoint = std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into());
     let token = ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"].iter().find_map(|k| std::env::var(k).ok().filter(|t| !t.is_empty()));
     let secs = std::time::Duration::from_secs;
@@ -70,7 +70,7 @@ async fn fetch(id: &str, repo: &Path, revision: &str) -> anyhow::Result<PathBuf>
     let info: Value = serde_json::from_slice(&info)?;
     let sha = info["sha"].as_str().context("no sha in the repository listing")?;
     ensure!(sha.bytes().all(|b| b.is_ascii_hexdigit()), "unexpected sha {sha}");
-    let files: Vec<&str> = info["siblings"].as_array().context("no file listing")?.iter().filter_map(|s| s["rfilename"].as_str()).filter(|f| wanted(f)).collect();
+    let files: Vec<&str> = info["siblings"].as_array().context("no file listing")?.iter().filter_map(|s| s["rfilename"].as_str()).filter(|f| wanted(f) && (weights || !f.ends_with(".safetensors"))).collect();
     let files = one_weight_set(files);
     let dir = repo.join("snapshots").join(sha);
     std::fs::create_dir_all(&dir)?;
@@ -105,8 +105,8 @@ mod tests {
     #[test]
     fn keeps_directories_and_picks_top_level_files() {
         let d = std::env::temp_dir();
-        assert_eq!(resolve(&d, None, "main").unwrap(), d);
-        assert!(resolve(Path::new("/no/such/dir"), None, "main").is_err());
+        assert_eq!(resolve(&d, None, "main", true).unwrap(), d);
+        assert!(resolve(Path::new("/no/such/dir"), None, "main", true).is_err());
         assert!(wanted("model-00001-of-00003.safetensors") && wanted("chat_template.jinja") && wanted("config.json"));
         assert!(!wanted("original/model.safetensors") && !wanted("README.md"));
         let shards = ["config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"];

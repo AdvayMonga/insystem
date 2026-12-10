@@ -11,6 +11,7 @@ insystem-core.workspace = true
 insystem-kvkey.workspace = true
 insystem-model.workspace = true
 insystem-gpu = { path = "../gpu" }
+rayon.workspace = true
 
 [lints]
 workspace = true

@@ -30,6 +30,8 @@ pub struct ExecutorConfig {
     pub matmul: String,
     pub attention: String,
     pub profile: bool,
+    /// A PEFT LoRA adapter directory merged into the weights at load.
+    pub lora: Option<std::path::PathBuf>,
 }
 
 impl Default for ExecutorConfig {
@@ -44,6 +46,7 @@ impl Default for ExecutorConfig {
             matmul: insystem_kernels::registry::DEFAULT_MATMUL.into(),
             attention: insystem_kernels::registry::DEFAULT_ATTENTION.into(),
             profile: false,
+            lora: None,
         }
     }
 }
@@ -123,7 +126,7 @@ fn ensure_len(v: &mut Vec<f32>, n: usize) {
 impl CpuExecutor {
     pub fn load(dir: &Path, cfg: ExecutorConfig) -> anyhow::Result<Self> {
         let spec = insystem_model::hf::load_spec(dir)?;
-        let store = WeightStore::open(dir)?;
+        let store = WeightStore::open_with(dir, cfg.lora.as_deref())?;
         Self::from_parts(spec, store, cfg)
     }
 

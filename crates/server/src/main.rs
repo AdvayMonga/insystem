@@ -90,6 +90,10 @@ pub struct EngineArgs {
     /// takes a Hugging Face `org/name`.
     #[arg(long)]
     pub model: PathBuf,
+    /// A PEFT LoRA adapter (directory; `serve` also takes a Hugging Face id) merged into the
+    /// weights at load.
+    #[arg(long)]
+    pub lora: Option<PathBuf>,
     #[arg(long, default_value_t = 64)]
     pub max_num_seqs: usize,
     /// Requests the server holds beyond `max_num_seqs` (serve only); more are answered 429.
@@ -202,6 +206,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                 matmul: a.matmul.clone(),
                 attention: a.attention.clone(),
                 profile: a.profile,
+                lora: a.lora.clone(),
             };
             match a.tensor_parallel_size {
                 1 => Box::new(CpuExecutor::load(&a.model, cfg)?),
@@ -221,6 +226,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                     kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
                     max_model_len,
                     profile: a.profile,
+                    lora: a.lora.clone(),
                     base_kernels: a.ab_base_kernels.clone(),
                 },
             )?)

@@ -10,12 +10,12 @@ Change the image, keep the command. The image's entrypoint is `vllm serve`, as i
 ```bash
 docker run --gpus all -p 8000:8000 -e HF_TOKEN \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
-  ghcr.io/advaymonga/insystem:0.1.2-vllm \
+  ghcr.io/advaymonga/insystem:0.1.3-vllm \
   openai/gpt-oss-20b --max-num-seqs 64 --api-key "$KEY"
 ```
 
-vLLM flags insystem has are mapped; ones it cannot honor (LoRA, quantization, TLS, another chat
-template or tokenizer) stop it with a message; the rest are ignored, each named in one warning at
+vLLM flags insystem has are mapped; ones it cannot honor (quantization other than MXFP4, more
+than one LoRA adapter) stop it with a message; the rest are ignored, each named in one warning at
 startup. This form does not take insystem's own flags.
 
 ## A tuned insystem command
@@ -26,7 +26,7 @@ listen on all interfaces (the native default is `127.0.0.1:8000`):
 ```bash
 docker run --gpus all -p 8000:8000 -e HF_TOKEN -e INSYSTEM_API_KEY="$KEY" \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
-  --entrypoint insystem ghcr.io/advaymonga/insystem:0.1.2-vllm \
+  --entrypoint insystem ghcr.io/advaymonga/insystem:0.1.3-vllm \
   serve --model openai/gpt-oss-20b --addr 0.0.0.0:8000 --vllm-metrics \
   --max-num-seqs 128 --max-num-batched-tokens 2048
 ```
@@ -34,6 +34,12 @@ docker run --gpus all -p 8000:8000 -e HF_TOKEN -e INSYSTEM_API_KEY="$KEY" \
 - `--vllm-metrics` repeats `/metrics` under vLLM's names, for dashboards and autoscalers built on them.
 - `--served-model-name NAME` answers under the name your clients already send.
 - `--config FILE.toml` holds the flags as keys (`max-num-seqs = 128`) instead of the command line.
+- `--chat-template FILE`, `--tokenizer DIR_OR_ID` and `--ssl-keyfile`/`--ssl-certfile` (HTTPS) work in both forms.
+- A dense (BF16 or FP16) gpt-oss checkpoint, such as a merged fine-tune, has its experts packed
+  to MXFP4 as it loads; this rounds them, so outputs differ slightly from the dense model's.
+- `--lora ADAPTER` (a PEFT directory or Hugging Face id; `--lora-modules NAME=PATH` in the vLLM form)
+  merges one LoRA adapter into the weights at load, so every request gets it. Adapters on the
+  MXFP4 expert weights are refused.
 - An unknown flag stops the server at startup.
 
 ## Checking it
@@ -50,8 +56,6 @@ cache; later starts load from it.
 ## Differences from vLLM to know
 
 - The answer is in `message.content` and reasoning in `message.reasoning_content`.
-- `top_p` and `top_k` with a temperature above 0 are answered 400 on the GPU; temperature sampling
-  and greedy work.
 - Sampling defaults are OpenAI's (temperature 1), not the model's `generation_config.json`.
 
 ## Platforms
