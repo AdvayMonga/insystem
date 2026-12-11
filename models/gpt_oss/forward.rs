@@ -103,7 +103,7 @@ const SAMPLE_SPLIT: usize = 64;
 const ROUTER_KS: usize = 8;
 
 fn gemv_ok(t: usize, n: usize, k: usize) -> bool {
-    (1..=16).contains(&t) && n % 16 == 0 && k % 64 == 0
+    (1..=16).contains(&t) && n.is_multiple_of(16) && k.is_multiple_of(64)
 }
 
 pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut Scratch, t: usize, ns: usize) -> anyhow::Result<()> {
@@ -116,7 +116,7 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
     let tn = t as u32;
     let rows = Shape::blocks(tn, 256).pdl();
     let rows1k = Shape { grid: (tn, 1, 1), block: 1024, pdl: true };
-    let fast = x.spec.hidden <= 8 * 1024 && x.spec.hidden % 32 == 0 && w.layers.iter().all(|l| matches!(&l.ffn, Ffn::Moe { top_k, .. } if *top_k <= 8));
+    let fast = x.spec.hidden <= 8 * 1024 && x.spec.hidden.is_multiple_of(32) && w.layers.iter().all(|l| matches!(&l.ffn, Ffn::Moe { top_k, .. } if *top_k <= 8));
 
     x.marks.op(&st, "fill")?;
     unsafe { kernel(&st, pkg.get("fill_tokens")?).ptr_mut(&mut x.io.token_ids).ptr(&x.io.fill_src).ptr(&x.io.tokens_out).int(t as i32).run(Shape::blocks(tn.div_ceil(256), 256)) }?;
@@ -226,7 +226,7 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         let tc = {
             let Ffn::Moe { top_k, inter, .. } = &lw.ffn;
             let (pairs, i) = ((t * *top_k) as u32, *inter as i32);
-            pairs <= 128 && pairs >= 16 && i % 64 == 0 && h % 64 == 0 && i / 32 <= 96 && h / 32 <= 96 && (h / 32) % 10 == 0 && (i / 32) % 10 == 0
+            (16..=128).contains(&pairs) && i % 64 == 0 && h % 64 == 0 && i / 32 <= 96 && h / 32 <= 96 && (h / 32) % 10 == 0 && (i / 32) % 10 == 0
         };
         if fast {
             unsafe { kernel(&st, pkg.get("add_bias_rmsnorm_q8_bf16")?).ptr_mut(&mut s.resid).ptr(&s.delta).ptr(obias).ptr(&lw.ffn_norm).ptr_mut(&mut s.normed).ptr_mut(&mut s.xq).ptr_mut(&mut s.xd).int(h).float(eps).int(tc as i32).run(rows1k) }?;
