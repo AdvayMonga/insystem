@@ -181,6 +181,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
         match opts.ssl_keyfile.zip(opts.ssl_certfile) {
             None => axum::serve(listener, router).with_graceful_shutdown(drained).await?,
             Some((key, cert)) => {
+                #[allow(deprecated)] // ring: no post-quantum key exchange, no C build
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
                 let handle = axum_server::Handle::new();
