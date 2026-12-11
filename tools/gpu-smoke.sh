@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # GPU smoke test of an image, run on a host with docker and one NVIDIA GPU: serves gpt-oss-20b
 # through the vllm entrypoint and checks the API. CI has no GPU, so run it before a release.
-#   tools/gpu-smoke.sh ghcr.io/advaymonga/insystem:0.1.3-vllm
+#   tools/gpu-smoke.sh ghcr.io/advaymonga/insystem:0.1.4-vllm
 set -euo pipefail
 IMAGE=$1
 MODEL=${MODEL:-openai/gpt-oss-20b}
