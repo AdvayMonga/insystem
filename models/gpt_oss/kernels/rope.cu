@@ -11,12 +11,17 @@ extern "C" __global__ void rope_bias_kv_f32(float* qkv, const __nv_bfloat16* bia
     float pos = (float)positions[blockIdx.x];
     int slot = slots[blockIdx.x];
     int blk = slot >= 0 ? slot / bs : 0, sl = slot >= 0 ? slot % bs : 0;
-    for (int i = blockIdx.y * blockDim.x + threadIdx.x; i < (n_heads + n_kv) * half; i += blockDim.x * gridDim.y) {
-        int h = i / half, j = i % half;
+    __shared__ float csh[64], ssh[64];
+    for (int j = threadIdx.x; j < half; j += blockDim.x) {
         float s, c;
         sincosf(pos * inv_freq[j], &s, &c);
-        c *= scale;
-        s *= scale;
+        csh[j] = c * scale;
+        ssh[j] = s * scale;
+    }
+    __syncthreads();
+    for (int i = blockIdx.y * blockDim.x + threadIdx.x; i < (n_heads + n_kv) * half; i += blockDim.x * gridDim.y) {
+        int h = i / half, j = i % half;
+        float c = csh[j], s = ssh[j];
         float* x = row + h * d;
         float a = x[j] + __bfloat162float(bias[h * d + j]);
         float b = x[j + half] + __bfloat162float(bias[h * d + j + half]);

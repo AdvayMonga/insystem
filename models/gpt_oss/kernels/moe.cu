@@ -602,6 +602,9 @@ extern "C" __global__ void moe_combine(const float* y, const float* w, float* de
 }
 
 // Manifest entries (the definitions carry launch bounds).
+extern "C" __global__ void moe_group_pairs(const int*, int, int, int*, int*);
+extern "C" __global__ void moe_gate_up_swiglu_gemm(const __nv_bfloat16*, const int*, const int*, const uint8_t*, const uint8_t*, const __nv_bfloat16*, __nv_bfloat16*, int, int, int, float, float);
+extern "C" __global__ void moe_down_gemm(const __nv_bfloat16*, const int*, const int*, const uint8_t*, const uint8_t*, const __nv_bfloat16*, float*, int, int);
 extern "C" __global__ void moe_gate_up_swiglu_q8_tc(const int8_t*, const int8_t*, const float*, const int*, const uint8_t*, const uint8_t*, const __nv_bfloat16*, int8_t*, int8_t*, float*, int, int, int, float, float, int);
 extern "C" __global__ void moe_down_q8_tc(const int8_t*, const int8_t*, const float*, const int*, const uint8_t*, const uint8_t*, const __nv_bfloat16*, float*, int, int, int);
 
@@ -804,4 +807,209 @@ extern "C" __launch_bounds__(128, 4) __global__ void moe_down_q8_tc(const int8_t
             y[(size_t)pb * hidden + o1] = acc[3] + b1;
         }
     }
+}
+
+// ---- Prefill path: pairs grouped by expert, bf16 tensor-core GEMM with MXFP4 weights dequantized in smem ----
+#define GB_BM 64
+#define GB_BK 64
+#define GB_LD (GB_BK + 8)
+
+// One block of 1024 threads. sorted: pairs grouped by expert; tiles[0] = count, then (beg, len, e) triples.
+extern "C" __launch_bounds__(1024) __global__ void moe_group_pairs(const int* idx, int n_pairs, int n_experts, int* sorted, int* tiles) {
+    __shared__ int cnt[256], off[256], cur[256];
+    pdl_wait();
+    for (int e = threadIdx.x; e < n_experts; e += blockDim.x) { cnt[e] = 0; cur[e] = 0; }
+    __syncthreads();
+    for (int p = threadIdx.x; p < n_pairs; p += blockDim.x) atomicAdd(&cnt[idx[p]], 1);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int o = 0, nt = 0;
+        for (int e = 0; e < n_experts; e++) {
+            off[e] = o;
+            for (int m = 0; m < cnt[e]; m += GB_BM) {
+                tiles[1 + 3 * nt] = o + m;
+                tiles[2 + 3 * nt] = min(GB_BM, cnt[e] - m);
+                tiles[3 + 3 * nt] = e;
+                nt++;
+            }
+            o += cnt[e];
+        }
+        tiles[0] = nt;
+    }
+    __syncthreads();
+    for (int p = threadIdx.x; p < n_pairs; p += blockDim.x) {
+        int e = idx[p];
+        int s = atomicAdd(&cur[e], 1);
+        sorted[off[e] + s] = p;
+    }
+}
+
+__device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void ldsm_x4(uint32_t* r, const void* p) {
+    uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+
+// MODE 0: gate/up + SwiGLU. A = x (bf16 [tokens][K]) row = pair / k; out = act bf16 [pairs][N/2].
+// MODE 1: down. A = act (bf16 [pairs][K]); out = y f32 [pairs][N].
+// Grid: (N / BN, max tiles); block 256.
+template <int BN, int MODE>
+__device__ __forceinline__ void moe_gemm_body(const __nv_bfloat16* A, const int* sorted, const int* tiles, const uint8_t* blocks, const uint8_t* scales,
+                                              const __nv_bfloat16* bias, void* out, int N, int K, int k, float alpha, float limit) {
+    constexpr int WN = 4, WM = 2;
+    constexpr int WTM = GB_BM / WM, WTN = BN / WN, MT = WTM / 16, NT = WTN / 8;
+    constexpr int TPT = BN * 2 / 256;  // 16-byte weight groups per thread per k-step
+    __shared__ __align__(16) __nv_bfloat16 As[GB_BM * GB_LD];
+    __shared__ __align__(16) __nv_bfloat16 Bs[BN * GB_LD];
+    __shared__ int rows[GB_BM];
+    pdl_wait();
+    int tile = blockIdx.y;
+    if (tile >= tiles[0]) return;
+    int beg = tiles[1 + 3 * tile], len = tiles[2 + 3 * tile], e = tiles[3 + 3 * tile];
+    int n0 = blockIdx.x * BN;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, t4 = lane & 3;
+    int wm = warp / WN, wn = warp % WN;
+    if (tid < GB_BM) {
+        int p = tid < len ? sorted[beg + tid] : -1;
+        rows[tid] = p;
+    }
+    __syncthreads();
+    int groups = K / 32;
+    const uint4* ap[2];
+    bool av[2];
+    for (int u = 0; u < 2; u++) {
+        int c = tid + 256 * u, r = c >> 3, q = c & 7;
+        int p = rows[r];
+        av[u] = p >= 0;
+        size_t ar = MODE == 0 ? (size_t)(p >= 0 ? p / k : 0) : (size_t)(p >= 0 ? p : 0);
+        ap[u] = (const uint4*)(A + ar * K) + q;
+    }
+    const uint4* bp[TPT];
+    const uint8_t* sp[TPT];
+#pragma unroll
+    for (int u = 0; u < TPT; u++) {
+        int c = tid + 256 * u, br = c >> 1, bh = c & 1;
+        size_t brow = (size_t)e * N + min(n0 + br, N - 1);
+        bp[u] = (const uint4*)(blocks + brow * groups * 16) + bh;
+        sp[u] = scales + brow * groups + bh;
+    }
+    uint4 ra[2], rb[TPT];
+    uint32_t rs[TPT];
+    auto gload = [&](int kt) {
+        for (int u = 0; u < 2; u++) ra[u] = av[u] ? ap[u][kt * (GB_BK / 8)] : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int u = 0; u < TPT; u++) {
+            rb[u] = __ldg(bp[u] + kt * 2);
+            rs[u] = sp[u][kt * 2];
+        }
+    };
+    auto sstore = [&]() {
+        for (int u = 0; u < 2; u++) {
+            int c = tid + 256 * u, r = c >> 3, q = c & 7;
+            // k order within each 8-chunk: 0,4,1,5,2,6,3,7 (matches the weight dequant below).
+            uint4 v = ra[u];
+            *(uint4*)(As + r * GB_LD + q * 8) = make_uint4(__byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632), __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632));
+        }
+#pragma unroll
+        for (int u = 0; u < TPT; u++) {
+            int c = tid + 256 * u, br = c >> 1, bh = c & 1;
+            uint4 raw = rb[u];
+            // fp4 bits placed in bf16 exponent/mantissa give value * 2^-126; rescale by 2^(S-127).
+            __nv_bfloat162 c126 = __halves2bfloat162(__ushort_as_bfloat16((unsigned short)(253u << 7)), __ushort_as_bfloat16((unsigned short)(253u << 7)));
+            uint32_t sv = rs[u];
+            bool one = sv >= 1 && sv <= 128;
+            unsigned short sb = (unsigned short)(one ? ((sv + 126) << 7) : sv == 0 ? 0x0040u : (sv << 7));
+            __nv_bfloat162 sc = __halves2bfloat162(__ushort_as_bfloat16(sb), __ushort_as_bfloat16(sb));
+            uint32_t bb[4] = {raw.x, raw.y, raw.z, raw.w};
+            uint32_t w[16];
+#pragma unroll
+            for (int j = 0; j < 16; j++) {
+                uint32_t v = bb[j >> 2] >> (4 * (j & 3));  // nibbles j&3 and (j&3)+4 of the word
+                uint32_t bits = ((v & 0x00070007u) << 6) | ((v & 0x00080008u) << 12);
+                __nv_bfloat162 x = *(__nv_bfloat162*)&bits;
+                x = one ? __hmul2(x, sc) : __hmul2(__hmul2(x, c126), sc);
+                w[j] = *(uint32_t*)&x;
+            }
+            uint4* dst = (uint4*)(Bs + br * GB_LD + bh * 32);
+            dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+            dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
+            dst[2] = make_uint4(w[8], w[9], w[10], w[11]);
+            dst[3] = make_uint4(w[12], w[13], w[14], w[15]);
+        }
+    };
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int i = 0; i < MT; i++)
+#pragma unroll
+        for (int j = 0; j < NT; j++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) acc[i][j][q] = 0.f;
+    int nk = K / GB_BK;
+    gload(0);
+    for (int kt = 0; kt < nk; kt++) {
+        __syncthreads();
+        sstore();
+        __syncthreads();
+        if (kt + 1 < nk) gload(kt + 1);
+        if (wm * WTM < len)
+#pragma unroll
+        for (int kk = 0; kk < GB_BK; kk += 16) {
+            uint32_t af[MT][4];
+#pragma unroll
+            for (int i = 0; i < MT; i++) {
+                const __nv_bfloat16* a0 = As + (wm * WTM + i * 16 + (lane & 15)) * GB_LD + kk + (lane >> 4) * 8;
+                ldsm_x4(af[i], a0);
+            }
+#pragma unroll
+            for (int j = 0; j < NT; j += 2) {
+                const __nv_bfloat16* b = Bs + (wn * WTN + j * 8 + (lane & 7) + ((lane >> 4) << 3)) * GB_LD + kk + ((lane >> 3) & 1) * 8;
+                uint32_t bq[4];
+                ldsm_x4(bq, b);
+#pragma unroll
+                for (int i = 0; i < MT; i++) {
+                    if (i == 0 || wm * WTM + i * 16 < len) {
+                        mma_bf16(acc[i][j], af[i], bq[0], bq[1]);
+                        mma_bf16(acc[i][j + 1], af[i], bq[2], bq[3]);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < MT; i++)
+#pragma unroll
+        for (int hr = 0; hr < 2; hr++) {
+            int r = wm * WTM + i * 16 + gid + hr * 8;
+            int p = rows[r];
+            if (p < 0) continue;
+#pragma unroll
+            for (int j = 0; j < NT; j++) {
+                int n = n0 + wn * WTN + j * 8 + 2 * t4;
+                if (n >= N) continue;
+                float v0 = acc[i][j][2 * hr] + bf(bias[(size_t)e * N + n]);
+                float v1 = acc[i][j][2 * hr + 1] + bf(bias[(size_t)e * N + n + 1]);
+                if (MODE == 0) {
+                    float gv = fminf(v0, limit), uv = fminf(fmaxf(v1, -limit), limit);
+                    float a = (uv + 1.f) * gv / (1.f + __expf(-alpha * gv));
+                    ((__nv_bfloat16*)out)[(size_t)p * (N / 2) + n / 2] = __float2bfloat16(a);
+                } else {
+                    *(float2*)((float*)out + (size_t)p * N + n) = make_float2(v0, v1);
+                }
+            }
+        }
+}
+
+extern "C" __launch_bounds__(256, 2) __global__ void moe_gate_up_swiglu_gemm(const __nv_bfloat16* x, const int* sorted, const int* tiles, const uint8_t* blocks, const uint8_t* scales,
+                                                                       const __nv_bfloat16* bias, __nv_bfloat16* act, int hidden, int inter, int k, float alpha, float limit) {
+    moe_gemm_body<256, 0>(x, sorted, tiles, blocks, scales, bias, act, 2 * inter, hidden, k, alpha, limit);
+}
+
+extern "C" __launch_bounds__(256) __global__ void moe_down_gemm(const __nv_bfloat16* act, const int* sorted, const int* tiles, const uint8_t* blocks, const uint8_t* scales,
+                                                             const __nv_bfloat16* bias, float* y, int hidden, int inter) {
+    moe_gemm_body<128, 1>(act, sorted, tiles, blocks, scales, bias, y, hidden, inter, 1, 0.f, 0.f);
 }
