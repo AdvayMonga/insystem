@@ -96,6 +96,10 @@ pub struct EngineArgs {
     pub lora: Option<PathBuf>,
     #[arg(long, default_value_t = 64)]
     pub max_num_seqs: usize,
+    /// Batch sizes decode steps run at, each padded up to the next one (`16,64,256`); empty: 1,
+    /// 2, 4, 8, then every 16. `max_num_seqs` is always one.
+    #[arg(long, value_delimiter = ',')]
+    pub decode_menu: Vec<usize>,
     /// Requests the server holds beyond `max_num_seqs` (serve only); more are answered 429.
     #[arg(long, default_value_t = 1024)]
     pub max_queued_requests: usize,
@@ -227,6 +231,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                     gpu_memory_utilization: a.gpu_memory_utilization,
                     cuda_graphs: !a.no_cuda_graphs,
                     kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
+                    decode_menu: a.decode_menu.clone(),
                     max_model_len,
                     profile: a.profile,
                     lora: a.lora.clone(),

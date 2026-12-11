@@ -55,6 +55,8 @@ pub struct CudaConfig {
     pub block_size: usize,
     pub max_num_batched_tokens: usize,
     pub max_num_seqs: usize,
+    /// Batch sizes decode graphs are captured for; empty: 1, 2, 4, 8, then every 16.
+    pub decode_menu: Vec<usize>,
     pub max_model_len: usize,
     /// Time whole steps on the GPU, and every op of one step in eight.
     pub profile: bool,
