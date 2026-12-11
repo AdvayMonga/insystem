@@ -42,7 +42,7 @@ pub(crate) enum Timing {
     /// Every op: an event before each and one at the end, held here or by the op graph `graph`.
     Ops { phase: &'static str, graph: Option<usize>, events: Vec<(String, CudaEvent)> },
     /// Four replays of the step, base, current, current, base, between five events.
-    Ab { bucket: usize, events: [CudaEvent; 5] },
+    Ab { bucket: usize, decode: bool, events: [CudaEvent; 5] },
 }
 
 /// Steps in flight at once; one more waits for the oldest.
@@ -228,11 +228,18 @@ impl CudaExecutor {
                     b.launch()?;
                     let e3 = event(self)?;
                     a.launch()?;
-                    Some(Timing::Ab { bucket: t_run, events: [e0, e1, e2, e3, event(self)?] })
+                    Some(Timing::Ab { bucket: t_run, decode: true, events: [e0, e1, e2, e3, event(self)?] })
                 }
                 (Some(_), None) => {
+                    let e0 = event(self)?;
                     self.forward(true, t_run, ns_run)?;
-                    None
+                    let e1 = event(self)?;
+                    self.forward(false, t_run, ns_run)?;
+                    let e2 = event(self)?;
+                    self.forward(false, t_run, ns_run)?;
+                    let e3 = event(self)?;
+                    self.forward(true, t_run, ns_run)?;
+                    Some(Timing::Ab { bucket: t_run, decode: false, events: [e0, e1, e2, e3, event(self)?] })
                 }
                 (None, _) if self.times.is_none() => {
                     match graph {
@@ -320,9 +327,9 @@ impl CudaExecutor {
                     }
                     times.add_op_step(phase, q.plan.num_tokens());
                 }
-                Timing::Ab { bucket, events: e } => {
+                Timing::Ab { bucket, decode, events: e } => {
                     let d = |i: usize| -> anyhow::Result<f64> { Ok(f64::from(e[i].elapsed_ms(&e[i + 1])?)) };
-                    times.ab.push(AbStep { bucket: *bucket, rows: q.plan.num_tokens(), a: [d(0)?, d(3)?], b: [d(1)?, d(2)?] });
+                    times.ab.push(AbStep { bucket: *bucket, rows: q.plan.num_tokens(), decode: *decode, a: [d(0)?, d(3)?], b: [d(1)?, d(2)?] });
                 }
             }
         }

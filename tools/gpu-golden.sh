@@ -31,7 +31,7 @@ run --no-cuda-graphs                         # overlapped steps
 run                                          # the defaults: graphs, overlap, KV from free memory
 run --kv-cache-gb 2 --max-num-batched-tokens 64 --repeat 2       # small chunks, preemption, prefix hits
 run --kv-store-gb 8 --kv-cache-gb 2 --repeat 2                   # prefix hits loaded from the store
-run --num-speculative-tokens 4 --max-num-seqs 8                  # n-gram drafts: more sampled rows than sequences
+run --num-speculative-tokens 4 --max-num-seqs 4                  # n-gram drafts: more sampled rows than sequences
 echo "== disaggregated: prefill and decode engines sharing this GPU"
 python3 tools/disagg_check.py --bin target/release/insystem --model "$MODEL" -- \
   --device cuda --kernels "$KERNELS" --gpu-memory-utilization 0.4 --kv-store-gb 4 --max-model-len 16384 || fail=1

@@ -39,6 +39,9 @@ pub struct Scratch {
     aq: CudaSlice<u8>,
     ad: CudaSlice<f32>,
     expert_out: CudaSlice<f32>,
+    gsorted: CudaSlice<i32>,
+    gtiles: CudaSlice<i32>,
+    gact: CudaSlice<u16>,
     part_m: CudaSlice<f32>,
     part_l: CudaSlice<f32>,
     part_o: CudaSlice<f32>,
@@ -82,6 +85,9 @@ pub fn scratch(st: &Arc<CudaStream>, spec: &ModelSpec, w: &Weights, t: usize, ns
         aq: st.alloc_zeros(t * top_k * inter)?,
         ad: st.alloc_zeros(t * top_k * inter.div_ceil(32))?,
         expert_out: st.alloc_zeros(t * top_k * h)?,
+        gsorted: st.alloc_zeros(t * top_k)?,
+        gtiles: st.alloc_zeros(4 + 3 * ((t * top_k).div_ceil(64) + n_experts))?,
+        gact: st.alloc_zeros(t * top_k * inter)?,
         part_m: st.alloc_zeros((t * a.n_heads).max(8192))?,
         part_l: st.alloc_zeros((t * a.n_heads).max(8192))?,
         part_o: st.alloc_zeros((t * a.n_heads).max(8192) * a.head_dim)?,
@@ -168,6 +174,7 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
                 x.gemm.bf16_f32(&s.normed, &lw.qkv, &mut s.qkv, t, lw.qkv_n, x.spec.hidden)?;
             }
             x.marks.op(&st, "rope")?;
+        if d / 2 > 64 { anyhow::bail!("rope_bias_kv_f32: head_dim > 128"); }
         unsafe { kernel(&st, pkg.get("rope_bias_kv_f32")?).ptr_mut(&mut s.qkv).ptr(bias).ptr(&x.io.positions).ptr(&s.inv_freq).float(s.rope_scale).ptr(&x.io.slots[g]).ptr_mut(&mut x.k_cache[layer]).ptr_mut(&mut x.v_cache[layer]).int(nh).int(nkv).int(d).int(bs).run(Shape { grid: (tn, (((nh + nkv) * d / 2) as u32).div_ceil(1024).max(1), 1), block: 1024, pdl: true }) }?;
         }
 
@@ -176,7 +183,15 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         let scale = 1.0 / (d as f32).sqrt();
         let parts = attn_parts(t, nh as usize) as u32;
         let use4 = d == 64 && nh % nkv == 0 && (nh / nkv) % 4 == 0;
-        if use4 {
+        let pw = if (nh / nkv) % 4 == 0 { 4 } else { nh / nkv };
+        if t >= 64 && d == 64 && nh % nkv == 0 && (1..=16).contains(&(nh / nkv)) {
+            let k = kernel(&st, pkg.get("attention_prefill_tc")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]).ptr(&x.v_cache[layer]);
+            let k = match &lw.sinks {
+                Some(sinks) => k.ptr(sinks),
+                None => k.null(),
+            };
+            unsafe { k.ptr_mut(&mut s.attn).int(t as i32).int(nh).int(nkv).int(bs).int(window).float(scale).run(Shape { grid: (tn.div_ceil(16), (nh / pw) as u32, 1), block: 32 * pw as u32, pdl: true }) }?;
+        } else if use4 {
             let k = kernel(&st, pkg.get("attention_fused4_bf16")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]).ptr(&x.v_cache[layer]);
             let k = match &lw.sinks {
                 Some(sinks) => k.ptr(sinks),
@@ -257,8 +272,17 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         } else if !fast {
             unsafe { kernel(&st, pkg.get("quantize_q8_bf16")?).ptr(&s.normed).ptr_mut(&mut s.xq).ptr_mut(&mut s.xd).int(h).run(Shape { grid: (tn, groups_h.div_ceil(8), 1), block: 256, pdl: true }) }?;
         }
+        let gg = !tc && pairs > 128 && h % 64 == 0 && i % 64 == 0 && *n_experts <= 256;
+        if gg {
+            unsafe { kernel(&st, pkg.get("moe_group_pairs")?).ptr(&s.topk_idx).int(pairs as i32).int(e).ptr_mut(&mut s.gsorted).ptr_mut(&mut s.gtiles).run(Shape { grid: (1, 1, 1), block: 1024, pdl: true }) }?;
+            let mt = (pairs as usize).div_ceil(64) as u32 + *n_experts as u32;
+            unsafe { kernel(&st, pkg.get("moe_gate_up_swiglu_gemm")?).ptr(&s.normed).ptr(&s.gsorted).ptr(&s.gtiles).ptr(gu_blocks).ptr(gu_scales).ptr(gu_bias).ptr_mut(&mut s.gact).int(h).int(i).int(k).float(*alpha).float(*limit).run(Shape { grid: ((2 * *inter as u32).div_ceil(256), mt, 1), block: 256, pdl: true }) }?;
+            x.marks.op(&st, "moe.down")?;
+            unsafe { kernel(&st, pkg.get("moe_down_gemm")?).ptr(&s.gact).ptr(&s.gsorted).ptr(&s.gtiles).ptr(down_blocks).ptr(down_scales).ptr(down_bias).ptr_mut(&mut s.expert_out).int(h).int(i).run(Shape { grid: ((h as u32).div_ceil(128), mt, 1), block: 256, pdl: true }) }?;
+        }
         let em = !tc && (pairs as usize) >= *n_experts && (h / 32) <= 96 && (i / 32) <= 96;
-        if tc {
+        if gg {
+        } else if tc {
             let shape = Shape { grid: ((*inter as u32) / 32, *n_experts as u32, 1), block: 128, pdl: true };
             unsafe {
                 kernel(&st, pkg.get("moe_gate_up_swiglu_q8_tc")?)
@@ -321,8 +345,9 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
             }?;
         }
 
-        x.marks.op(&st, "moe.down")?;
-        if tc {
+        if !gg { x.marks.op(&st, "moe.down")?; }
+        if gg {
+        } else if tc {
             let shape = Shape { grid: ((h as u32) / 64, *n_experts as u32, 1), block: 128, pdl: true };
             unsafe { kernel(&st, pkg.get("moe_down_q8_tc")?).ptr(&s.aq).ptr(&s.aq2).ptr(&s.ad).ptr(&s.topk_idx).ptr(down_blocks).ptr(down_scales).ptr(down_bias).ptr_mut(&mut s.expert_out).int(h).int(i).int(pairs as i32).run(shape) }?;
         } else if em {

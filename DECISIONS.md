@@ -297,6 +297,14 @@ interpreting a flat instruction list, which is what CUDA graphs capture.
   from a tuned table, and the GPU fusions (activation into the matmul epilogue). Each is a new
   pass or a new lowering of the same graph.
 
+**D62. Every KV group gets the same block count** (replaces D30's sizing of window groups for
+running sequences only). A prefix resumes at a depth only where every group still holds its
+blocks, so the smallest group's history bounds what the whole cache can serve. On an H200 with
+gpt-oss-20b the window group held about 1,300 blocks beside 300,000 full-attention ones: with 16 in
+flight a prompt sent again was prefilled again (64 of ~800 tokens cached), where vLLM answered
+in 20 ms. Equal counts halve the tokens the cache holds for a model whose layers alternate, and
+every one of them can be resumed.
+
 ## Agentic traffic, measured
 
 **D33. Levers are ranked by replaying real agent traces through the real scheduler and KV cache
