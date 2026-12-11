@@ -126,7 +126,7 @@ pub fn run(mut a: BenchArgs, requests: &Path) -> anyhow::Result<()> {
         writeln!(f, "{}", json!({"kernels": res["kernels"], "requests_file": requests, "concurrency": a.concurrency}))?;
         for (i, s) in p.ab.iter().enumerate() {
             for (v, ms) in [("a", s.a[0]), ("b", s.b[0]), ("b", s.b[1]), ("a", s.a[1])] {
-                writeln!(f, "{}", json!({"step": i, "v": v, "bucket": s.bucket, "rows": s.rows, "ms": ms}))?;
+                writeln!(f, "{}", json!({"step": i, "v": v, "bucket": s.bucket, "rows": s.rows, "decode": s.decode, "ms": ms}))?;
             }
         }
     }
