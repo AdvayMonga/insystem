@@ -561,7 +561,7 @@ pub fn kv_groups(spec: &ModelSpec, cfg: &ExecutorConfig, probe_blocks: usize) ->
         .iter()
         .map(|l| (l.attn.sliding_window.map_or(KvKind::Full, KvKind::Window), 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim))
         .collect();
-    insystem_core::kvcache::plan_groups(&layers, &KvBudget { bytes: cfg.kv_cache_bytes, block_size: cfg.block_size, max_num_seqs: cfg.max_num_seqs, max_num_batched_tokens: cfg.max_num_batched_tokens, probe_blocks })
+    insystem_core::kvcache::plan_groups(&layers, &KvBudget { bytes: cfg.kv_cache_bytes, block_size: cfg.block_size, probe_blocks })
 }
 
 /// The CPU executor implements Llama-family attention and SwiGLU experts with softmax-then-top-k

@@ -187,7 +187,7 @@ impl CudaExecutor {
                 (budget - used - RESERVE).min(free - 2 * RESERVE)
             }
         };
-        let (groups, layer_group) = plan_groups(&layers, &KvBudget { bytes: kv_cache_bytes, block_size: cfg.block_size, max_num_seqs: cfg.max_num_seqs, max_num_batched_tokens: cfg.max_num_batched_tokens, probe_blocks: 0 })?;
+        let (groups, layer_group) = plan_groups(&layers, &KvBudget { bytes: kv_cache_bytes, block_size: cfg.block_size, probe_blocks: 0 })?;
         ensure!(groups.len() == num_groups, "{} KV groups planned for {num_groups} attention kinds", groups.len());
         let mut k_cache = Vec::new();
         let mut v_cache = Vec::new();
