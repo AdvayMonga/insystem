@@ -108,6 +108,9 @@ pub struct EngineArgs {
     pub stall_timeout_s: u64,
     #[arg(long, default_value_t = 512)]
     pub max_num_batched_tokens: usize,
+    /// Write one line per step to FILE: `decode,prefill_seqs,prefill_tokens,drafts,seconds`.
+    #[arg(long)]
+    pub step_log: Option<PathBuf>,
     /// Longest sequence, prompt and output; defaults to the model's own limit, which it may not exceed.
     #[arg(long)]
     pub max_model_len: Option<usize>,
@@ -256,7 +259,8 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
         _ => max_model_len,
     };
     let eos = exec.spec().eos_token_ids.clone();
-    Engine::new(
+    let step_log = a.step_log.as_ref().map(std::fs::File::create).transpose()?;
+    let mut engine = Engine::new(
         EngineConfig {
             max_num_seqs: a.max_num_seqs,
             max_num_batched_tokens: a.max_num_batched_tokens,
@@ -270,7 +274,9 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
             save_finished: a.role == Role::Prefill,
         },
         exec,
-    )
+    )?;
+    engine.step_log = step_log.map(|f| Box::new(std::io::LineWriter::new(f)) as _);
+    Ok(engine)
 }
 
 /// What an engine computes for the requests it is sent.

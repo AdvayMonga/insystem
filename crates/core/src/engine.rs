@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use crate::kvcache::{KvCache, KvKind};
@@ -49,13 +50,38 @@ pub struct EngineStats {
     pub sched_time: Duration,
 }
 
+/// What one step computes: sequences decoding one token, and sequences prefilling with their tokens.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StepShape {
+    pub decode: u32,
+    pub prefill_seqs: u32,
+    pub prefill_tokens: u32,
+}
+
+impl StepShape {
+    pub fn of(delta: &StepDelta) -> Self {
+        let mut s = Self::default();
+        for q in &delta.seqs {
+            if q.num_tokens > 1 {
+                s.prefill_seqs += 1;
+                s.prefill_tokens += q.num_tokens;
+            } else {
+                s.decode += 1;
+            }
+        }
+        s
+    }
+}
+
 pub struct Engine<E: Executor> {
     pub sched: Scheduler,
     pub exec: E,
     pub stats: EngineStats,
     depth: usize,
-    /// Tokens of each step in flight, oldest first, and when the last result came back.
-    inflight_rows: std::collections::VecDeque<usize>,
+    /// Shape of each step in flight, oldest first, and when the last result came back.
+    inflight: std::collections::VecDeque<StepShape>,
+    /// One line per finished step: `decode,prefill_seqs,prefill_tokens,drafts,seconds`.
+    pub step_log: Option<Box<dyn std::io::Write + Send>>,
     last_result: Option<Instant>,
 }
 
@@ -94,7 +120,7 @@ impl<E: Executor> Engine<E> {
             kv,
             store,
         );
-        Ok(Self { sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth, inflight_rows: Default::default(), last_result: None })
+        Ok(Self { sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth, inflight: Default::default(), step_log: None, last_result: None })
     }
 
     /// The store's entries for the prefix `hashes`, up to its first hash the store lacks.
@@ -186,7 +212,7 @@ impl<E: Executor> Engine<E> {
         self.stats.steps += 1;
         self.stats.scheduled_tokens += delta.seqs.iter().map(|s| s.num_tokens as u64).sum::<u64>();
         self.stats.prefill_tokens += delta.seqs.iter().filter(|s| s.num_tokens > 1).map(|s| s.num_tokens as u64).sum::<u64>();
-        self.inflight_rows.push_back(delta.seqs.iter().map(|s| s.num_tokens as usize).sum());
+        self.inflight.push_back(StepShape::of(&delta));
         self.exec.submit(delta)
     }
 
@@ -229,8 +255,13 @@ impl<E: Executor> Engine<E> {
         let t2 = Instant::now();
         // A step's time is the gap between results while the executor stays busy, or the time
         // from its scheduling for the first; its rows are its tokens and the drafts it ran.
-        let rows = self.inflight_rows.pop_front().unwrap_or(0) + res.seqs.iter().map(|s| s.num_drafts as usize).sum::<usize>();
-        self.sched.profile.record_step(rows, (t2 - self.last_result.unwrap_or(t0)).as_secs_f64());
+        let shape = self.inflight.pop_front().unwrap_or_default();
+        let drafts = res.seqs.iter().map(|s| s.num_drafts as usize).sum::<usize>();
+        let seconds = (t2 - self.last_result.unwrap_or(t0)).as_secs_f64();
+        self.sched.profile.record_step((shape.decode + shape.prefill_tokens) as usize + drafts, seconds);
+        if let Some(log) = &mut self.step_log {
+            writeln!(log, "{},{},{},{drafts},{seconds:.6}", shape.decode, shape.prefill_seqs, shape.prefill_tokens)?;
+        }
         self.last_result = Some(t2);
         let results = self.sched.update(&res)?;
         self.stats.sampled_tokens += results.iter().map(|r| r.new_tokens.len() as u64).sum::<u64>();
@@ -252,4 +283,17 @@ fn take_prefix<T>(entries: &[(BlockHash, Vec<u32>)], get: impl Fn(&BlockHash, u3
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::step::SeqStep;
+
+    #[test]
+    fn shape_counts_decodes_and_prefill_chunks() {
+        let seq = |n| SeqStep { id: 0, num_tokens: n, max_drafts: 0, new_blocks: Default::default(), mask: None };
+        let delta = StepDelta { seqs: vec![seq(1), seq(1), seq(300), seq(7)], ..Default::default() };
+        assert_eq!(StepShape::of(&delta), StepShape { decode: 2, prefill_seqs: 2, prefill_tokens: 307 });
+    }
 }
