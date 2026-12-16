@@ -671,7 +671,7 @@ another engine. So the compatibility is in the binary, not in a wrapper script:
 What does not carry over is stated, not hidden: one GPU, the model families of D39, no vision
 input, no LoRA.
 
-**D62. The router finds engines through DNS, so engines scale without restarting it.** The
+**D63. The router finds engines through DNS, so engines scale without restarting it.** The
 router's session table lives in its memory (D35), so a restart to change `--engine` flags
 places every session anew. With `--engines-dns NAME:PORT` it re-resolves NAME every 5 s; the
 chart points it at the engines' headless service, which lists only ready pods. A new address
