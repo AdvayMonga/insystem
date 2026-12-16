@@ -15,6 +15,7 @@ mod metrics;
 mod reply;
 mod router;
 mod text;
+mod trace;
 mod transfer;
 mod vllm;
 

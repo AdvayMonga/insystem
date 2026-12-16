@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use insystem_core::blockstore::still_in_place;
@@ -128,15 +128,17 @@ impl Transfer {
     /// `x-kv-source`, into the block store. Any failure leaves the prompt to be computed here.
     pub async fn fetch_prefix(&self, engine: &EngineHandle, headers: &HeaderMap, prompt: &[u32], salt: Option<&str>) {
         let Some(source) = headers.get(SOURCE_HEADER).and_then(|v| v.to_str().ok()).map(|s| s.trim_end_matches('/')) else { return };
+        let trace_id = crate::trace::id(headers);
         if !self.allowed.iter().any(|p| p == source) {
-            crate::log::warn("kv source is not a --kv-peer; computing the prompt", json!({"source": source}));
+            crate::log::warn("kv source is not a --kv-peer; computing the prompt", json!({"source": source, "trace_id": trace_id}));
             return;
         }
         let t0 = Instant::now();
-        let peer_store = match self.peer(source).await {
+        let tp = headers.get(crate::trace::TRACEPARENT);
+        let peer_store = match self.peer(source, tp).await {
             Ok(p) => p,
             Err(e) => {
-                crate::log::warn("kv peer unusable; computing the prompt", json!({"source": source, "error": e}));
+                crate::log::warn("kv peer unusable; computing the prompt", json!({"source": source, "trace_id": trace_id, "error": e}));
                 return;
             }
         };
@@ -145,40 +147,40 @@ impl Transfer {
         if want.is_empty() {
             return;
         }
-        let log = |path: &str, blocks: usize| crate::log::info("kv fetched", json!({"source": source, "path": path, "blocks": blocks, "wanted": want.len(), "ms": t0.elapsed().as_millis() as u64}));
+        let log = |path: &str, blocks: usize| crate::log::info("kv fetched", json!({"source": source, "trace_id": trace_id, "path": path, "blocks": blocks, "wanted": want.len(), "ms": t0.elapsed().as_millis() as u64}));
         if let Some(store) = peer_store {
-            match self.copy(engine, source, store, want).await {
+            match self.copy(engine, source, store, want, tp).await {
                 Ok(n) => return log("store", n),
                 Err(e) => {
                     // The peer may have restarted with a new store: describe it afresh next time.
                     self.forget(source);
-                    crate::log::warn("store to store kv copy failed; fetching bytes", json!({"source": source, "error": e}));
+                    crate::log::warn("store to store kv copy failed; fetching bytes", json!({"source": source, "trace_id": trace_id, "error": e}));
                 }
             }
         }
-        match self.bytes(source, want).await {
+        match self.bytes(source, want, tp).await {
             Ok(blocks) => {
                 let n = blocks.iter().map(|b| b.hash).collect::<HashSet<_>>().len();
                 match engine.import(blocks).await {
                     Ok(Ok(())) => log("bytes", n),
-                    Ok(Err(e)) => crate::log::warn("kv import failed; computing the prompt", json!({"source": source, "error": format!("{e:#}")})),
+                    Ok(Err(e)) => crate::log::warn("kv import failed; computing the prompt", json!({"source": source, "trace_id": trace_id, "error": format!("{e:#}")})),
                     Err(_) => {}
                 }
             }
             Err(e) => {
                 self.forget(source);
-                crate::log::warn("kv fetch failed; computing the prompt", json!({"source": source, "error": e}));
+                crate::log::warn("kv fetch failed; computing the prompt", json!({"source": source, "trace_id": trace_id, "error": e}));
             }
         }
     }
 
     /// The peer's store when this engine copies from it store to store, from cache or from its
     /// `/kv/info`; `Err` when its KV layout differs from this engine's.
-    async fn peer(&self, source: &str) -> Result<Option<SharedStore>, String> {
+    async fn peer(&self, source: &str, tp: Option<&HeaderValue>) -> Result<Option<SharedStore>, String> {
         if let Some(p) = self.peers.lock().expect("peers lock").get(source) {
             return Ok(p.clone());
         }
-        let info: KvInfo = self.get_json(&format!("{source}/kv/info"), None).await?;
+        let info: KvInfo = self.get_json(&format!("{source}/kv/info"), None, tp).await?;
         if info.fingerprint != self.fingerprint {
             return Err(format!("its KV layout {} differs from this engine's {}", info.fingerprint, self.fingerprint));
         }
@@ -194,10 +196,10 @@ impl Transfer {
 
     /// Copies the prefix `hashes` from the peer's store into this engine's and indexes the
     /// entries still in place after the copy. Returns the blocks kept.
-    async fn copy(&self, engine: &EngineHandle, source: &str, store: SharedStore, hashes: &[BlockHash]) -> Result<usize, String> {
-        let before = self.locate(source, &store, hashes).await?;
+    async fn copy(&self, engine: &EngineHandle, source: &str, store: SharedStore, hashes: &[BlockHash], tp: Option<&HeaderValue>) -> Result<usize, String> {
+        let before = self.locate(source, &store, hashes, tp).await?;
         engine.copy_from(store.clone(), before.clone()).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
-        let keep = match self.locate(source, &store, hashes).await {
+        let keep = match self.locate(source, &store, hashes, tp).await {
             Ok(after) => still_in_place(&before, &after),
             Err(_) => 0,
         };
@@ -206,17 +208,17 @@ impl Transfer {
         Ok(before[..keep].iter().map(|l| l.hash).collect::<HashSet<_>>().len())
     }
 
-    async fn locate(&self, source: &str, store: &SharedStore, hashes: &[BlockHash]) -> Result<Vec<Located>, String> {
-        let r: Locations = self.get_json(&format!("{source}/kv/locate"), Some(json!({"hashes": hashes}))).await?;
+    async fn locate(&self, source: &str, store: &SharedStore, hashes: &[BlockHash], tp: Option<&HeaderValue>) -> Result<Vec<Located>, String> {
+        let r: Locations = self.get_json(&format!("{source}/kv/locate"), Some(json!({"hashes": hashes})), tp).await?;
         if r.store != Some(store.id) {
             return Err("the peer's store changed".into());
         }
         Ok(r.located)
     }
 
-    async fn bytes(&self, source: &str, hashes: &[BlockHash]) -> Result<Vec<ExportedBlock>, String> {
+    async fn bytes(&self, source: &str, hashes: &[BlockHash], tp: Option<&HeaderValue>) -> Result<Vec<ExportedBlock>, String> {
         let url = format!("{source}/kv/blocks");
-        let r = self.client.post(&url).header("content-type", "application/json").body(json!({"hashes": hashes}).to_string()).send().await.map_err(|e| e.to_string())?;
+        let r = traced(self.client.post(&url), tp).header("content-type", "application/json").body(json!({"hashes": hashes}).to_string()).send().await.map_err(|e| e.to_string())?;
         if !r.status().is_success() {
             return Err(format!("{url}: {}", r.status()));
         }
@@ -224,16 +226,24 @@ impl Transfer {
     }
 
     /// GETs `url`, or POSTs `body` to it, and parses the JSON answer.
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str, body: Option<serde_json::Value>) -> Result<T, String> {
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str, body: Option<serde_json::Value>, tp: Option<&HeaderValue>) -> Result<T, String> {
         let req = match body {
             Some(b) => self.client.post(url).header("content-type", "application/json").body(b.to_string()),
             None => self.client.get(url),
         };
-        let r = req.send().await.map_err(|e| e.to_string())?;
+        let r = traced(req, tp).send().await.map_err(|e| e.to_string())?;
         if !r.status().is_success() {
             return Err(format!("{url}: {}", r.status()));
         }
         serde_json::from_slice(&r.bytes().await.map_err(|e| e.to_string())?).map_err(|e| format!("{url}: {e}"))
+    }
+}
+
+/// `rb` carrying the request's `traceparent`, if it has one.
+fn traced(rb: reqwest::RequestBuilder, tp: Option<&HeaderValue>) -> reqwest::RequestBuilder {
+    match tp {
+        Some(v) => rb.header(crate::trace::TRACEPARENT, v),
+        None => rb,
     }
 }
 

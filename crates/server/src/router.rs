@@ -13,6 +13,9 @@
 //! engine as a one-token request, then to its decode engine with `x-kv-source` naming the
 //! prefill engine, from which the decode engine fetches the prompt's KV. A session keeps its
 //! prefill engine too. If the prefill fails, the decode engine computes the prompt itself.
+//!
+//! Each request gets a `traceparent` (see `trace`), sent to every engine it reaches, and one
+//! `routed` log line.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -140,7 +143,7 @@ async fn prefill(s: &Shared, headers: &HeaderMap, path: &str, body: &Bytes, sess
     let p = s.0.lock().expect("router table lock").place_prefill(session)?;
     let base = s.0.lock().expect("router table lock").prefills[p].url.clone();
     let mut rb = s.1.post(format!("{base}{path}")).header("content-type", "application/json").body(req.to_string());
-    for k in SESSION_HEADERS.iter().copied().chain(["authorization"]) {
+    for k in SESSION_HEADERS.iter().copied().chain(["authorization", crate::trace::TRACEPARENT, crate::trace::TRACESTATE]) {
         if let Some(v) = headers.get(k) {
             rb = rb.header(k, v);
         }
@@ -197,6 +200,7 @@ pub fn run(a: RouterArgs) -> anyhow::Result<()> {
             .route("/v1/completions", post(forward))
             .route("/v1/chat/completions", post(forward))
             .route("/v1/responses", post(forward))
+            .layer(axum::middleware::from_fn(crate::trace::layer))
             .with_state(shared);
         let listener = tokio::net::TcpListener::bind(&a.addr).await?;
         crate::log::info("routing", json!({"addr": a.addr, "engines": a.engines, "prefills": a.prefills}));
@@ -228,13 +232,19 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
     let path = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
     let has_prefills = !s.0.lock().expect("router table lock").prefills.is_empty();
     let source = if has_prefills && parts.method == axum::http::Method::POST { prefill(&s, &parts.headers, parts.uri.path(), &body, session.as_deref()).await } else { None };
+    // The request's one log line, with the engine that answered it.
+    let logged = |engine: Option<&str>, status: StatusCode| {
+        let trace_id = crate::trace::id(&parts.headers);
+        crate::log::info("routed", json!({"path": parts.uri.path(), "trace_id": trace_id, "session": session, "engine": engine, "prefill": source, "status": status.as_u16()}));
+    };
     let mut skip = None;
     let mut overloaded = false;
     for attempt in 0..2 {
         let placed = s.0.lock().expect("router table lock").place(session.as_deref(), skip);
         let Some(e) = placed else { break };
         let slot = Slot(s.clone(), e);
-        let url = format!("{}{path}", s.0.lock().expect("router table lock").engines[e].url);
+        let base = s.0.lock().expect("router table lock").engines[e].url.clone();
+        let url = format!("{base}{path}");
         let mut rb = s.1.request(parts.method.clone(), &url).body(Bytes::clone(&body));
         for (k, v) in &parts.headers {
             if k != "host" && k != "content-length" && k != crate::transfer::SOURCE_HEADER {
@@ -257,6 +267,7 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                 skip = Some(e);
             }
             Ok(resp) => {
+                logged(Some(&base), resp.status());
                 let mut out = Response::builder().status(resp.status().as_u16());
                 for (k, v) in resp.headers() {
                     if k != "content-length" && k != "transfer-encoding" {
@@ -280,8 +291,10 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
         }
     }
     if overloaded {
+        logged(None, StatusCode::TOO_MANY_REQUESTS);
         return (StatusCode::TOO_MANY_REQUESTS, [(axum::http::header::RETRY_AFTER, "1")], Json(json!({"error": {"message": "overloaded"}}))).into_response();
     }
+    logged(None, StatusCode::SERVICE_UNAVAILABLE);
     (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "no engine available"}}))).into_response()
 }
 

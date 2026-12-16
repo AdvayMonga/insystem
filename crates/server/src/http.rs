@@ -161,6 +161,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
             .route("/metrics", get(metrics))
             .merge(keyed)
             .layer(axum::middleware::from_fn_with_state(app.clone(), count_responses))
+            .layer(axum::middleware::from_fn(crate::trace::layer))
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         log::info("serving", json!({"addr": addr}));
@@ -572,7 +573,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let rid = format!("{}-{id0}", if is_chat { "chatcmpl" } else { "cmpl" });
     let call_ids: Vec<String> = (0..n).map(|i| if i == 0 { rid.clone() } else { format!("{rid}-{i}") }).collect();
     let model = app.model.clone();
-    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), session, n_prompt);
+    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::trace::id(&headers), session, n_prompt);
     let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
     let timeout_msg = format!("request timed out after {}s", app.timeout.map_or(0, |t| t.as_secs()));
     let usage = move |choices: &[Choice]| {
