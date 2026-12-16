@@ -113,13 +113,25 @@ pub struct CostModel {
     /// Host link bandwidth for store loads and saves.
     #[arg(long, default_value_t = 25e9)]
     pub link_bytes_per_s: f64,
+    /// Measured decode step times, `rows:seconds` each (`16:0.0055,64:0.0217`): a step's
+    /// one-token sequences cost the time of the smallest listed size that holds them, in place
+    /// of their modelled time.
+    #[arg(long, value_delimiter = ',', value_parser = parse_step)]
+    pub decode_step: Vec<(usize, f64)>,
+}
+
+fn parse_step(s: &str) -> Result<(usize, f64), String> {
+    let (rows, t) = s.split_once(':').ok_or("expected rows:seconds")?;
+    Ok((rows.parse().map_err(|e| format!("{e}"))?, t.parse().map_err(|e| format!("{e}"))?))
 }
 
 impl CostModel {
     fn step_time(&self, d: &StepDelta, plan: &insystem_core::BatchPlan, block_size: usize) -> f64 {
         let mut flops = 0.0;
         let mut kv_read = 0.0;
-        for s in &plan.seqs {
+        let measured = !self.decode_step.is_empty();
+        let decoding = plan.seqs.iter().filter(|s| measured && s.q_len == 1).count();
+        for s in plan.seqs.iter().filter(|s| !(measured && s.q_len == 1)) {
             let (q, ctx) = (s.q_len as f64, s.ctx_len as f64);
             let start = ctx - q;
             // Each new token attends to everything before it and to itself.
@@ -127,7 +139,20 @@ impl CostModel {
             kv_read += ctx * self.kv_bytes_per_token;
         }
         let moved = (d.loads.len() + d.saves.len()) as f64 * block_size as f64 * self.kv_bytes_per_token;
-        self.step_s + flops / self.flops_per_s + kv_read / self.hbm_bytes_per_s + moved / self.link_bytes_per_s
+        let modelled = if decoding == plan.seqs.len() && decoding > 0 { 0.0 } else { self.step_s + flops / self.flops_per_s + kv_read / self.hbm_bytes_per_s };
+        modelled + self.decode_time(decoding) + moved / self.link_bytes_per_s
+    }
+
+    /// The measured time of a decode step of `rows` sequences: that of the smallest listed size
+    /// that holds them, or the largest size's time in proportion past it.
+    fn decode_time(&self, rows: usize) -> f64 {
+        if rows == 0 {
+            return 0.0;
+        }
+        match self.decode_step.iter().filter(|(n, _)| *n >= rows).min_by_key(|(n, _)| *n) {
+            Some(&(_, t)) => t,
+            None => self.decode_step.iter().max_by_key(|(n, _)| *n).map_or(0.0, |&(n, t)| t * rows as f64 / n as f64),
+        }
     }
 }
 
@@ -487,5 +512,26 @@ fn finish(
     if remaining[si] == 0 && *next_session < sessions.len() {
         start_session(*next_session, now, heap);
         *next_session += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        cost: CostModel,
+    }
+
+    #[test]
+    fn a_decode_step_costs_the_smallest_measured_size_that_holds_it() {
+        let cost = Cli::parse_from(["x", "--decode-step", "16:0.005,64:0.02"]).cost;
+        assert_eq!(cost.decode_time(0), 0.0);
+        assert_eq!(cost.decode_time(9), 0.005);
+        assert_eq!(cost.decode_time(17), 0.02);
+        assert_eq!(cost.decode_time(128), 0.04);
     }
 }
