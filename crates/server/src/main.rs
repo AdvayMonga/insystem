@@ -15,6 +15,7 @@ mod metrics;
 mod reply;
 mod router;
 mod text;
+mod trace;
 mod transfer;
 mod vllm;
 
@@ -134,6 +135,10 @@ pub struct EngineArgs {
     /// resume from its KV while it drains. Repeat for each.
     #[arg(long = "kv-peer")]
     pub kv_peers: Vec<String>,
+    /// NAME:PORT whose resolved addresses are KV peers too, e.g. a headless service listing every
+    /// engine pod, draining ones included (serve only). Repeat for each.
+    #[arg(long = "kv-peer-dns", value_parser = router::name_port)]
+    pub kv_peer_dns: Vec<String>,
     /// Ranks the model is split over: attention heads and dense layers by tensor parallelism,
     /// experts by expert parallelism. Each rank gets `--kv-cache-gb` for its KV heads.
     #[arg(long, default_value_t = 1)]

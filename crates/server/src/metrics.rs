@@ -157,6 +157,7 @@ fn vllm_names(text: &str, model: &str) -> String {
 pub struct Tracker {
     m: Arc<Metrics>,
     id: String,
+    trace: Option<String>,
     session: Option<String>,
     start: Instant,
     first: Option<f64>,
@@ -168,10 +169,10 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    pub fn new(m: Arc<Metrics>, id: String, session: Option<String>, prompt: usize) -> Self {
+    pub fn new(m: Arc<Metrics>, id: String, trace: Option<String>, session: Option<String>, prompt: usize) -> Self {
         let now = Instant::now();
         m.1.fetch_add(1, Ordering::Relaxed);
-        Self { m, id, session, start: now, first: None, last: now, prompt, cached: 0, out: 0, done: false }
+        Self { m, id, trace, session, start: now, first: None, last: now, prompt, cached: 0, out: 0, done: false }
     }
 
     /// `n` new tokens arrived, `cached` prompt tokens reported with them.
@@ -213,7 +214,7 @@ impl Tracker {
         self.m.1.fetch_sub(1, Ordering::Relaxed);
         crate::log::info(
             "request",
-            json!({"id": self.id, "session": self.session, "finish": reason, "prompt_tokens": self.prompt, "cached_tokens": self.cached,
+            json!({"id": self.id, "trace_id": self.trace, "session": self.session, "finish": reason, "prompt_tokens": self.prompt, "cached_tokens": self.cached,
                    "completion_tokens": self.out, "ttft_s": self.first, "latency_s": e2e}),
         );
     }

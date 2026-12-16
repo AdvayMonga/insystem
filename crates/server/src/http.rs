@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use insystem_core::{Constraint, Plan, Request, RequestOutput, SamplingParams};
+use insystem_model::startup;
 use serde_json::{json, Value};
 use tokio::sync::mpsc as amp;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -100,14 +101,15 @@ pub struct ServeArgs {
 }
 
 pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
     let addr = opts.addr;
     let grace = opts.drain_grace_s;
-    let dir = crate::hub::resolve(&args.model, opts.download_dir.clone(), &opts.revision, true)?;
+    let dir = startup::time("resolve", || crate::hub::resolve(&args.model, opts.download_dir.clone(), &opts.revision, true))?;
     // A Hugging Face id is the model's name; a directory is named by its last part.
     let name = if dir == args.model { dir.file_name().map_or("model".into(), |s| s.to_string_lossy().to_string()) } else { args.model.to_string_lossy().to_string() };
     args.model = dir;
     if let Some(l) = &args.lora {
-        args.lora = Some(crate::hub::resolve(l, opts.download_dir.clone(), "main", true)?);
+        args.lora = Some(startup::time("resolve", || crate::hub::resolve(l, opts.download_dir.clone(), "main", true))?);
     }
     let names = if opts.served_model_name.is_empty() { vec![name] } else { opts.served_model_name };
     let chat_template = match opts.chat_template {
@@ -119,10 +121,10 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
         None => None,
     };
     let text_dir = match &opts.tokenizer {
-        Some(t) => crate::hub::resolve(t, opts.download_dir.clone(), "main", false)?,
+        Some(t) => startup::time("resolve", || crate::hub::resolve(t, opts.download_dir.clone(), "main", false))?,
         None => args.model.clone(),
     };
-    let codec = match TextCodec::load(&text_dir) {
+    let codec = match startup::time("tokenizer", || TextCodec::load(&text_dir)) {
         Ok(c) => Some(c.with_chat_template(chat_template)),
         Err(e) => {
             log::warn("no tokenizer; prompts must be token id arrays", json!({"error": e.to_string()}));
@@ -133,7 +135,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let engine = crate::build_engine(&args, true)?;
     let max_model_len = engine.sched.cfg.max_model_len;
     let spec = engine.exec.spec();
-    let grammars = match codec.as_ref().map(|_| Grammars::new(&text_dir.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids)) {
+    let grammars = match startup::time("grammars", || codec.as_ref().map(|_| Grammars::new(&text_dir.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids))) {
         Some(Ok(g)) => Some(g),
         Some(Err(e)) => {
             log::warn("no structured output", json!({"error": e.to_string()}));
@@ -149,7 +151,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let info = rt.block_on(engine.kv_info())?;
     // Without a store there is no KV to serve peers.
     let grace = if info.store_blocks > 0 { grace } else { 0 };
-    let transfer = Transfer::new(&args.kv_peers, &info, api_key.as_deref())?;
+    let transfer = Transfer::new(&args.kv_peers, &args.kv_peer_dns, &info, api_key.as_deref())?;
     let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer });
     rt.block_on(async move {
         let keyed = Router::new()
@@ -171,9 +173,14 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
             .route("/metrics", get(metrics))
             .merge(keyed)
             .layer(axum::middleware::from_fn_with_state(app.clone(), count_responses))
+            .layer(axum::middleware::from_fn(crate::trace::layer))
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         log::info("serving", json!({"addr": addr}));
+        // From here /ready answers: each stage's seconds (weights and kv_cache overlap), then the total since serve began.
+        let mut stages: serde_json::Map<String, Value> = startup::take().into_iter().map(|(n, s)| (format!("{n}_s"), json!((s * 1000.0).round() / 1000.0))).collect();
+        stages.insert("ready_s".into(), json!((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0));
+        log::info("startup", Value::Object(stages));
         let drained = async move {
                 shutdown_signal().await;
                 log::info("draining", Value::Null);
@@ -594,7 +601,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let rid = format!("{}-{id0}", if is_chat { "chatcmpl" } else { "cmpl" });
     let call_ids: Vec<String> = (0..n).map(|i| if i == 0 { rid.clone() } else { format!("{rid}-{i}") }).collect();
     let model = app.model.clone();
-    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), session, n_prompt);
+    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::trace::id(&headers), session, n_prompt);
     let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
     let timeout_msg = format!("request timed out after {}s", app.timeout.map_or(0, |t| t.as_secs()));
     let usage = move |choices: &[Choice]| {

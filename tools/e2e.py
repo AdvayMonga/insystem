@@ -11,6 +11,7 @@ in them is there because the grammar put it there.
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -117,6 +118,20 @@ def wait_ready(url, proc, secs=120):
 
 
 FAILED = []
+TRACEPARENT = re.compile(r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$")
+
+
+def traceparent_of(url, body, headers=None):
+    """The `traceparent` a POST's response carries."""
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        r.read()
+        return r.headers.get("traceparent")
+
+
+def lines_with(log_path, needle):
+    time.sleep(0.2)
+    return [l.strip() for l in open(log_path) if needle in l]
 
 
 def check(name, ok, detail=""):
@@ -130,6 +145,21 @@ SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}, "color": {
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "Weather in a city",
           "parameters": {"type": "object", "properties": {"unit": {"enum": ["c", "f"]}}, "required": ["unit"], "additionalProperties": False}}},
          {"type": "function", "function": {"name": "noop", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}]
+
+
+def tracing(engine, router, log_path):
+    """A caller's traceparent goes through the router to the engine and back, and both log its
+    trace id; a malformed or missing one is replaced by a new one."""
+    tid = "4bf92f3577b34da6a3ce929d0e0e4736"
+    tp = f"00-{tid}-00f067aa0ba902b7-01"
+    got = traceparent_of(router + "/v1/completions", {"prompt": "Hi", "max_tokens": 2}, {"traceparent": tp})
+    check("traceparent echoed", got == tp, got)
+    lines = lines_with(log_path, f"trace_id={tid}")
+    check("trace id in router and engine logs", any(l.startswith("routed ") for l in lines) and any(l.startswith("request ") for l in lines), lines)
+    got = traceparent_of(router + "/v1/completions", {"prompt": "Hi", "max_tokens": 1}, {"traceparent": "00-bad-01"})
+    check("malformed traceparent replaced", bool(got and TRACEPARENT.match(got)), got)
+    got = traceparent_of(engine + "/v1/completions", {"prompt": "Hi", "max_tokens": 1})
+    check("engine called directly starts a trace", bool(got and TRACEPARENT.match(got)) and lines_with(log_path, f"trace_id={got[3:35]}"), got)
 
 
 def run_checks(engine, router):
@@ -354,6 +384,15 @@ def disagg(prefill, decode, router, prefill_proc, log_path):
     raw = urllib.request.urlopen(req, timeout=30).read()
     entries = len(located.get("located", [])) if status == 200 else -1
     check("store located and served as bytes", entries > 0 and len(raw) > 24 * entries, (status, entries, len(raw), hashes))
+    # One trace across router (JSON log), prefill engine, and decode engine with its KV fetch.
+    tid = "0af7651916cd43dd8448eb211c80319c"
+    traced = {**body, "messages": [{"role": "user", "content": "traced " + prompt}]}
+    got = traceparent_of(router + "/v1/chat/completions", traced, {"traceparent": f"00-{tid}-b7ad6b7169203331-01"})
+    lines = lines_with(log_path, tid)
+    routed = [json.loads(l) for l in lines if l.startswith("{") and json.loads(l)["msg"] == "routed"]
+    ok = got and got[3:35] == tid and len(routed) == 1 and routed[0]["prefill"] == prefill and routed[0]["engine"] == decode \
+        and sum(l.startswith("request ") for l in lines) == 2 and any(l.startswith("kv fetched ") for l in lines)
+    check("one trace across router, prefill and decode", bool(ok), lines)
     status, r = call(decode + "/v1/completions", {"prompt": "x", "max_tokens": 1}, headers={"x-kv-source": "http://127.0.0.1:1"})
     check("unlisted kv source ignored", status == 200, (status, r))
     prefill_proc.kill()
@@ -421,12 +460,12 @@ def main():
     common = ["--model", model, "--max-model-len", "2048", "--kv-cache-gb", "0.25", "--kv-store-gb", "0.1"]
     prep = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{pp}", "--role", "prefill"], stdout=log, stderr=log)
     decp = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{dp}", "--kv-peer", pre], stdout=log, stderr=log)
-    drtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{drp}", "--engine", dec, "--prefill", pre], stdout=log, stderr=log)
+    drtr = subprocess.Popen([a.bin, "router", "--log-json", "--addr", f"127.0.0.1:{drp}", "--engine", dec, "--prefill", pre], stdout=log, stderr=log)
     hap, hbp, hrp = free_port(), free_port(), free_port()
     ha, hb, hrouter = f"http://127.0.0.1:{hap}", f"http://127.0.0.1:{hbp}", f"http://127.0.0.1:{hrp}"
-    peers = ["--kv-peer", ha, "--kv-peer", hb, "--drain-grace-s", "60"]
-    hap_proc = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{hap}", *peers], stdout=log, stderr=log)
-    hbp_proc = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{hbp}", *peers], stdout=log, stderr=log)
+    # Each trusts the other through DNS (localhost), as the chart's peers service does.
+    hap_proc = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{hap}", "--kv-peer-dns", f"localhost:{hbp}", "--drain-grace-s", "60"], stdout=log, stderr=log)
+    hbp_proc = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{hbp}", "--kv-peer-dns", f"localhost:{hap}", "--drain-grace-s", "60"], stdout=log, stderr=log)
     hrtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{hrp}", "--engine", ha, "--engine", hb], stdout=log, stderr=log)
     try:
         wait_ready(engine, eng)
@@ -437,6 +476,7 @@ def main():
             except OSError:
                 time.sleep(0.1)
         run_checks(engine, router)
+        tracing(engine, router, os.path.join(work, "engine.log"))
         drain(engine, eng)
         wait_ready(small, sml)
         overload(small, small_router)
