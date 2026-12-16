@@ -41,7 +41,7 @@ pub struct RouterArgs {
     pub engines: Vec<String>,
     /// A DNS name and port whose addresses are engines, e.g. insystem-engine:8000 for a
     /// headless service; re-resolved so engines can join and leave.
-    #[arg(long)]
+    #[arg(long, value_parser = name_port)]
     pub engines_dns: Option<String>,
     /// Sessions idle this long are forgotten (their next request is placed anew).
     #[arg(long, default_value_t = 3600)]
@@ -50,6 +50,14 @@ pub struct RouterArgs {
     /// decode, and each must list these as `--kv-peer`.
     #[arg(long = "prefill")]
     pub prefills: Vec<String>,
+}
+
+/// Accepts NAME:PORT.
+fn name_port(s: &str) -> Result<String, String> {
+    match s.rsplit_once(':') {
+        Some((n, p)) if !n.is_empty() && p.parse::<u16>().is_ok() => Ok(s.to_string()),
+        _ => Err("expected NAME:PORT".into()),
+    }
 }
 
 const SESSION_HEADERS: [&str; 4] = ["x-session-id", "x-correlation-id", "x-dynamo-session-id", "x-smg-routing-key"];
@@ -87,9 +95,7 @@ impl Table {
         !self.engines[e].gone && self.engines[e].down_until.is_none_or(|t| now >= t)
     }
 
-    /// Makes the DNS engines exactly `urls`: listed ones join or re-join, unlisted ones are gone.
-    /// A new engine takes the slot of a gone one that no request or session uses any more, so the
-    /// table stays small.
+    /// Makes the DNS engines `urls`; a new one reuses a gone slot no request or session uses.
     fn sync(&mut self, urls: &[String]) {
         for e in self.engines.iter_mut().filter(|e| e.dns) {
             let gone = !urls.contains(&e.url);
@@ -251,18 +257,26 @@ pub fn run(a: RouterArgs) -> anyhow::Result<()> {
     })
 }
 
-/// Re-resolves `name` (NAME:PORT) every `DNS_EVERY` and syncs the DNS engines to its addresses.
-/// A failed lookup keeps the current set.
+/// Syncs the DNS engines to `name`'s addresses every `DNS_EVERY`; a failed lookup keeps them.
 async fn discover(s: Shared, name: String) {
     let mut tick = tokio::time::interval(DNS_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failing = false;
     loop {
         tick.tick().await;
         match tokio::net::lookup_host(&name).await {
             Ok(addrs) => {
                 let urls: Vec<String> = addrs.map(|a| format!("http://{a}")).collect();
                 s.0.lock().expect("router table lock").sync(&urls);
+                if std::mem::take(&mut failing) {
+                    crate::log::info("engine lookup recovered", json!({"name": name}));
+                }
             }
-            Err(e) => crate::log::warn("engine lookup failed", json!({"name": name, "error": e.to_string()})),
+            Err(e) if !failing => {
+                failing = true;
+                crate::log::warn("engine lookup failing; keeping the engines it last gave", json!({"name": name, "error": e.to_string()}));
+            }
+            Err(_) => {}
         }
     }
 }
@@ -414,6 +428,13 @@ mod tests {
             e.inflight = 0;
         }
         assert_eq!(t.place(Some("w"), None), Some(d1));
+    }
+
+    #[test]
+    fn engines_dns_needs_a_port() {
+        assert!(name_port("insystem-engine:8000").is_ok());
+        assert!(name_port("insystem-engine").is_err());
+        assert!(name_port(":8000").is_err());
     }
 
     #[test]
