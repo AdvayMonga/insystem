@@ -64,6 +64,9 @@ fn matrix(store: &WeightStore, name: &str, part: Part) -> anyhow::Result<(Vec<u1
 
 /// Row-concatenates the parts of bf16 matrices that share `k`.
 fn cat_rows(store: &WeightStore, names: &[String], part: Part) -> anyhow::Result<(Vec<u16>, usize, usize)> {
+    if let [name] = names {
+        return matrix(store, name, part);
+    }
     let mut out = Vec::new();
     let mut n = 0;
     let mut k = 0;

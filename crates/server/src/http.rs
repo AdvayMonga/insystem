@@ -166,7 +166,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         log::info("serving", json!({"addr": addr}));
-        // From here /ready answers: each stage's seconds, then the total since serve began.
+        // From here /ready answers: each stage's seconds (weights and kv_cache overlap), then the total since serve began.
         let mut stages: serde_json::Map<String, Value> = startup::take().into_iter().map(|(n, s)| (format!("{n}_s"), json!((s * 1000.0).round() / 1000.0))).collect();
         stages.insert("ready_s".into(), json!((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0));
         log::info("startup", Value::Object(stages));

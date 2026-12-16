@@ -1,5 +1,4 @@
-//! Wall time of each engine startup stage, for one log line once serving. A stage run more than
-//! once (several shards, tensor-parallel ranks) adds up.
+//! Wall time of each startup stage, summed over runs (TP ranks add up), logged once serving.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

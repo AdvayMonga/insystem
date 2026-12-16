@@ -122,9 +122,13 @@ impl CudaExecutor {
         // Every row of a step can be sampled: drafts are verified by sampling each of them.
         let max_sampled = t;
         let src = Source { stream: &stream, store: &store, spec: &spec, max_tokens: t, max_sampled };
-        let plan = startup::time("weights", || Plan::current(&src, KernelPackage::load(&ctx, &cfg.kernels)?))?;
+        let pkg = KernelPackage::load(&ctx, &cfg.kernels)?;
+        let plan = startup::time("weights", || Plan::current(&src, pkg))?;
         let base = match &cfg.base_kernels {
-            Some(dir) => Some(startup::time("weights", || Plan::base(&src, KernelPackage::load(&ctx, dir)?, &plan))?),
+            Some(dir) => {
+                let pkg = KernelPackage::load(&ctx, dir)?;
+                Some(startup::time("weights", || Plan::base(&src, pkg, &plan))?)
+            }
             None => None,
         };
         let max_blocks_per_seq = cfg.max_model_len.div_ceil(cfg.block_size) + 1;
