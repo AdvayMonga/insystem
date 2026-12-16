@@ -1,6 +1,4 @@
-//! W3C trace context: every request carries a `traceparent`, the caller's when valid, else a
-//! new one. It is passed on to every engine a request reaches, logged with the request's trace
-//! id, and echoed on the response. Nothing is exported.
+//! W3C `traceparent`: accepted or started per request, passed on, logged, echoed.
 
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue};
@@ -10,8 +8,7 @@ use axum::response::Response;
 pub const TRACEPARENT: &str = "traceparent";
 pub const TRACESTATE: &str = "tracestate";
 
-/// Whether `s` is a `traceparent` this server can pass on: `version-trace-parent-flags` in
-/// lowercase hex, ids not all zero; a version after `00` may append `-` fields.
+/// Whether `s` is a W3C `traceparent` (lowercase hex, nonzero ids, later versions may extend).
 fn valid(s: &str) -> bool {
     let b = s.as_bytes();
     let hex = |r: std::ops::Range<usize>| b[r].iter().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c));
@@ -32,9 +29,6 @@ fn valid(s: &str) -> bool {
 fn generate() -> String {
     let mut r = [0u8; 24];
     getrandom::fill(&mut r).expect("os random");
-    // An all-zero id is invalid; 2^-64 odds, but cheap to rule out.
-    r[15] |= 1;
-    r[23] |= 1;
     let hex: String = r.iter().map(|x| format!("{x:02x}")).collect();
     format!("00-{}-{}-01", &hex[..32], &hex[32..])
 }
@@ -44,10 +38,10 @@ pub fn id(h: &HeaderMap) -> Option<String> {
     h.get(TRACEPARENT).and_then(|v| v.to_str().ok()).and_then(|s| s.get(3..35)).map(String::from)
 }
 
-/// Gives the request a valid `traceparent` (a new trace drops `tracestate`) and echoes it on
-/// the response.
+/// Keeps a single valid `traceparent` or starts a trace (dropping `tracestate`); echoes it.
 pub async fn layer(mut req: Request, next: Next) -> Response {
-    let given = req.headers().get(TRACEPARENT).and_then(|v| v.to_str().ok()).filter(|s| valid(s)).map(String::from);
+    let mut all = req.headers().get_all(TRACEPARENT).iter();
+    let given = all.next().filter(|_| all.next().is_none()).and_then(|v| v.to_str().ok()).filter(|s| valid(s)).map(String::from);
     let tp = match given {
         Some(tp) => tp,
         None => {
@@ -121,6 +115,8 @@ mod tests {
         assert_eq!(r.headers()[TRACEPARENT], good);
         let body = axum::body::to_bytes(r.into_body(), 1 << 10).await.unwrap();
         assert_eq!(body, format!("{good}|true"));
+        let twice = axum::http::Request::get("/").header(TRACEPARENT, good).header(TRACEPARENT, good).body(axum::body::Body::empty()).unwrap();
+        assert_ne!(app.clone().oneshot(twice).await.unwrap().headers()[TRACEPARENT], good);
         let r = send("00-bad").await.unwrap();
         let echoed = r.headers()[TRACEPARENT].to_str().unwrap().to_string();
         assert!(valid(&echoed) && echoed != good);

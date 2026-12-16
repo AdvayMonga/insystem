@@ -149,19 +149,20 @@ async fn prefill(s: &Shared, headers: &HeaderMap, path: &str, body: &Bytes, sess
         }
     }
     let r = rb.send().await;
+    let trace_id = crate::trace::id(headers);
     let mut t = s.0.lock().expect("router table lock");
     t.prefills[p].inflight -= 1;
     match r {
         Ok(r) if r.status().is_success() => Some(base),
         Ok(r) => {
-            crate::log::warn("prefill refused; decode computes the prompt", json!({"engine": base, "status": r.status().as_u16()}));
+            crate::log::warn("prefill refused; decode computes the prompt", json!({"engine": base, "trace_id": trace_id, "status": r.status().as_u16()}));
             if r.status() == StatusCode::SERVICE_UNAVAILABLE {
                 t.prefills[p].down_until = Some(Instant::now() + DOWN_FOR);
             }
             None
         }
         Err(e) => {
-            crate::log::warn("prefill engine unreachable; decode computes the prompt", json!({"engine": base, "error": e.to_string()}));
+            crate::log::warn("prefill engine unreachable; decode computes the prompt", json!({"engine": base, "trace_id": trace_id, "error": e.to_string()}));
             t.prefills[p].down_until = Some(Instant::now() + DOWN_FOR);
             None
         }
@@ -227,14 +228,17 @@ pub fn session_of(h: &HeaderMap) -> Option<String> {
 
 async fn forward(State(s): State<Shared>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, 64 << 20).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response() };
     let session = session_of(&parts.headers);
+    let trace_id = crate::trace::id(&parts.headers);
+    let Ok(body) = axum::body::to_bytes(body, 64 << 20).await else {
+        crate::log::info("routed", json!({"path": parts.uri.path(), "trace_id": trace_id, "session": session, "status": 413}));
+        return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+    };
     let path = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
     let has_prefills = !s.0.lock().expect("router table lock").prefills.is_empty();
     let source = if has_prefills && parts.method == axum::http::Method::POST { prefill(&s, &parts.headers, parts.uri.path(), &body, session.as_deref()).await } else { None };
     // The request's one log line, with the engine that answered it.
     let logged = |engine: Option<&str>, status: StatusCode| {
-        let trace_id = crate::trace::id(&parts.headers);
         crate::log::info("routed", json!({"path": parts.uri.path(), "trace_id": trace_id, "session": session, "engine": engine, "prefill": source, "status": status.as_u16()}));
     };
     let mut skip = None;
@@ -257,7 +261,7 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
         match rb.send().await {
             // A draining or overloaded engine answers 503: try another.
             Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
-                crate::log::warn("engine unavailable", json!({"engine": url}));
+                crate::log::warn("engine unavailable", json!({"engine": url, "trace_id": trace_id}));
                 s.0.lock().expect("router table lock").engines[e].down_until = Some(Instant::now() + DOWN_FOR);
                 skip = Some(e);
             }
@@ -282,7 +286,7 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                 return out.body(Body::from_stream(stream)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
             }
             Err(err) => {
-                crate::log::warn("engine unreachable", json!({"engine": url, "error": err.to_string()}));
+                crate::log::warn("engine unreachable", json!({"engine": url, "trace_id": trace_id, "error": err.to_string()}));
                 let mut t = s.0.lock().expect("router table lock");
                 t.engines[e].down_until = Some(Instant::now() + DOWN_FOR);
                 drop(t);
