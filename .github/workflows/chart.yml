@@ -29,4 +29,4 @@ jobs:
       - run: helm template t deploy/helm/insystem --set model.hostPath=/models --set device=cpu --set router.enabled=false
       - run: helm lint deploy/helm/insystem --set model.pvc=models --set autoscaling.enabled=true --set router.dnsDiscovery=true
       - run: helm template t deploy/helm/insystem --set model.pvc=models --set autoscaling.enabled=true --set router.dnsDiscovery=true | grep -q ScaledObject
-      - run: "! helm template t deploy/helm/insystem --set model.pvc=models --set autoscaling.enabled=true"
+      - run: (helm template t deploy/helm/insystem --set model.pvc=models --set autoscaling.enabled=true 2>&1 || true) | grep -q 'router must follow engines through DNS'

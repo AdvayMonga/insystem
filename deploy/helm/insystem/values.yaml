@@ -41,16 +41,17 @@ service:
   type: ClusterIP
   port: 8000
 
-# Scale the engines with KEDA (installed separately) on the requests waiting for admission,
-# summed over all engines. Needs router.dnsDiscovery, as the replica count is not known here.
+# Scale the engines with KEDA (installed separately) on the requests they hold (running or
+# queued), summed over all engines. Needs router.dnsDiscovery, as the replica count is not
+# known here. Turning it on for a running release resets the engines to 1 until KEDA scales.
 autoscaling:
   enabled: false
   minReplicas: 1
   maxReplicas: 4
-  # Waiting requests per engine KEDA aims for.
-  targetWaitingPerEngine: 8
+  # Requests per engine KEDA aims for; keep it below the engine's max-num-seqs (default 64).
+  targetInFlightPerEngine: 48
   prometheus:
     serverAddress: http://prometheus-server.monitoring.svc:80
-    # Default: sum(insystem_requests_waiting{namespace="<ns>",pod=~"<release>-insystem-engine-.*"}).
+    # Default: sum(insystem_requests_in_flight{namespace="<ns>",pod=~"<release>-insystem-engine-[0-9]+"}).
     # Set this if your Prometheus labels engine series differently.
     query: ""

@@ -74,10 +74,14 @@ helm install my deploy/helm/insystem --set model.pvc=models \
   --set autoscaling.prometheus.serverAddress=http://prometheus-server.monitoring.svc:80
 ```
 
-- It scales on `insystem_requests_waiting` summed over the engines, aiming for
-  `autoscaling.targetWaitingPerEngine` per engine, between `minReplicas` and `maxReplicas`.
-- Prometheus must scrape the engines (their pods carry `prometheus.io/*` annotations). If its
-  series lack `namespace` and `pod` labels, set `autoscaling.prometheus.query`.
+- It scales on `insystem_requests_in_flight` (running or queued) summed over the engines,
+  aiming for `autoscaling.targetInFlightPerEngine` per engine (keep it below `max-num-seqs`),
+  between `minReplicas` and `maxReplicas`.
+- Prometheus must scrape the engines: their pods carry `prometheus.io/*` annotations; Prometheus
+  Operator ignores those and needs a PodMonitor. If the series lack `namespace` and `pod`
+  labels, set `autoscaling.prometheus.query`.
+- Turning autoscaling on for a running release drops the engines to 1 (Helm removes the
+  StatefulSet's `replicas`) until KEDA scales them back up.
 - The router must find engines from the headless service's DNS (`router.dnsDiscovery`), since
   the replica count changes after install; the chart refuses autoscaling without it.
 - A removed engine drains first (D43): it answers `/ready` with 503, leaves the service, and

@@ -4,7 +4,10 @@
 {{- fail "autoscaling needs router.enabled and router.dnsDiscovery: the router must follow engines through DNS" }}
 {{- end }}
 {{- if lt (int .minReplicas) 1 }}
-{{- fail "autoscaling.minReplicas must be at least 1: with no engine there is no queue to scale up on" }}
+{{- fail "autoscaling.minReplicas must be at least 1: with no engine there is no load to scale up on" }}
+{{- end }}
+{{- if lt (int .maxReplicas) (int .minReplicas) }}
+{{- fail "autoscaling.maxReplicas must be at least autoscaling.minReplicas" }}
 {{- end }}
 {{- $name := include "insystem.name" $ }}
 apiVersion: keda.sh/v1alpha1
@@ -24,7 +27,7 @@ spec:
       metricType: AverageValue
       metadata:
         serverAddress: {{ .prometheus.serverAddress | quote }}
-        query: {{ .prometheus.query | default (printf "sum(insystem_requests_waiting{namespace=%q,pod=~%q})" $.Release.Namespace (printf "%s-engine-.*" $name)) | quote }}
-        threshold: {{ .targetWaitingPerEngine | quote }}
+        query: {{ .prometheus.query | default (printf "sum(insystem_requests_in_flight{namespace=%q,pod=~%q})" $.Release.Namespace (printf "%s-engine-[0-9]+" $name)) | quote }}
+        threshold: {{ .targetInFlightPerEngine | quote }}
 {{- end }}
 {{- end }}
