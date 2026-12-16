@@ -31,7 +31,9 @@ metadata:
   labels: {{- include "insystem.labels" . | nindent 4 }}
 spec:
   serviceName: {{ include "insystem.name" . }}-engine
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.engine.replicas }}
+  {{- end }}
   podManagementPolicy: Parallel
   selector:
     matchLabels:
@@ -48,7 +50,7 @@ spec:
         {{- include "insystem.labels" . | nindent 8 }}
         app.kubernetes.io/component: engine
     spec:
-      terminationGracePeriodSeconds: 120
+      terminationGracePeriodSeconds: {{ .Values.engine.terminationGracePeriodSeconds }}
       containers:
         - name: engine
           image: {{ include "insystem.image" . }}

@@ -63,3 +63,27 @@ cache; later starts load from it.
 - Modal: `modal/app.py`. Put the command in the `subprocess.Popen` list.
 - Baseten: `baseten/config.yaml`. Put the command in `start_command`.
 - Kubernetes: `helm/insystem`.
+
+## Autoscaling on Kubernetes
+
+The chart can scale engines with [KEDA](https://keda.sh) (install it separately), off by default:
+
+```bash
+helm install my deploy/helm/insystem --set model.pvc=models \
+  --set autoscaling.enabled=true \
+  --set autoscaling.prometheus.serverAddress=http://prometheus-server.monitoring.svc:80
+```
+
+- It scales on `insystem_requests_in_flight` (running or queued) summed over the engines,
+  aiming for `autoscaling.targetInFlightPerEngine` per engine (keep it below `max-num-seqs`),
+  between `minReplicas` and `maxReplicas`.
+- Prometheus must scrape the engines: their pods carry `prometheus.io/*` annotations; Prometheus
+  Operator ignores those and needs a PodMonitor. If the series lack `namespace` and `pod`
+  labels, set `autoscaling.prometheus.query`.
+- Turning autoscaling on for a running release drops the engines to 1 (Helm removes the
+  StatefulSet's `replicas`) until KEDA scales them back up.
+- The router finds engines from the headless service's DNS, so it follows the replica count;
+  the chart refuses autoscaling with `router.enabled=false`.
+- A removed engine drains first (D43): it answers `/ready` with 503, leaves the service, and
+  finishes what it holds within `engine.terminationGracePeriodSeconds` (120). Requests longer
+  than that are cut: raise it, or cap requests with `engine.config.request-timeout-s`.
