@@ -31,7 +31,7 @@ use insystem_core::{BlockCopy, BlockStore, CacheSpec, Executor, GroupSpec, KvKin
 use insystem_gpu::cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use insystem_gpu::cudarc::driver::{result as cu, DevicePtr, DevicePtrMut};
 use insystem_gpu::{Gemm, HostBuf, KernelPackage};
-use insystem_model::{ModelSpec, WeightStore};
+use insystem_model::{startup, ModelSpec, WeightStore};
 
 use forward::StepIo;
 use plan::{Marks, Plan};
@@ -108,7 +108,7 @@ impl CudaExecutor {
 
     pub fn load(dir: &Path, cfg: CudaConfig) -> anyhow::Result<Self> {
         let spec = insystem_model::hf::load_spec(dir)?;
-        let store = WeightStore::open_with(dir, cfg.lora.as_deref())?;
+        let store = startup::time("open", || WeightStore::open_with(dir, cfg.lora.as_deref()))?;
         let ctx = CudaContext::new(0).context("CUDA device 0")?;
         // One stream orders every copy and launch, so slices need no events of their own.
         unsafe { ctx.disable_event_tracking() };
@@ -122,9 +122,9 @@ impl CudaExecutor {
         // Every row of a step can be sampled: drafts are verified by sampling each of them.
         let max_sampled = t;
         let src = Source { stream: &stream, store: &store, spec: &spec, max_tokens: t, max_sampled };
-        let plan = Plan::current(&src, KernelPackage::load(&ctx, &cfg.kernels)?)?;
+        let plan = startup::time("weights", || Plan::current(&src, KernelPackage::load(&ctx, &cfg.kernels)?))?;
         let base = match &cfg.base_kernels {
-            Some(dir) => Some(Plan::base(&src, KernelPackage::load(&ctx, dir)?, &plan)?),
+            Some(dir) => Some(startup::time("weights", || Plan::base(&src, KernelPackage::load(&ctx, dir)?, &plan))?),
             None => None,
         };
         let max_blocks_per_seq = cfg.max_model_len.div_ceil(cfg.block_size) + 1;
@@ -173,6 +173,7 @@ impl CudaExecutor {
         let entry_len: Vec<usize> = kinds.iter().map(|k| layers.iter().filter(|l| l.0 == *k).map(|l| l.1 / 2 * cfg.block_size).sum()).collect();
         let store_blocks = cfg.kv_store_bytes / (2 * entry_len.iter().sum::<usize>());
         let block_store = if store_blocks > 0 { Some(DeviceStore::new(&stream, store_blocks, entry_len)?) } else { None };
+        let kv_start = std::time::Instant::now();
         let kv_cache_bytes = match cfg.kv_cache_bytes {
             Some(b) => b,
             None => {
@@ -196,6 +197,7 @@ impl CudaExecutor {
             k_cache.push(stream.alloc_zeros::<u16>(n)?);
             v_cache.push(stream.alloc_zeros::<u16>(n)?);
         }
+        startup::add("kv_cache", kv_start.elapsed());
         let fingerprint = format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", spec.name, store.content_id(), cfg.block_size);
         let rows = Rows::new(cfg.block_size, groups.len());
         let cuda_graphs = cfg.cuda_graphs;
@@ -228,7 +230,7 @@ impl CudaExecutor {
             marks: Marks::default(),
         };
         if cuda_graphs {
-            x.capture_graphs().context("capturing decode graphs")?;
+            startup::time("cuda_graphs", || x.capture_graphs()).context("capturing decode graphs")?;
         }
         Ok(x)
     }
