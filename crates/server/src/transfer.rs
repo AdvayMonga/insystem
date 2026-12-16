@@ -67,7 +67,8 @@ async fn trusted(allowed: &[String], dns: &[String], source: &str) -> bool {
     }
     let Some(addr) = source.strip_prefix("http://").and_then(|s| s.parse::<std::net::SocketAddr>().ok()) else { return false };
     for name in dns {
-        if tokio::net::lookup_host(name.as_str()).await.is_ok_and(|mut a| a.any(|a| a == addr)) {
+        let found = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::net::lookup_host(name.as_str())).await;
+        if found.is_ok_and(|r| r.is_ok_and(|mut a| a.any(|a| a == addr))) {
             return true;
         }
     }

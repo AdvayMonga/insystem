@@ -698,7 +698,8 @@ session's context, which for agent sessions is the whole prompt again on the nex
   service, `NAME-engine-peers`, that publishes not-ready pods, so a draining engine stays
   trusted while the router's service lists ready pods only.
 - Every failure (no store, the old engine gone, blocks evicted, a layout mismatch) computes the
-  prompt, as before.
+  prompt, as before. A pod that died without draining also leaves DNS and is named; the fetch
+  costs at most the 2 s connect timeout, once per moved session.
 - Needs `--kv-store-gb` large enough for the cache; a smaller store keeps the most recently
   used blocks (saved least recent first). Without a store the engine skips the grace period. The
   grace period is bounded by the pod's termination grace period less the longest request; the

@@ -61,7 +61,7 @@ pub struct RouterArgs {
 /// Accepts NAME:PORT.
 pub(crate) fn name_port(s: &str) -> Result<String, String> {
     match s.rsplit_once(':') {
-        Some((n, p)) if !n.is_empty() && p.parse::<u16>().is_ok() => Ok(s.to_string()),
+        Some((n, p)) if !n.is_empty() && !n.contains('/') && p.parse::<u16>().is_ok() => Ok(s.to_string()),
         _ => Err("expected NAME:PORT".into()),
     }
 }
@@ -327,13 +327,13 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
     // The engine the session moved off, kept if the engine it moved to refuses too.
     let mut handoff: Option<String> = None;
     for attempt in 0..2 {
-        let placed = s.0.lock().expect("router table lock").place(session.as_deref(), skip);
-        let Some((e, from)) = placed else { break };
-        let slot = Slot(s.clone(), e);
-        let (base, drained) = {
-            let t = s.0.lock().expect("router table lock");
-            (t.engines[e].url.clone(), handoff.clone().or_else(|| from.map(|f| t.engines[f].url.clone())))
+        // URLs read under the lock `place` held, before `sync` can reuse a slot.
+        let placed = {
+            let mut t = s.0.lock().expect("router table lock");
+            t.place(session.as_deref(), skip).map(|(e, from)| (e, t.engines[e].url.clone(), handoff.clone().or_else(|| from.map(|f| t.engines[f].url.clone()))))
         };
+        let Some((e, base, drained)) = placed else { break };
+        let slot = Slot(s.clone(), e);
         handoff.clone_from(&drained);
         let url = format!("{base}{path}");
         let mut rb = s.1.request(parts.method.clone(), &url).body(Bytes::clone(&body));
@@ -496,6 +496,7 @@ mod tests {
         assert!(name_port("insystem-engine:8000").is_ok());
         assert!(name_port("insystem-engine").is_err());
         assert!(name_port(":8000").is_err());
+        assert!(name_port("http://insystem-engine:8000").is_err());
     }
 
     #[test]
