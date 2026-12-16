@@ -69,6 +69,9 @@ pub struct ReplayArgs {
     /// requests are sent again through the router.
     #[arg(long)]
     pub fail_at: Option<f64>,
+    /// While sequences run, waiting requests are admitted on every this-many-th step.
+    #[arg(long, default_value_t = 1)]
+    pub admit_every: usize,
     #[command(flatten)]
     pub cost: CostModel,
 }
@@ -118,6 +121,10 @@ pub struct CostModel {
     /// of their modelled time.
     #[arg(long, value_delimiter = ',', value_parser = parse_step)]
     pub decode_step: Vec<(usize, f64)>,
+    /// Measured times of steps that decode and prefill together, by one-token sequences, as
+    /// `--decode-step`; such a step costs this plus the modelled time of its prefill tokens.
+    #[arg(long, value_delimiter = ',', value_parser = parse_step)]
+    pub mixed_step: Vec<(usize, f64)>,
 }
 
 fn parse_step(s: &str) -> Result<(usize, f64), String> {
@@ -139,19 +146,20 @@ impl CostModel {
             kv_read += ctx * self.kv_bytes_per_token;
         }
         let moved = (d.loads.len() + d.saves.len()) as f64 * block_size as f64 * self.kv_bytes_per_token;
-        let modelled = if decoding == plan.seqs.len() && decoding > 0 { 0.0 } else { self.step_s + flops / self.flops_per_s + kv_read / self.hbm_bytes_per_s };
-        modelled + self.decode_time(decoding) + moved / self.link_bytes_per_s
+        let modelled = if decoding == plan.seqs.len() { 0.0 } else { (if decoding > 0 { 0.0 } else { self.step_s }) + flops / self.flops_per_s + kv_read / self.hbm_bytes_per_s };
+        let mixed = decoding > 0 && decoding < plan.seqs.len() && !self.mixed_step.is_empty();
+        modelled + Self::lookup(if mixed { &self.mixed_step } else { &self.decode_step }, decoding) + moved / self.link_bytes_per_s
     }
 
-    /// The measured time of a decode step of `rows` sequences: that of the smallest listed size
-    /// that holds them, or the largest size's time in proportion past it.
-    fn decode_time(&self, rows: usize) -> f64 {
+    /// The time `table` gives a step of `rows` one-token sequences: that of the smallest listed
+    /// size that holds them, or the largest size's time in proportion past it.
+    fn lookup(table: &[(usize, f64)], rows: usize) -> f64 {
         if rows == 0 {
             return 0.0;
         }
-        match self.decode_step.iter().filter(|(n, _)| *n >= rows).min_by_key(|(n, _)| *n) {
+        match table.iter().filter(|(n, _)| *n >= rows).min_by_key(|(n, _)| *n) {
             Some(&(_, t)) => t,
-            None => self.decode_step.iter().max_by_key(|(n, _)| *n).map_or(0.0, |&(n, t)| t * rows as f64 / n as f64),
+            None => table.iter().max_by_key(|(n, _)| *n).map_or(0.0, |&(n, t)| t * rows as f64 / n as f64),
         }
     }
 }
@@ -314,6 +322,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             StoreScope::Shared => shared.clone(),
         };
         engines.push(Engine::with_store(cfg.clone(), exec, store)?);
+        engines.last_mut().unwrap().sched.admit_every = a.admit_every;
     }
     let root = engines[0].sched.cfg.kv_root;
 
@@ -529,9 +538,9 @@ mod tests {
     #[test]
     fn a_decode_step_costs_the_smallest_measured_size_that_holds_it() {
         let cost = Cli::parse_from(["x", "--decode-step", "16:0.005,64:0.02"]).cost;
-        assert_eq!(cost.decode_time(0), 0.0);
-        assert_eq!(cost.decode_time(9), 0.005);
-        assert_eq!(cost.decode_time(17), 0.02);
-        assert_eq!(cost.decode_time(128), 0.04);
+        assert_eq!(CostModel::lookup(&cost.decode_step, 0), 0.0);
+        assert_eq!(CostModel::lookup(&cost.decode_step, 9), 0.005);
+        assert_eq!(CostModel::lookup(&cost.decode_step, 17), 0.02);
+        assert_eq!(CostModel::lookup(&cost.decode_step, 128), 0.04);
     }
 }

@@ -126,6 +126,10 @@ pub struct Scheduler {
     deferred_free: Vec<(u64, Tables)>,
     /// Sequences the executor must drop, sent with the next step.
     to_drop: Vec<RequestId>,
+    /// While sequences run, waiting requests are admitted on every `admit_every`-th step.
+    pub admit_every: usize,
+    /// Steps scheduled with sequences running since the last step that admitted.
+    since_admit: usize,
     next_step: u64,
     pub num_preemptions: u64,
     pub aborted: Vec<RequestOutput>,
@@ -153,6 +157,8 @@ impl Scheduler {
             blocked: None,
             deferred_free: Vec::new(),
             to_drop: Vec::new(),
+            admit_every: 1,
+            since_admit: 0,
             next_step: 0,
             num_preemptions: 0,
             aborted: Vec::new(),
@@ -469,7 +475,12 @@ impl Scheduler {
         // its whole uncached prompt and its own reserve fit beside that.
         let mut promised: usize = self.running.iter().chain(&self.loading).map(|s| self.promised(s)).sum();
         let mut loading = Vec::new();
-        while !preempted && budget > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
+        self.since_admit += 1;
+        let gathered = self.running.is_empty() || self.since_admit >= self.admit_every;
+        if gathered && !self.waiting.is_empty() {
+            self.since_admit = 0;
+        }
+        while gathered && !preempted && budget > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
             let free: usize = self.kv.num_free().iter().sum();
             if self.blocked.is_some_and(|(id, f)| id == self.waiting[0].id && free <= f) {
                 break;
