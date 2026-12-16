@@ -10,6 +10,7 @@ pub mod graph;
 pub mod hf;
 pub mod program;
 pub mod spec;
+pub mod startup;
 pub mod weights;
 
 pub use graph::compile;

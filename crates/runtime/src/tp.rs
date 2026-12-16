@@ -8,7 +8,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use anyhow::Context;
 use insystem_core::{BlockStore, CacheSpec, Executor, Located, SharedStore, StepDelta, StepResult};
 use insystem_kvkey::BlockHash;
-use insystem_model::{ModelSpec, WeightStore};
+use insystem_model::{startup, ModelSpec, WeightStore};
 
 use crate::comm::{Comm, LocalComm};
 use crate::executor::{CpuExecutor, ExecutorConfig};
@@ -46,7 +46,7 @@ impl TpExecutor {
             let (stx, srx) = channel();
             let (rank_spec, cfg, dir) = (spec.clone(), cfg.clone(), dir.to_path_buf());
             std::thread::Builder::new().name(format!("rank-{}", comm.rank())).spawn(move || {
-                let exec = WeightStore::open_with(&dir, cfg.lora.as_deref()).and_then(|store| CpuExecutor::rank(rank_spec, store, cfg, Box::new(comm)));
+                let exec = startup::time("open", || WeightStore::open_with(&dir, cfg.lora.as_deref())).and_then(|store| CpuExecutor::rank(rank_spec, store, cfg, Box::new(comm)));
                 let mut exec = match exec {
                     Ok(e) => {
                         let _ = stx.send(Ok(e.cache_spec()));

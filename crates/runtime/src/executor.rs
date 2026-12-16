@@ -13,7 +13,7 @@ use insystem_kernels::{KernelSet, PackedWeight};
 
 use crate::blockstore::ShmStore;
 use insystem_core::OpTimes;
-use insystem_model::{compile, Activation, Buf, FfnSpec, Instr, Lin, ModelSpec, Program, Routing, Shard, WeightStore};
+use insystem_model::{compile, startup, Activation, Buf, FfnSpec, Instr, Lin, ModelSpec, Program, Routing, Shard, WeightStore};
 use crate::comm::Comm;
 use crate::sampler::sample;
 use crate::weights::{FfnW, ModelWeights};
@@ -126,7 +126,7 @@ fn ensure_len(v: &mut Vec<f32>, n: usize) {
 impl CpuExecutor {
     pub fn load(dir: &Path, cfg: ExecutorConfig) -> anyhow::Result<Self> {
         let spec = insystem_model::hf::load_spec(dir)?;
-        let store = WeightStore::open_with(dir, cfg.lora.as_deref())?;
+        let store = startup::time("open", || WeightStore::open_with(dir, cfg.lora.as_deref()))?;
         Self::from_parts(spec, store, cfg)
     }
 
@@ -145,16 +145,26 @@ impl CpuExecutor {
         let shard = comm.as_ref().map_or(Shard::WHOLE, |c| Shard { rank: c.rank(), size: c.size() });
         let spec = spec.sharded(shard.size)?;
         let kernels = KernelSet::by_names(&cfg.matmul, &cfg.attention).map_err(anyhow::Error::msg)?;
-        let weights = ModelWeights::load(&store, &spec, kernels.matmul, shard).context("loading weights")?;
         let probe_blocks = PROBE_TOKENS.div_ceil(cfg.block_size);
-        let (groups, layer_group) = kv_groups(&spec, &cfg, probe_blocks)?;
-        let mut k_cache = Vec::new();
-        let mut v_cache = Vec::new();
-        for (l, &g) in spec.layers.iter().zip(&layer_group) {
-            let n = (groups[g].num_blocks + probe_blocks) * cfg.block_size * l.attn.n_kv_heads * l.attn.head_dim;
-            k_cache.push(prefaulted(n));
-            v_cache.push(prefaulted(n));
-        }
+        // The KV cache's pages are mapped while the weights load: neither needs the other.
+        let (weights, kv) = rayon::join(
+            || startup::time("weights", || ModelWeights::load(&store, &spec, kernels.matmul, shard)),
+            || {
+                startup::time("kv_cache", || -> anyhow::Result<_> {
+                    let (groups, layer_group) = kv_groups(&spec, &cfg, probe_blocks)?;
+                    let mut k_cache = Vec::new();
+                    let mut v_cache = Vec::new();
+                    for (l, &g) in spec.layers.iter().zip(&layer_group) {
+                        let n = (groups[g].num_blocks + probe_blocks) * cfg.block_size * l.attn.n_kv_heads * l.attn.head_dim;
+                        k_cache.push(prefaulted(n));
+                        v_cache.push(prefaulted(n));
+                    }
+                    Ok((groups, layer_group, k_cache, v_cache))
+                })
+            },
+        );
+        let weights = weights.context("loading weights")?;
+        let (groups, layer_group, k_cache, v_cache) = kv?;
         let d = spec.layers[0].attn.head_dim;
         let rope = RopeTable::new(spec.rope.rotary_dim.unwrap_or(d), spec.rope.theta, cfg.max_model_len.min(spec.max_position).max(PROBE_TOKENS), spec.rope.llama3_scaling);
         let program = compile(&spec, shard.size)?;
