@@ -234,14 +234,17 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
     let source = if has_prefills && parts.method == axum::http::Method::POST { prefill(&s, &parts.headers, parts.uri.path(), &body, session.as_deref()).await } else { None };
     let mut skip = None;
     let mut overloaded = false;
+    // The drained engine the session moved off, kept if the engine it moved to refuses too.
+    let mut handoff: Option<String> = None;
     for attempt in 0..2 {
         let placed = s.0.lock().expect("router table lock").place(session.as_deref(), skip);
         let Some((e, from)) = placed else { break };
         let slot = Slot(s.clone(), e);
         let (url, drained) = {
             let t = s.0.lock().expect("router table lock");
-            (format!("{}{path}", t.engines[e].url), from.map(|f| t.engines[f].url.clone()))
+            (format!("{}{path}", t.engines[e].url), handoff.clone().or_else(|| from.map(|f| t.engines[f].url.clone())))
         };
+        handoff.clone_from(&drained);
         let mut rb = s.1.request(parts.method.clone(), &url).body(Bytes::clone(&body));
         for (k, v) in &parts.headers {
             if k != "host" && k != "content-length" && k != crate::transfer::SOURCE_HEADER {

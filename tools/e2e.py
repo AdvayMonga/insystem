@@ -371,6 +371,8 @@ def handoff(a, b, router, a_proc, log_path):
         msgs = [{"role": "user", "content": " ".join(f"{topic} step {i}: read the file, run the tests, fix the failure." for i in range(12))}]
         body = {"messages": msgs, "max_tokens": 8, "temperature": 0, "ignore_eos": True, "chat_template_kwargs": {"enable_thinking": False}}
         status, r = call(router + "/v1/chat/completions", body, headers={"x-session-id": session})
+        if status != 200:
+            return status, 0, body
         msgs = msgs + [r["choices"][0]["message"], {"role": "user", "content": "now run them again"}]
         return status, r["usage"]["prompt_tokens"], {**body, "messages": msgs}
 

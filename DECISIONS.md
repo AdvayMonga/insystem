@@ -687,5 +687,5 @@ session's context, which for agent sessions is the whole prompt again on the nex
 - Every failure (no store, the old engine gone, blocks evicted, a layout mismatch) computes the
   prompt, as before. An engine found unreachable is no longer named as a source.
 - Needs `--kv-store-gb` large enough for the cache; a smaller store keeps the most recently
-  saved blocks. The grace period is bounded by the pod's termination grace period less the
+  used blocks (saved least recent first). Without a store the engine skips the grace period. The grace period is bounded by the pod's termination grace period less the
   longest request; the chart defaults it to 30 s.

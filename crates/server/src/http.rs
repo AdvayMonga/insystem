@@ -146,7 +146,10 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let engine = engine_thread::spawn(engine, adapt, stall);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let api_key = opts.api_key.filter(|k| !k.is_empty());
-    let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?, api_key.as_deref())?;
+    let info = rt.block_on(engine.kv_info())?;
+    // Without a store there is no KV to serve peers.
+    let grace = if info.store_blocks > 0 { grace } else { 0 };
+    let transfer = Transfer::new(&args.kv_peers, &info, api_key.as_deref())?;
     let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer });
     rt.block_on(async move {
         let keyed = Router::new()
@@ -190,7 +193,11 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
                 }
                 if grace > 0 {
                     log::info("serving kv to peers before exiting", json!({"seconds": grace}));
-                    tokio::time::sleep(std::time::Duration::from_secs(grace)).await;
+                    // A second signal ends it early.
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(grace)) => {}
+                        _ = shutdown_signal() => {}
+                    }
                 }
             };
         match opts.ssl_keyfile.zip(opts.ssl_certfile) {

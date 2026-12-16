@@ -273,6 +273,8 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
     let mut log = EventLog { events: VecDeque::new(), next: 0 };
     let mut plan = Plan { version: 0, num_speculative_tokens: engine.sched.cfg.num_speculative_tokens, matmul: None, attention: None, expected: None };
     let mut planned = Instant::now();
+    // Fixed at start: a drain also saves finished requests, without becoming a prefill engine.
+    let role = if engine.sched.cfg.save_finished { KvRole::Prefill } else { KvRole::PrefillAndDecode };
     loop {
         if adapt.is_some_and(|d| planned.elapsed() >= d) {
             planned = Instant::now();
@@ -355,7 +357,7 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
                         block_size: spec.block_size,
                         groups: spec.groups,
                         store_blocks: spec.store_blocks,
-                        role: if engine.sched.cfg.save_finished { KvRole::Prefill } else { KvRole::PrefillAndDecode },
+                        role,
                         fingerprint: spec.fingerprint,
                         shared_store: engine.shared_store(),
                     });
