@@ -9,7 +9,7 @@ data:
     {{ $k }} = {{ toJson $v }}
     {{- end }}
 ---
-# Engines as a StatefulSet behind a headless service: each has a stable name the router addresses.
+# Engines as a StatefulSet behind a headless service, which lists each ready engine for the router.
 apiVersion: v1
 kind: Service
 metadata:

@@ -26,10 +26,8 @@ spec:
             - router
             - --addr=0.0.0.0:8000
             - --log-json
-            {{- $name := include "insystem.name" . }}
-            {{- range $i := until (int .Values.engine.replicas) }}
-            - --engine=http://{{ $name }}-engine-{{ $i }}.{{ $name }}-engine:8000
-            {{- end }}
+            # The headless service lists each ready engine, so engines can scale without a restart.
+            - --engines-dns={{ include "insystem.name" . }}-engine:8000
             {{- range .Values.router.args }}
             - {{ . | quote }}
             {{- end }}

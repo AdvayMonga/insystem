@@ -9,6 +9,10 @@
 //! other engines, and the request is retried once elsewhere. A request an engine refuses as
 //! overloaded (429) is retried once elsewhere without marking it down.
 //!
+//! With `--engines-dns NAME:PORT` the router re-resolves NAME every `DNS_EVERY` and serves
+//! `http://ADDR:PORT` for each address: new addresses join the pool, and an address that is no
+//! longer listed is treated as down until it is listed again.
+//!
 //! With prefill engines (`--prefill URL`), a generation request is first sent to a prefill
 //! engine as a one-token request, then to its decode engine with `x-kv-source` naming the
 //! prefill engine, from which the decode engine fetches the prompt's KV. A session keeps its
@@ -33,8 +37,12 @@ pub struct RouterArgs {
     #[arg(long, default_value = "127.0.0.1:8000")]
     pub addr: String,
     /// Engine base URLs, e.g. http://10.0.0.5:8001; repeat for each engine.
-    #[arg(long = "engine", required = true)]
+    #[arg(long = "engine", required_unless_present = "engines_dns")]
     pub engines: Vec<String>,
+    /// A DNS name and port whose addresses are engines, e.g. insystem-engine:8000 for a
+    /// headless service; re-resolved so engines can join and leave.
+    #[arg(long, value_parser = name_port)]
+    pub engines_dns: Option<String>,
     /// Sessions idle this long are forgotten (their next request is placed anew).
     #[arg(long, default_value_t = 3600)]
     pub session_ttl_s: u64,
@@ -44,13 +52,32 @@ pub struct RouterArgs {
     pub prefills: Vec<String>,
 }
 
+/// Accepts NAME:PORT.
+fn name_port(s: &str) -> Result<String, String> {
+    match s.rsplit_once(':') {
+        Some((n, p)) if !n.is_empty() && p.parse::<u16>().is_ok() => Ok(s.to_string()),
+        _ => Err("expected NAME:PORT".into()),
+    }
+}
+
 const SESSION_HEADERS: [&str; 4] = ["x-session-id", "x-correlation-id", "x-dynamo-session-id", "x-smg-routing-key"];
 const DOWN_FOR: Duration = Duration::from_secs(10);
+const DNS_EVERY: Duration = Duration::from_secs(5);
 
 struct EngineState {
     url: String,
     inflight: usize,
     down_until: Option<Instant>,
+    /// Found by `--engines-dns`, so `sync` may drop it.
+    dns: bool,
+    /// No longer listed by DNS.
+    gone: bool,
+}
+
+impl EngineState {
+    fn new(url: &str, dns: bool) -> Self {
+        EngineState { url: url.trim_end_matches('/').to_string(), inflight: 0, down_until: None, dns, gone: false }
+    }
 }
 
 struct Table {
@@ -65,7 +92,29 @@ struct Table {
 
 impl Table {
     fn up(&self, e: usize, now: Instant) -> bool {
-        self.engines[e].down_until.is_none_or(|t| now >= t)
+        !self.engines[e].gone && self.engines[e].down_until.is_none_or(|t| now >= t)
+    }
+
+    /// Makes the DNS engines `urls`; a new one reuses a gone slot no request or session uses.
+    fn sync(&mut self, urls: &[String]) {
+        for e in self.engines.iter_mut().filter(|e| e.dns) {
+            let gone = !urls.contains(&e.url);
+            if gone != e.gone {
+                crate::log::info(if gone { "engine left" } else { "engine joined" }, json!({"engine": e.url}));
+            }
+            e.gone = gone;
+        }
+        for u in urls {
+            if self.engines.iter().any(|e| &e.url == u) {
+                continue;
+            }
+            crate::log::info("engine joined", json!({"engine": u}));
+            let free = (0..self.engines.len()).find(|&i| self.engines[i].gone && self.engines[i].inflight == 0 && !self.sessions.values().any(|(e, _)| *e == i));
+            match free {
+                Some(i) => self.engines[i] = EngineState::new(u, true),
+                None => self.engines.push(EngineState::new(u, true)),
+            }
+        }
     }
 
     /// The engine for a request: its session's engine while that one is up, else the least
@@ -75,7 +124,7 @@ impl Table {
         let ttl = self.ttl;
         self.sessions.retain(|_, (_, t)| now.duration_since(*t) < ttl);
         if let Some((e, t)) = session.and_then(|s| self.sessions.get_mut(s)) {
-            if Some(*e) != skip && self.engines[*e].down_until.is_none_or(|d| now >= d) {
+            if Some(*e) != skip && !self.engines[*e].gone && self.engines[*e].down_until.is_none_or(|d| now >= d) {
                 *t = now;
                 self.engines[*e].inflight += 1;
                 return Some(*e);
@@ -179,8 +228,8 @@ impl Drop for Slot {
 
 pub fn run(a: RouterArgs) -> anyhow::Result<()> {
     let table = Table {
-        engines: a.engines.iter().map(|u| EngineState { url: u.trim_end_matches('/').to_string(), inflight: 0, down_until: None }).collect(),
-        prefills: a.prefills.iter().map(|u| EngineState { url: u.trim_end_matches('/').to_string(), inflight: 0, down_until: None }).collect(),
+        engines: a.engines.iter().map(|u| EngineState::new(u, false)).collect(),
+        prefills: a.prefills.iter().map(|u| EngineState::new(u, false)).collect(),
         sessions: HashMap::new(),
         ttl: Duration::from_secs(a.session_ttl_s),
         placed: 0,
@@ -190,6 +239,9 @@ pub fn run(a: RouterArgs) -> anyhow::Result<()> {
     let shared: Shared = Arc::new((Mutex::new(table), client));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
+        if let Some(name) = a.engines_dns.clone() {
+            tokio::spawn(discover(shared.clone(), name));
+        }
         let app = Router::new()
             .route("/health", get(|| async { "ok" }))
             .route("/router/stats", get(stats))
@@ -199,10 +251,34 @@ pub fn run(a: RouterArgs) -> anyhow::Result<()> {
             .route("/v1/responses", post(forward))
             .with_state(shared);
         let listener = tokio::net::TcpListener::bind(&a.addr).await?;
-        crate::log::info("routing", json!({"addr": a.addr, "engines": a.engines, "prefills": a.prefills}));
+        crate::log::info("routing", json!({"addr": a.addr, "engines": a.engines, "engines_dns": a.engines_dns, "prefills": a.prefills}));
         axum::serve(listener, app).with_graceful_shutdown(crate::http::shutdown_signal()).await?;
         Ok(())
     })
+}
+
+/// Syncs the DNS engines to `name`'s addresses every `DNS_EVERY`; a failed lookup keeps them.
+async fn discover(s: Shared, name: String) {
+    let mut tick = tokio::time::interval(DNS_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failing = false;
+    loop {
+        tick.tick().await;
+        match tokio::net::lookup_host(&name).await {
+            Ok(addrs) => {
+                let urls: Vec<String> = addrs.map(|a| format!("http://{a}")).collect();
+                s.0.lock().expect("router table lock").sync(&urls);
+                if std::mem::take(&mut failing) {
+                    crate::log::info("engine lookup recovered", json!({"name": name}));
+                }
+            }
+            Err(e) if !failing => {
+                failing = true;
+                crate::log::warn("engine lookup failing; keeping the engines it last gave", json!({"name": name, "error": e.to_string()}));
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 async fn stats(State(s): State<Shared>) -> Json<serde_json::Value> {
@@ -290,7 +366,7 @@ mod tests {
     use super::*;
 
     fn table(n: usize) -> Table {
-        Table { engines: (0..n).map(|i| EngineState { url: format!("e{i}"), inflight: 0, down_until: None }).collect(), prefills: vec![], sessions: HashMap::new(), ttl: Duration::from_secs(60), placed: 0, moved: 0 }
+        Table { engines: (0..n).map(|i| EngineState::new(&format!("e{i}"), false)).collect(), prefills: vec![], sessions: HashMap::new(), ttl: Duration::from_secs(60), placed: 0, moved: 0 }
     }
 
     #[test]
@@ -320,5 +396,71 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(t.moved, 1);
         assert_eq!(t.place(Some("a"), None), Some(b));
+    }
+
+    fn urls(v: &[&str]) -> Vec<String> {
+        v.iter().map(|u| u.to_string()).collect()
+    }
+
+    #[test]
+    fn dns_engines_join_leave_and_rejoin() {
+        let mut t = table(1);
+        t.sync(&urls(&["d1", "d2"]));
+        assert_eq!(t.engines.len(), 3);
+        let a = t.place(Some("a"), None).unwrap();
+        let b = t.place(Some("b"), None).unwrap();
+        let c = t.place(Some("c"), None).unwrap();
+        assert_eq!([a, b, c].iter().collect::<std::collections::HashSet<_>>().len(), 3, "new engines take new sessions");
+        let d1 = t.engines.iter().position(|e| e.url == "d1").unwrap();
+        let on_d1 = ["a", "b", "c"].into_iter().find(|s| t.sessions[*s].0 == d1).unwrap();
+        // d1 leaves: its session moves, and nothing new lands on it.
+        t.sync(&urls(&["d2"]));
+        assert!(t.engines[d1].gone);
+        assert_ne!(t.place(Some(on_d1), None), Some(d1));
+        for s in ["x", "y", "z"] {
+            assert_ne!(t.place(Some(s), None), Some(d1));
+        }
+        // d1 comes back in the same slot and takes sessions again.
+        t.sync(&urls(&["d1", "d2"]));
+        assert!(!t.engines[d1].gone);
+        assert_eq!(t.engines.len(), 3);
+        for e in &mut t.engines {
+            e.inflight = 0;
+        }
+        assert_eq!(t.place(Some("w"), None), Some(d1));
+    }
+
+    #[test]
+    fn engines_dns_needs_a_port() {
+        assert!(name_port("insystem-engine:8000").is_ok());
+        assert!(name_port("insystem-engine").is_err());
+        assert!(name_port(":8000").is_err());
+    }
+
+    #[test]
+    fn dns_leaves_static_engines_alone() {
+        let mut t = table(1);
+        t.sync(&urls(&["e0", "d1"]));
+        assert_eq!(t.engines.len(), 2);
+        t.sync(&[]);
+        assert!(!t.engines[0].gone && t.engines[1].gone);
+    }
+
+    #[test]
+    fn a_new_engine_reuses_an_unused_gone_slot() {
+        let mut t = table(0);
+        t.sync(&urls(&["d1"]));
+        assert_eq!(t.place(Some("a"), None), Some(0));
+        // d1 has a request in flight, so d2 gets a new slot.
+        t.sync(&urls(&["d2"]));
+        assert_eq!(t.engines.len(), 2);
+        // Session a still names d1, so d3 takes unused d2's slot, not d1's.
+        t.engines[0].inflight = 0;
+        t.sync(&urls(&["d3"]));
+        assert_eq!((t.engines.len(), t.engines[0].url.as_str(), t.engines[1].url.as_str()), (2, "d1", "d3"));
+        // Once a has moved, d1's slot is free.
+        assert_eq!(t.place(Some("a"), None), Some(1));
+        t.sync(&urls(&["d4"]));
+        assert_eq!((t.engines.len(), t.engines[0].url.as_str()), (2, "d4"));
     }
 }
