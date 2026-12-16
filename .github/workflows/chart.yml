@@ -27,3 +27,6 @@ jobs:
       - run: helm lint deploy/helm/insystem --set model.pvc=models
       - run: helm template t deploy/helm/insystem --set model.pvc=models --set engine.replicas=2 --set engine.config.kv-cache-gb=80 --set engine.config.max-num-seqs=64
       - run: helm template t deploy/helm/insystem --set model.hostPath=/models --set device=cpu --set router.enabled=false
+      - run: helm lint deploy/helm/insystem --set model.pvc=models --set autoscaling.enabled=true --set router.dnsDiscovery=true
+      - run: helm template t deploy/helm/insystem --set model.pvc=models --set autoscaling.enabled=true --set router.dnsDiscovery=true | grep -q ScaledObject
+      - run: "! helm template t deploy/helm/insystem --set model.pvc=models --set autoscaling.enabled=true"
