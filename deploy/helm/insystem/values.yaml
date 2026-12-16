@@ -31,9 +31,6 @@ engine:
 # One router holds the session table in memory, so it runs as a single replica.
 router:
   enabled: true
-  # Find engines from the headless service's DNS instead of one --engine flag per replica.
-  # Autoscaling requires it.
-  dnsDiscovery: false
   args: []
   resources: {}
 
@@ -42,8 +39,7 @@ service:
   port: 8000
 
 # Scale the engines with KEDA (installed separately) on the requests they hold (running or
-# queued), summed over all engines. Needs router.dnsDiscovery, as the replica count is not
-# known here. Turning it on for a running release resets the engines to 1 until KEDA scales.
+# queued), summed over all engines. Needs the router, which follows the engines through DNS. Turning it on for a running release resets the engines to 1 until KEDA scales.
 autoscaling:
   enabled: false
   minReplicas: 1

@@ -1,7 +1,7 @@
 {{- with .Values.autoscaling }}
 {{- if .enabled }}
-{{- if not (and $.Values.router.enabled $.Values.router.dnsDiscovery) }}
-{{- fail "autoscaling needs router.enabled and router.dnsDiscovery: the router must follow engines through DNS" }}
+{{- if not $.Values.router.enabled }}
+{{- fail "autoscaling needs router.enabled: the router follows engines through DNS as they scale" }}
 {{- end }}
 {{- if lt (int .minReplicas) 1 }}
 {{- fail "autoscaling.minReplicas must be at least 1: with no engine there is no load to scale up on" }}

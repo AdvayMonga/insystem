@@ -70,7 +70,7 @@ The chart can scale engines with [KEDA](https://keda.sh) (install it separately)
 
 ```bash
 helm install my deploy/helm/insystem --set model.pvc=models \
-  --set autoscaling.enabled=true --set router.dnsDiscovery=true \
+  --set autoscaling.enabled=true \
   --set autoscaling.prometheus.serverAddress=http://prometheus-server.monitoring.svc:80
 ```
 
@@ -82,8 +82,8 @@ helm install my deploy/helm/insystem --set model.pvc=models \
   labels, set `autoscaling.prometheus.query`.
 - Turning autoscaling on for a running release drops the engines to 1 (Helm removes the
   StatefulSet's `replicas`) until KEDA scales them back up.
-- The router must find engines from the headless service's DNS (`router.dnsDiscovery`), since
-  the replica count changes after install; the chart refuses autoscaling without it.
+- The router finds engines from the headless service's DNS, so it follows the replica count;
+  the chart refuses autoscaling with `router.enabled=false`.
 - A removed engine drains first (D43): it answers `/ready` with 503, leaves the service, and
   finishes what it holds within `engine.terminationGracePeriodSeconds` (120). Requests longer
   than that are cut: raise it, or cap requests with `engine.config.request-timeout-s`.
