@@ -275,7 +275,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
     }
     let mut choice = Choice::new(0, id, Some(Parser::new(format, &text, codec.harmony_tokens())), vec![], false);
     let rid = format!("resp_{id}");
-    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::router::session_of(&headers), n_prompt);
+    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::trace::id(&headers), crate::router::session_of(&headers), n_prompt);
     let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let base = json!({"id": rid, "object": "response", "created_at": created, "model": app.model, "output": [], "status": "in_progress",
