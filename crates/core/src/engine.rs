@@ -114,6 +114,12 @@ impl<E: Executor> Engine<E> {
         Ok(take_prefix(&entries, |h, g| store.locate(h, g)))
     }
 
+    /// Saves the cache's blocks, and from now on finished requests', to the store (a drain).
+    pub fn save_cached(&mut self) -> anyhow::Result<()> {
+        self.sched.save_cached();
+        self.flush_store()
+    }
+
     /// The store, described for a process on this machine to map.
     pub fn shared_store(&self) -> Option<SharedStore> {
         self.exec.store().and_then(|s| s.describe())

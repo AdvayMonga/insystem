@@ -1,7 +1,9 @@
 //! KV transfer between engines. A prefill engine (`--role prefill`) keeps each finished
-//! request's blocks in its store; a decode engine sent a request with `x-kv-source: URL` (a peer
-//! it lists with `--kv-peer`) first fetches the prompt's blocks it lacks from there into its own
-//! store, so the request is admitted as a store hit. Two transports:
+//! request's blocks in its store, as a draining engine does; an engine sent a request with
+//! `x-kv-source: URL` (a peer it lists with `--kv-peer`) first fetches the prompt's blocks it
+//! lacks from there into its own store, so the request is admitted as a store hit. A `--kv-peer`
+//! whose host starts `*.` stands for any one host label there, e.g. `http://*.engines:8000` for
+//! every pod of a headless service. Two transports:
 //!
 //! - store to store, when the peer is on this machine and its store is the same kind of memory
 //!   as this engine's (`/kv/info` `shared_store`): this engine locates the entries
@@ -55,6 +57,14 @@ pub fn decode(mut bytes: &[u8]) -> Result<Vec<ExportedBlock>, String> {
         bytes = &bytes[24 + 2 * n..];
     }
     Ok(out)
+}
+
+/// Whether `source` is the peer `pattern`, where a leading `*.` in its host is one host label.
+fn peer_matches(pattern: &str, source: &str) -> bool {
+    let Some((scheme, rest)) = pattern.split_once("://*.") else { return pattern == source };
+    source.strip_prefix(scheme).and_then(|s| s.strip_prefix("://")).and_then(|s| s.split_once('.')).is_some_and(|(label, tail)| {
+        !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && tail == rest
+    })
 }
 
 #[derive(Deserialize)]
@@ -128,7 +138,7 @@ impl Transfer {
     /// `x-kv-source`, into the block store. Any failure leaves the prompt to be computed here.
     pub async fn fetch_prefix(&self, engine: &EngineHandle, headers: &HeaderMap, prompt: &[u32], salt: Option<&str>) {
         let Some(source) = headers.get(SOURCE_HEADER).and_then(|v| v.to_str().ok()).map(|s| s.trim_end_matches('/')) else { return };
-        if !self.allowed.iter().any(|p| p == source) {
+        if !self.allowed.iter().any(|p| peer_matches(p, source)) {
             crate::log::warn("kv source is not a --kv-peer; computing the prompt", json!({"source": source}));
             return;
         }
@@ -249,5 +259,17 @@ mod tests {
         ];
         assert_eq!(decode(&encode(&blocks)).unwrap(), blocks);
         assert!(decode(&encode(&blocks)[..29]).is_err());
+    }
+
+    #[test]
+    fn peers_match_exactly_or_by_one_label() {
+        assert!(peer_matches("http://10.0.0.5:8001", "http://10.0.0.5:8001"));
+        assert!(!peer_matches("http://10.0.0.5:8001", "http://10.0.0.5:8002"));
+        let p = "http://*.r-insystem-engine:8000";
+        assert!(peer_matches(p, "http://r-insystem-engine-3.r-insystem-engine:8000"));
+        for bad in ["http://.r-insystem-engine:8000", "http://a.b.r-insystem-engine:8000", "https://a.r-insystem-engine:8000", "http://a.r-insystem-engine:8000/x",
+                    "http://evil.com@a.r-insystem-engine:8000", "http://r-insystem-engine:8000", "http://a.r-insystem-engine:80000"] {
+            assert!(!peer_matches(p, bad), "{bad}");
+        }
     }
 }

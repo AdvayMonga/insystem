@@ -195,6 +195,11 @@ impl BlockPool {
         std::mem::take(&mut self.evicted)
     }
 
+    /// Every block holding a cached prefix, whether in use or free.
+    pub fn cached_blocks(&self) -> Vec<Evicted> {
+        self.cached.iter().map(|(h, &b)| Evicted { hash: *h, parent: self.blocks[b as usize].parent, block: b }).collect()
+    }
+
     /// Drops every cached hash (the blocks themselves stay where they are).
     pub fn reset_prefix_cache(&mut self) {
         for (_, b) in self.cached.drain() {

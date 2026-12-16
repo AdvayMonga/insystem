@@ -10,6 +10,7 @@ data:
     {{- end }}
 ---
 # Engines as a StatefulSet behind a headless service: each has a stable name the router addresses.
+# A draining engine keeps its name (not ready, still published) so peers can fetch its KV.
 apiVersion: v1
 kind: Service
 metadata:
@@ -17,6 +18,7 @@ metadata:
   labels: {{- include "insystem.labels" . | nindent 4 }}
 spec:
   clusterIP: None
+  publishNotReadyAddresses: true
   selector:
     {{- include "insystem.labels" . | nindent 4 }}
     app.kubernetes.io/component: engine
@@ -59,6 +61,9 @@ spec:
             - --addr=0.0.0.0:8000
             - --log-json
             - --model=/model
+            # Sessions moved off a draining engine resume from its KV (D63); needs kv-store-gb.
+            - --kv-peer=http://*.{{ include "insystem.name" . }}-engine:8000
+            - --drain-grace-s={{ .Values.engine.drainGraceSeconds }}
             {{- if eq .Values.device "cuda" }}
             - --device=cuda
             - --kernels=/opt/insystem/kernels

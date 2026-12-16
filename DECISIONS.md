@@ -670,3 +670,22 @@ another engine. So the compatibility is in the binary, not in a wrapper script:
   cache path (`/root/.cache/huggingface`). The `cuda` image keeps its unprivileged user.
 What does not carry over is stated, not hidden: one GPU, the model families of D39, no vision
 input, no LoRA.
+
+**D63. A draining engine hands its sessions' KV to the engines they move to, over the
+disaggregation path** (extends D43 and D53). Scale-down used to throw away every moved
+session's context, which for agent sessions is the whole prompt again on the next turn. Now:
+- On SIGTERM the engine saves every block its cache holds to its store, and from then on each
+  finished request's blocks (as a prefill engine does), before it answers the first 503. It then
+  drains as before, and keeps serving `/kv/*` for `--drain-grace-s` after its last request.
+- The router marks an engine that answered 503 as draining; the first request of a session it
+  moves off that engine carries `x-kv-source` naming it (a prefill engine's KV wins, holding the
+  whole prompt). The new engine fetches the prefix as in D53 and admits it as a store hit.
+- Trust: an engine fetches only from its `--kv-peer`s, so the router's engines list each other.
+  A `--kv-peer` whose host starts `*.` stands for one host label, so the chart lists the
+  headless service once (`http://*.NAME-engine:8000`) and engines added by autoscaling are
+  covered. The service publishes not-ready pods, so a draining engine keeps its name.
+- Every failure (no store, the old engine gone, blocks evicted, a layout mismatch) computes the
+  prompt, as before. An engine found unreachable is no longer named as a source.
+- Needs `--kv-store-gb` large enough for the cache; a smaller store keeps the most recently
+  saved blocks. The grace period is bounded by the pod's termination grace period less the
+  longest request; the chart defaults it to 30 s.

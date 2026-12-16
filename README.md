@@ -6,6 +6,7 @@ An LLM inference engine, written from scratch in Rust.
 - **KV cache for mixed layer kinds:** full-attention and sliding-window layers get their own block pools; prefix caching keys every pool by one stable 128-bit block hash (`crates/kvkey`) that routers and stores can compute too.
 - **Block store tier:** `--kv-store-gb` keeps blocks the cache evicts and loads them back on later prefix hits.
 - **Prefill/decode disaggregation:** `serve --role prefill` engines compute prompts; decode engines fetch their KV (`--kv-peer`), copying a same-machine peer's store into their own (CUDA IPC or shared memory) and others' as bytes; `router --prefill URL` runs each request through both, falling back to plain serving when a prefill fails.
+- **Scale-down keeps sessions' context:** a draining engine saves its cache to its store and serves it for `--drain-grace-s`; the router sends each moved session's next turn to another engine naming the old one, which it fetches the session's KV from (D63).
 - **Session router:** `insystem router --engine URL ...` keeps each agent session on the engine it started on (by `X-Session-ID` / `X-Correlation-ID`), spreads new sessions, and moves sessions off an engine that stops answering.
 - **Router interface on each engine:** `GET /kv/events` (vLLM-shaped prefix events), `GET /kv/info` (hash root, block size), `/stats` (load).
 - **Trace replay:** `insystem replay` runs AgentX traces through the real scheduler and KV cache on simulated GPUs, one or many behind a simulated router.

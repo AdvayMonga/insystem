@@ -6,8 +6,10 @@
 //! `X-Dynamo-Session-ID` or `X-SMG-Routing-Key`, the first present). Requests without one go
 //! to the least-loaded engine. Responses, streamed or not, pass through unchanged. An engine
 //! that cannot be reached or is draining (503) is skipped for `DOWN_FOR`; its sessions move to
-//! other engines, and the request is retried once elsewhere. A request an engine refuses as
-//! overloaded (429) is retried once elsewhere without marking it down.
+//! other engines, and the request is retried once elsewhere. A session moved off a draining
+//! engine is sent with `x-kv-source` naming it, so its new engine (which lists the others as
+//! `--kv-peer`) fetches the session's KV from the old one instead of computing it. A request an
+//! engine refuses as overloaded (429) is retried once elsewhere without marking it down.
 //!
 //! With prefill engines (`--prefill URL`), a generation request is first sent to a prefill
 //! engine as a one-token request, then to its decode engine with `x-kv-source` naming the
@@ -51,6 +53,8 @@ struct EngineState {
     url: String,
     inflight: usize,
     down_until: Option<Instant>,
+    /// Answered 503 and has not since been found gone: it may still serve its KV.
+    draining: bool,
 }
 
 struct Table {
@@ -69,8 +73,9 @@ impl Table {
     }
 
     /// The engine for a request: its session's engine while that one is up, else the least
-    /// loaded engine that is up and not in `skip`.
-    fn place(&mut self, session: Option<&str>, skip: Option<usize>) -> Option<usize> {
+    /// loaded engine that is up and not in `skip`. With it, the draining engine the session
+    /// just moved off, if any.
+    fn place(&mut self, session: Option<&str>, skip: Option<usize>) -> Option<(usize, Option<usize>)> {
         let now = Instant::now();
         let ttl = self.ttl;
         self.sessions.retain(|_, (_, t)| now.duration_since(*t) < ttl);
@@ -78,7 +83,7 @@ impl Table {
             if Some(*e) != skip && self.engines[*e].down_until.is_none_or(|d| now >= d) {
                 *t = now;
                 self.engines[*e].inflight += 1;
-                return Some(*e);
+                return Some((*e, None));
             }
         }
         // Fewest requests in flight, then fewest sessions, so sessions spread when idle too.
@@ -87,14 +92,13 @@ impl Table {
             held[*e] += 1;
         }
         let e = (0..self.engines.len()).filter(|&e| Some(e) != skip && self.up(e, now)).min_by_key(|&e| (self.engines[e].inflight, held[e]))?;
-        if let Some(s) = session {
-            if self.sessions.insert(s.to_string(), (e, now)).is_some() {
-                self.moved += 1;
-            }
+        let from = session.and_then(|s| self.sessions.insert(s.to_string(), (e, now))).map(|(f, _)| f);
+        if from.is_some() {
+            self.moved += 1;
         }
         self.placed += 1;
         self.engines[e].inflight += 1;
-        Some(e)
+        Some((e, from.filter(|&f| self.engines[f].draining)))
     }
 
     /// The prefill engine for a request: the session's own (by hash) while it is up, else the
@@ -179,8 +183,8 @@ impl Drop for Slot {
 
 pub fn run(a: RouterArgs) -> anyhow::Result<()> {
     let table = Table {
-        engines: a.engines.iter().map(|u| EngineState { url: u.trim_end_matches('/').to_string(), inflight: 0, down_until: None }).collect(),
-        prefills: a.prefills.iter().map(|u| EngineState { url: u.trim_end_matches('/').to_string(), inflight: 0, down_until: None }).collect(),
+        engines: a.engines.iter().map(|u| EngineState { url: u.trim_end_matches('/').to_string(), inflight: 0, down_until: None, draining: false }).collect(),
+        prefills: a.prefills.iter().map(|u| EngineState { url: u.trim_end_matches('/').to_string(), inflight: 0, down_until: None, draining: false }).collect(),
         sessions: HashMap::new(),
         ttl: Duration::from_secs(a.session_ttl_s),
         placed: 0,
@@ -232,23 +236,30 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
     let mut overloaded = false;
     for attempt in 0..2 {
         let placed = s.0.lock().expect("router table lock").place(session.as_deref(), skip);
-        let Some(e) = placed else { break };
+        let Some((e, from)) = placed else { break };
         let slot = Slot(s.clone(), e);
-        let url = format!("{}{path}", s.0.lock().expect("router table lock").engines[e].url);
+        let (url, drained) = {
+            let t = s.0.lock().expect("router table lock");
+            (format!("{}{path}", t.engines[e].url), from.map(|f| t.engines[f].url.clone()))
+        };
         let mut rb = s.1.request(parts.method.clone(), &url).body(Bytes::clone(&body));
         for (k, v) in &parts.headers {
             if k != "host" && k != "content-length" && k != crate::transfer::SOURCE_HEADER {
                 rb = rb.header(k, v);
             }
         }
-        if let Some(src) = &source {
+        // A prefill engine holds the whole prompt; else a drained engine the session's past turns.
+        if let Some(src) = source.as_ref().or(drained.as_ref()) {
             rb = rb.header(crate::transfer::SOURCE_HEADER, src.as_str());
         }
         match rb.send().await {
             // A draining or overloaded engine answers 503: try another.
             Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
                 crate::log::warn("engine unavailable", json!({"engine": url}));
-                s.0.lock().expect("router table lock").engines[e].down_until = Some(Instant::now() + DOWN_FOR);
+                let mut t = s.0.lock().expect("router table lock");
+                t.engines[e].down_until = Some(Instant::now() + DOWN_FOR);
+                t.engines[e].draining = true;
+                drop(t);
                 skip = Some(e);
             }
             // A full engine is not down: try another, else pass its answer on.
@@ -257,6 +268,7 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                 skip = Some(e);
             }
             Ok(resp) => {
+                s.0.lock().expect("router table lock").engines[e].draining = false;
                 let mut out = Response::builder().status(resp.status().as_u16());
                 for (k, v) in resp.headers() {
                     if k != "content-length" && k != "transfer-encoding" {
@@ -274,6 +286,7 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                 crate::log::warn("engine unreachable", json!({"engine": url, "error": err.to_string()}));
                 let mut t = s.0.lock().expect("router table lock");
                 t.engines[e].down_until = Some(Instant::now() + DOWN_FOR);
+                t.engines[e].draining = false;
                 drop(t);
                 skip = Some(e);
             }
@@ -290,35 +303,51 @@ mod tests {
     use super::*;
 
     fn table(n: usize) -> Table {
-        Table { engines: (0..n).map(|i| EngineState { url: format!("e{i}"), inflight: 0, down_until: None }).collect(), prefills: vec![], sessions: HashMap::new(), ttl: Duration::from_secs(60), placed: 0, moved: 0 }
+        Table { engines: (0..n).map(|i| EngineState { url: format!("e{i}"), inflight: 0, down_until: None, draining: false }).collect(), prefills: vec![], sessions: HashMap::new(), ttl: Duration::from_secs(60), placed: 0, moved: 0 }
     }
 
     #[test]
     fn sessions_stick_and_new_ones_spread() {
         let mut t = table(3);
-        let a = t.place(Some("a"), None).unwrap();
-        let b = t.place(Some("b"), None).unwrap();
+        let a = t.place(Some("a"), None).unwrap().0;
+        let b = t.place(Some("b"), None).unwrap().0;
         assert_ne!(a, b);
-        assert_eq!(t.place(Some("a"), None), Some(a));
+        assert_eq!(t.place(Some("a"), None), Some((a, None)));
         assert_eq!(t.engines[a].inflight, 2);
     }
 
     #[test]
     fn idle_engines_share_new_sessions() {
         let mut t = table(2);
-        let a = t.place(Some("a"), None).unwrap();
+        let a = t.place(Some("a"), None).unwrap().0;
         t.engines[a].inflight = 0;
-        assert_ne!(t.place(Some("b"), None).unwrap(), a);
+        assert_ne!(t.place(Some("b"), None).unwrap().0, a);
     }
 
     #[test]
     fn a_down_engine_loses_its_sessions() {
         let mut t = table(2);
-        let a = t.place(Some("a"), None).unwrap();
+        let a = t.place(Some("a"), None).unwrap().0;
         t.engines[a].down_until = Some(Instant::now() + DOWN_FOR);
-        let b = t.place(Some("a"), None).unwrap();
+        let (b, from) = t.place(Some("a"), None).unwrap();
         assert_ne!(a, b);
+        assert_eq!(from, None, "an unreachable engine serves no KV");
         assert_eq!(t.moved, 1);
-        assert_eq!(t.place(Some("a"), None), Some(b));
+        assert_eq!(t.place(Some("a"), None), Some((b, None)));
+    }
+
+    #[test]
+    fn sessions_moved_off_a_draining_engine_name_it() {
+        let mut t = table(3);
+        let a = t.place(Some("a"), None).unwrap().0;
+        let c = t.place(Some("c"), None).unwrap().0;
+        assert_ne!(a, c);
+        t.engines[a].down_until = Some(Instant::now() + DOWN_FOR);
+        t.engines[a].draining = true;
+        let (b, from) = t.place(Some("a"), Some(a)).unwrap();
+        assert_ne!(b, a);
+        assert_eq!(from, Some(a));
+        assert_eq!(t.place(Some("a"), None), Some((b, None)), "only the first request after the move");
+        assert_eq!(t.place(Some("new"), None).unwrap().1, None, "a new session has no past KV");
     }
 }

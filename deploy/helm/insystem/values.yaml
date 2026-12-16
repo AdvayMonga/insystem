@@ -19,6 +19,9 @@ engine:
   #   kv-store-gb: 200
   #   max-num-seqs: 64
   config: {}
+  # Seconds a draining engine keeps serving its KV to the engines its sessions move to (needs
+  # `kv-store-gb`); below terminationGracePeriodSeconds less the longest request.
+  drainGraceSeconds: 30
   # Extra engine flags; they override `config`.
   args: []
   resources: {}

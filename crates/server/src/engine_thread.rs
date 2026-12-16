@@ -126,6 +126,11 @@ impl EngineHandle {
         self.ask(|reply| Cmd::Import { blocks, reply }).await
     }
 
+    /// Saves the cache's blocks, and from now on finished requests', to the store for peers.
+    pub async fn save_cached(&self) -> Result<anyhow::Result<()>, Stopped> {
+        self.ask(Cmd::SaveCached).await
+    }
+
     /// Copies a same-machine peer's entries into the store, unindexed until `commit`.
     pub async fn copy_from(&self, peer: SharedStore, entries: Vec<Located>) -> Result<anyhow::Result<()>, Stopped> {
         self.ask(|reply| Cmd::CopyFrom { peer, entries, reply }).await
@@ -150,6 +155,7 @@ enum Cmd {
     Export { hashes: Vec<BlockHash>, reply: oneshot::Sender<anyhow::Result<Vec<ExportedBlock>>> },
     Locate { hashes: Vec<BlockHash>, reply: oneshot::Sender<anyhow::Result<Vec<Located>>> },
     Import { blocks: Vec<ExportedBlock>, reply: oneshot::Sender<anyhow::Result<()>> },
+    SaveCached(oneshot::Sender<anyhow::Result<()>>),
     CopyFrom { peer: SharedStore, entries: Vec<Located>, reply: oneshot::Sender<anyhow::Result<()>> },
     Commit { entries: Vec<(BlockHash, u32)>, keep: usize, reply: oneshot::Sender<()> },
 }
@@ -316,6 +322,9 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
                 }
                 Cmd::Import { blocks, reply } => {
                     let _ = reply.send(engine.import(&blocks));
+                }
+                Cmd::SaveCached(reply) => {
+                    let _ = reply.send(engine.save_cached());
                 }
                 Cmd::CopyFrom { peer, entries, reply } => {
                     let _ = reply.send(engine.copy_from(&peer, &entries));
