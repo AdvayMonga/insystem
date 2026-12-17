@@ -18,6 +18,7 @@
 
 mod forward;
 mod plan;
+mod probe;
 mod staging;
 mod store;
 
@@ -26,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
+use insystem_core::attnstats::AttnStats;
 use insystem_core::kvcache::{plan_groups, KvBudget};
 use insystem_core::{BlockCopy, BlockStore, CacheSpec, Executor, GroupSpec, KvKind, OpTimes, Rows, StepDelta, StepResult};
 use insystem_gpu::cudarc::driver::{CudaContext, CudaSlice, CudaStream};
@@ -36,6 +38,7 @@ use insystem_model::{startup, ModelSpec, WeightStore};
 use forward::StepIo;
 use plan::{Marks, Plan};
 use plan::Source;
+use probe::Probe;
 pub use plan::{BASE_MODEL_ID, GIT_SHA, MODEL_ID};
 use staging::{Queued, Slot, SLOTS};
 use store::DeviceStore;
@@ -101,6 +104,9 @@ pub struct CudaExecutor {
     /// Steps timed so far.
     steps_timed: u64,
     marks: Marks,
+    /// Where attention went, from periodic probes.
+    pub attention: AttnStats,
+    probe: Probe,
 }
 
 impl CudaExecutor {
@@ -216,6 +222,7 @@ impl CudaExecutor {
         let rows = Rows::new(cfg.block_size, groups.len());
         let cuda_graphs = cfg.cuda_graphs;
         let times = (cfg.profile || cfg.base_kernels.is_some()).then(OpTimes::default);
+        let probe = Probe::new(&ctx, &stream, spec.layers.len(), max_blocks_per_seq)?;
         let mut x = Self {
             spec,
             stream,
@@ -243,6 +250,8 @@ impl CudaExecutor {
             times,
             steps_timed: 0,
             marks: Marks::default(),
+            attention: AttnStats::default(),
+            probe,
         };
         if cuda_graphs {
             startup::time("cuda_graphs", || x.capture_graphs()).context("capturing decode graphs")?;

@@ -220,6 +220,10 @@ fn attention(out: &mut String, stats: &Value) {
     for kind in kinds {
         let _ = writeln!(out, "insystem_attention_first_block_mass_total{{kind=\"{kind}\"}} {}", get(kind, "first_block_mass"));
     }
+    let _ = writeln!(out, "# HELP insystem_attention_sink_logit_mass_total Probed attention mass on learned sink logits, outside every block.\n# TYPE insystem_attention_sink_logit_mass_total counter");
+    for kind in kinds {
+        let _ = writeln!(out, "insystem_attention_sink_logit_mass_total{{kind=\"{kind}\"}} {}", get(kind, "sink_logit_mass"));
+    }
     let name = "insystem_attention_cover_ratio";
     let _ = writeln!(out, "# HELP {name} Share of a probe's attended blocks that holds `mass` of its attention.\n# TYPE {name} histogram");
     for kind in kinds {
@@ -494,7 +498,7 @@ mod tests {
     #[test]
     fn attention_renders_by_kind_distance_and_cover() {
         let stats = json!({"attention": {
-            "full": {"probes": 2, "mass_by_distance": [0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.25], "first_block_mass": 0.75,
+            "full": {"probes": 2, "mass_by_distance": [0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.25], "first_block_mass": 0.75, "sink_logit_mass": 0.25,
                      "cover": [{"counts": [0, 1, 1], "sum": 0.03}, {"counts": [], "sum": 0.0}, {"counts": [], "sum": 0.0}]},
             "window": {"probes": 0, "mass_by_distance": [], "first_block_mass": 0.0, "cover": [{"counts": [], "sum": 0.0}, {"counts": [], "sum": 0.0}, {"counts": [], "sum": 0.0}]},
         }});
@@ -506,6 +510,7 @@ mod tests {
             "insystem_attention_mass_within_distance_total{kind=\"full\",le=\"262144\"} 1.75",
             "insystem_attention_mass_within_distance_total{kind=\"full\",le=\"+Inf\"} 2",
             "insystem_attention_first_block_mass_total{kind=\"full\"} 0.75",
+            "insystem_attention_sink_logit_mass_total{kind=\"full\"} 0.25",
             "insystem_attention_cover_ratio_bucket{kind=\"full\",mass=\"0.5\",le=\"0.02\"} 1",
             "insystem_attention_cover_ratio_count{kind=\"full\",mass=\"0.5\"} 2",
             "insystem_attention_cover_ratio_count{kind=\"window\",mass=\"0.99\"} 0",

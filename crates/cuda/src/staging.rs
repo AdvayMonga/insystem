@@ -33,6 +33,8 @@ pub(crate) struct Queued {
     pub(crate) top: Vec<Vec<(u32, f32)>>,
     pub(crate) failed_loads: Vec<u64>,
     pub(crate) timing: Option<Timing>,
+    /// The probed token's position, when the step was probed.
+    pub(crate) probe: Option<usize>,
 }
 
 /// GPU events of a timed step.
@@ -206,7 +208,10 @@ impl CudaExecutor {
         self.next_slot = (k + 1) % SLOTS;
         let n = plan.num_tokens();
         let decode = n > 0 && plan.seqs.iter().all(|q| q.q_len == 1 && q.n_sample == 1);
-        let graph = if decode { self.plan.graphs.iter().position(|(b, _)| *b >= n) } else { None };
+        // Probed steps run eagerly and untimed, and never under a base plan.
+        let has_kernel = self.base.is_none() && self.plan.pkg.get("attention_block_mass").is_ok();
+        let probe = if n > 0 { self.probe.due(&plan, has_kernel) } else { None };
+        let graph = if decode && probe.is_none() { self.plan.graphs.iter().position(|(b, _)| *b >= n) } else { None };
         let (t_run, ns_run) = match graph {
             Some(i) => (self.plan.graphs[i].0, self.plan.graphs[i].0),
             None => (n, plan.num_sampled()),
@@ -218,6 +223,15 @@ impl CudaExecutor {
             let phase = if decode { "decode" } else { "mixed" };
             let event = |x: &Self| x.stream.record_event(Some(TIMED));
             timing = match (&self.base, graph) {
+                _ if probe.is_some() => {
+                    let st = std::sync::Arc::clone(&self.stream);
+                    self.probe.start(&st, probe.map_or(0, |p| p.0))?;
+                    let ran = self.forward(false, t_run, ns_run);
+                    self.probe.row = None;
+                    ran?;
+                    self.probe.queued(&st)?;
+                    None
+                }
                 (Some(base), Some(i)) => {
                     let (a, b) = (&base.graphs[i].1 .0, &self.plan.graphs[i].1 .0);
                     let e0 = event(self)?;
@@ -296,7 +310,7 @@ impl CudaExecutor {
             }
             self.slots[k].done = Some(self.stream.record_event(None)?);
         }
-        self.queued.push_back(Queued { plan, slot: k, top, failed_loads, timing });
+        self.queued.push_back(Queued { plan, slot: k, top, failed_loads, timing, probe: probe.map(|p| p.1) });
         Ok(())
     }
 
@@ -313,6 +327,12 @@ impl CudaExecutor {
             for i in 0..ns {
                 sampled.push(Sampled { token: sl.tokens.view()[i] as u32, logprob: sl.logprobs.view()[i], top: q.top.get(i).cloned().unwrap_or_default() });
             }
+        }
+        if let Some(pos) = q.probe {
+            if let Some(e) = &self.slots[q.slot].done {
+                e.synchronize()?;
+            }
+            self.probe.finish(&mut self.attention, &self.spec, pos, self.cfg.block_size);
         }
         if let (Some(t), Some(times)) = (&q.timing, self.times.as_mut()) {
             match t {

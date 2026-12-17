@@ -317,7 +317,7 @@ impl CpuExecutor {
                     let t0 = Instant::now();
                     let (first, mass) = insystem_kernels::attention::block_mass(&args, si);
                     let pos = args.seqs[si].ctx_len - 1;
-                    self.attention.record(a.sliding_window.is_some(), first, &mass, pos, self.cfg.block_size);
+                    self.attention.record(a.sliding_window.is_some(), first, &mass, 0.0, pos, self.cfg.block_size);
                     self.probe_time += t0.elapsed();
                 }
             }
