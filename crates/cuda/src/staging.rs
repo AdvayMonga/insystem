@@ -208,10 +208,11 @@ impl CudaExecutor {
         self.next_slot = (k + 1) % SLOTS;
         let n = plan.num_tokens();
         let decode = n > 0 && plan.seqs.iter().all(|q| q.q_len == 1 && q.n_sample == 1);
-        // Probed steps run eagerly and untimed, and never under a base plan.
+        let graph = if decode { self.plan.graphs.iter().position(|(b, _)| *b >= n) } else { None };
+        // Probed steps run eagerly (at the graph's padded size, so the same kernels run) and
+        // untimed, and never under a base plan.
         let has_kernel = self.base.is_none() && self.plan.pkg.get("attention_block_mass").is_ok();
         let probe = if n > 0 { self.probe.due(&plan, has_kernel) } else { None };
-        let graph = if decode && probe.is_none() { self.plan.graphs.iter().position(|(b, _)| *b >= n) } else { None };
         let (t_run, ns_run) = match graph {
             Some(i) => (self.plan.graphs[i].0, self.plan.graphs[i].0),
             None => (n, plan.num_sampled()),

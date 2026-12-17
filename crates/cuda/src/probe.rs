@@ -34,7 +34,8 @@ impl Probe {
     /// The row and position this step probes, if it is due one: a sequence's last token, the
     /// sequence taken in turn.
     pub(crate) fn due(&mut self, plan: &BatchPlan, has_kernel: bool) -> Option<(i32, usize)> {
-        if plan.seqs.is_empty() || !has_kernel {
+        let seqs: Vec<_> = plan.seqs.iter().filter(|q| q.q_len > 0).collect();
+        if seqs.is_empty() || !has_kernel {
             return None;
         }
         let n = self.steps;
@@ -42,7 +43,7 @@ impl Probe {
         if self.pending || !n.is_multiple_of(EVERY) {
             return None;
         }
-        let q = &plan.seqs[(n / EVERY) as usize % plan.seqs.len()];
+        let q = seqs[(n / EVERY) as usize % seqs.len()];
         let row = q.q_start + q.q_len - 1;
         Some((row as i32, plan.positions[row as usize] as usize))
     }

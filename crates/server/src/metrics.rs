@@ -216,7 +216,7 @@ fn attention(out: &mut String, stats: &Value) {
         }
         let _ = writeln!(out, "insystem_attention_mass_within_distance_total{{kind=\"{kind}\",le=\"+Inf\"}} {}", mass.iter().sum::<f64>());
     }
-    let _ = writeln!(out, "# HELP insystem_attention_first_block_mass_total Probed attention mass on a sequence's first block (attention sinks).\n# TYPE insystem_attention_first_block_mass_total counter");
+    let _ = writeln!(out, "# HELP insystem_attention_first_block_mass_total Probed attention mass on a sequence's first block.\n# TYPE insystem_attention_first_block_mass_total counter");
     for kind in kinds {
         let _ = writeln!(out, "insystem_attention_first_block_mass_total{{kind=\"{kind}\"}} {}", get(kind, "first_block_mass"));
     }

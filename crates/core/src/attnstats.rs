@@ -19,7 +19,7 @@ pub struct AttnKind {
     /// `mass_by_distance[b]`: mass on blocks within `DISTANCE_BOUNDS[b]` tokens of the query and
     /// past the bound before; the last entry is past every bound.
     pub mass_by_distance: Vec<f64>,
-    /// Mass on the sequence's first block (attention sinks), where a probe attends it.
+    /// Mass on the sequence's first block, where a probe attends it.
     pub first_block_mass: f64,
     /// Mass on learned sink logits, outside every block (gpt-oss).
     pub sink_logit_mass: f64,
