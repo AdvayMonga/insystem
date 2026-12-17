@@ -23,6 +23,9 @@ pub struct ExecutorConfig {
     pub kv_cache_bytes: usize,
     /// Memory for the block store, the tier behind the KV cache (0: no store).
     pub kv_store_bytes: usize,
+    /// Disk for the block store's disk tier, behind its memory, and the directory it uses.
+    pub kv_disk_bytes: usize,
+    pub kv_disk_dir: Option<std::path::PathBuf>,
     pub block_size: usize,
     pub max_num_batched_tokens: usize,
     pub max_num_seqs: usize,
@@ -39,6 +42,8 @@ impl Default for ExecutorConfig {
         Self {
             kv_cache_bytes: 2 << 30,
             kv_store_bytes: 0,
+            kv_disk_bytes: 0,
+            kv_disk_dir: None,
             block_size: 16,
             max_num_batched_tokens: 512,
             max_num_seqs: 64,
@@ -99,6 +104,7 @@ pub struct CpuExecutor {
     /// The block store: a block's K and V for every layer of its group.
     block_store: Option<ShmStore>,
     store_blocks: usize,
+    disk_blocks: usize,
     results: VecDeque<StepResult>,
     pub profile: Option<OpTimes>,
     /// This executor's part of the model, and the other ranks' link when it is split.
@@ -172,13 +178,20 @@ impl CpuExecutor {
         let rows = Rows::new(cfg.block_size, groups.len());
         let entry_bytes: usize = spec.layers.iter().map(|l| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim * cfg.block_size).sum();
         let store_blocks = cfg.kv_store_bytes / entry_bytes;
+        let disk_blocks = if store_blocks > 0 && cfg.kv_disk_dir.is_some() { cfg.kv_disk_bytes / entry_bytes } else { 0 };
         let block_store = if store_blocks > 0 {
             let entry_len = (0..groups.len()).map(|g| spec.layers.iter().zip(&layer_group).filter(|(_, &lg)| lg == g).map(|(l, _)| 2 * l.attn.n_kv_heads * l.attn.head_dim * cfg.block_size).sum()).collect();
-            Some(ShmStore::new(store_blocks, entry_len)?)
+            // Ranks of a split model each keep their share of an entry in their own directory.
+            let dir = cfg.kv_disk_dir.as_ref().map(|d| if shard.size > 1 { d.join(format!("rank{}", shard.rank)) } else { d.clone() });
+            let disk = match dir {
+                Some(d) if disk_blocks > 0 => Some(insystem_core::DiskTier::new(&d)?),
+                _ => None,
+            };
+            Some(ShmStore::new(store_blocks, entry_len, disk)?)
         } else {
             None
         };
-        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store, store_blocks, results: VecDeque::new(), profile, shard, comm })
+        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store, store_blocks, disk_blocks, results: VecDeque::new(), profile, shard, comm })
     }
 
     pub fn config(&self) -> &ExecutorConfig {
@@ -529,6 +542,7 @@ impl Executor for CpuExecutor {
             block_size: self.cfg.block_size,
             groups: self.groups.clone(),
             store_blocks: self.store_blocks,
+            disk_blocks: self.disk_blocks,
             fingerprint: format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard={}", self.spec.name, self.store.content_id(), self.cfg.block_size, self.shard.size),
         }
     }
@@ -539,9 +553,18 @@ impl Executor for CpuExecutor {
         for h in &delta.evicts {
             self.block_store.as_mut().context("evict with no block store")?.forget(h);
         }
+        for h in &delta.spills {
+            self.block_store.as_mut().context("spill with no block store")?.spill(h);
+        }
+        let spilled: std::collections::HashSet<_> = delta.spills.iter().collect();
         for c in &delta.saves {
             let data = self.read_block(c);
-            self.block_store.as_mut().context("save with no block store")?.write(c.hash, c.group, &data)?;
+            let store = self.block_store.as_mut().context("save with no block store")?;
+            if spilled.contains(&c.hash) {
+                store.write_disk(c.hash, c.group, data);
+            } else {
+                store.write(c.hash, c.group, &data)?;
+            }
         }
         for l in &delta.loads {
             match self.block_store.as_ref().and_then(|s| s.read(&l.copy.hash, l.copy.group)) {

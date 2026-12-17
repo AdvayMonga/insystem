@@ -122,8 +122,8 @@ impl EngineHandle {
     }
 
     /// Writes and indexes entries another engine exported.
-    pub async fn import(&self, blocks: Vec<ExportedBlock>) -> Result<anyhow::Result<()>, Stopped> {
-        self.ask(|reply| Cmd::Import { blocks, reply }).await
+    pub async fn import(&self, blocks: Vec<ExportedBlock>, parent: Option<BlockHash>) -> Result<anyhow::Result<()>, Stopped> {
+        self.ask(|reply| Cmd::Import { blocks, parent, reply }).await
     }
 
     /// Saves the cache's blocks, and from now on finished requests', to the store for peers.
@@ -131,14 +131,15 @@ impl EngineHandle {
         self.ask(Cmd::SaveCached).await
     }
 
-    /// Copies a same-machine peer's entries into the store, unindexed until `commit`.
-    pub async fn copy_from(&self, peer: SharedStore, entries: Vec<Located>) -> Result<anyhow::Result<()>, Stopped> {
+    /// Copies the leading entries that fit memory from a same-machine peer's store, unindexed until
+    /// `commit`; returns how many.
+    pub async fn copy_from(&self, peer: SharedStore, entries: Vec<Located>) -> Result<anyhow::Result<usize>, Stopped> {
         self.ask(|reply| Cmd::CopyFrom { peer, entries, reply }).await
     }
 
     /// Indexes the first `keep` of `entries` and drops the rest from the store.
-    pub async fn commit(&self, entries: Vec<(BlockHash, u32)>, keep: usize) -> Result<(), Stopped> {
-        self.ask(|reply| Cmd::Commit { entries, keep, reply }).await
+    pub async fn commit(&self, entries: Vec<(BlockHash, u32)>, keep: usize, parent: Option<BlockHash>) -> Result<(), Stopped> {
+        self.ask(|reply| Cmd::Commit { entries, keep, parent, reply }).await
     }
 }
 
@@ -154,10 +155,10 @@ enum Cmd {
     Held { prompt: Vec<u32>, salt: Option<String>, reply: oneshot::Sender<(Vec<BlockHash>, usize)> },
     Export { hashes: Vec<BlockHash>, reply: oneshot::Sender<anyhow::Result<Vec<ExportedBlock>>> },
     Locate { hashes: Vec<BlockHash>, reply: oneshot::Sender<anyhow::Result<Vec<Located>>> },
-    Import { blocks: Vec<ExportedBlock>, reply: oneshot::Sender<anyhow::Result<()>> },
+    Import { blocks: Vec<ExportedBlock>, parent: Option<BlockHash>, reply: oneshot::Sender<anyhow::Result<()>> },
     SaveCached(oneshot::Sender<anyhow::Result<()>>),
-    CopyFrom { peer: SharedStore, entries: Vec<Located>, reply: oneshot::Sender<anyhow::Result<()>> },
-    Commit { entries: Vec<(BlockHash, u32)>, keep: usize, reply: oneshot::Sender<()> },
+    CopyFrom { peer: SharedStore, entries: Vec<Located>, reply: oneshot::Sender<anyhow::Result<usize>> },
+    Commit { entries: Vec<(BlockHash, u32)>, keep: usize, parent: Option<BlockHash>, reply: oneshot::Sender<()> },
 }
 
 /// Puts `next` into effect: its kernels, if it names any, only once they pass the probe check.
@@ -322,8 +323,8 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
                 Cmd::Locate { hashes, reply } => {
                     let _ = reply.send(engine.locate(&hashes));
                 }
-                Cmd::Import { blocks, reply } => {
-                    let _ = reply.send(engine.import(&blocks));
+                Cmd::Import { blocks, parent, reply } => {
+                    let _ = reply.send(engine.import(&blocks, parent));
                 }
                 Cmd::SaveCached(reply) => {
                     let _ = reply.send(engine.save_cached());
@@ -331,8 +332,8 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
                 Cmd::CopyFrom { peer, entries, reply } => {
                     let _ = reply.send(engine.copy_from(&peer, &entries));
                 }
-                Cmd::Commit { entries, keep, reply } => {
-                    engine.commit(&entries, keep);
+                Cmd::Commit { entries, keep, parent, reply } => {
+                    engine.commit(&entries, keep, parent);
                     let _ = reply.send(());
                 }
                 Cmd::SwapKernels { matmul, attention, tol, reply } => {
@@ -382,7 +383,11 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
                         "spec_accepted": engine.sched.spec_accepted,
                         "plan": plan,
                         "kv_cached_blocks": engine.sched.kv.num_cached(),
-                        "kv_store_entries": engine.sched.store.lock().map(|s| s.len()).unwrap_or(0),
+                        "kv_store_entries": engine.sched.store.lock().map(|s| s.len() - s.disk_len()).unwrap_or(0),
+                        "kv_disk_entries": engine.sched.store.lock().map(|s| s.disk_len()).unwrap_or(0),
+                        "kv_disk_capacity": engine.sched.store.lock().map(|s| s.disk_capacity()).unwrap_or(0),
+                        "kv_store_loads": engine.sched.store_loads,
+                        "kv_disk_loads": engine.sched.disk_loads,
                         "inflight_steps": engine.sched.num_inflight(),
                         "kernels": engine.exec.kernels(),
                         "profile": engine.exec.profile().map(|p| p.to_json()),

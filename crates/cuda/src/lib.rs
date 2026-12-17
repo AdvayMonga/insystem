@@ -52,6 +52,9 @@ pub struct CudaConfig {
     /// Device memory for the block store, which other processes on this machine can map (0: no
     /// store).
     pub kv_store_bytes: usize,
+    /// Disk for the block store's disk tier, behind its memory, and the directory it uses.
+    pub kv_disk_bytes: usize,
+    pub kv_disk_dir: Option<PathBuf>,
     pub block_size: usize,
     pub max_num_batched_tokens: usize,
     pub max_num_seqs: usize,
@@ -85,6 +88,7 @@ pub struct CudaExecutor {
     /// The block store: a block's K and V for every layer of its group.
     block_store: Option<DeviceStore>,
     store_blocks: usize,
+    disk_blocks: usize,
     slots: Vec<Slot>,
     next_slot: usize,
     queued: VecDeque<Queued>,
@@ -175,8 +179,14 @@ impl CudaExecutor {
             v
         });
         let entry_len: Vec<usize> = kinds.iter().map(|k| layers.iter().filter(|l| l.0 == *k).map(|l| l.1 / 2 * cfg.block_size).sum()).collect();
-        let store_blocks = cfg.kv_store_bytes / (2 * entry_len.iter().sum::<usize>());
-        let block_store = if store_blocks > 0 { Some(DeviceStore::new(&stream, store_blocks, entry_len)?) } else { None };
+        let entry_bytes = 2 * entry_len.iter().sum::<usize>();
+        let store_blocks = cfg.kv_store_bytes / entry_bytes;
+        let disk_blocks = if store_blocks > 0 && cfg.kv_disk_dir.is_some() { cfg.kv_disk_bytes / entry_bytes } else { 0 };
+        let disk = match &cfg.kv_disk_dir {
+            Some(d) if disk_blocks > 0 => Some(insystem_core::DiskTier::new(d)?),
+            _ => None,
+        };
+        let block_store = if store_blocks > 0 { Some(DeviceStore::new(&stream, store_blocks, entry_len, disk)?) } else { None };
         let kv_start = std::time::Instant::now();
         let kv_cache_bytes = match cfg.kv_cache_bytes {
             Some(b) => b,
@@ -224,6 +234,7 @@ impl CudaExecutor {
             rows,
             block_store,
             store_blocks,
+            disk_blocks,
             slots,
             next_slot: 0,
             queued: VecDeque::new(),
@@ -255,7 +266,7 @@ impl CudaExecutor {
     fn save(&mut self, c: &BlockCopy) -> anyhow::Result<()> {
         let spans = self.block_spans(c);
         let store = self.block_store.as_mut().context("save with no block store")?;
-        let Some(mut at) = store.slot_for_write(c.hash, c.group) else { return Ok(()) };
+        let Some(mut at) = store.slot_for_write(c.hash, c.group)? else { return Ok(()) };
         let st = &self.stream;
         for (l, r) in spans {
             let n = 2 * r.len();
@@ -269,11 +280,33 @@ impl CudaExecutor {
         store.queued_write()
     }
 
+    /// Copies block `c` from the KV cache to the store's disk tier, waiting for the stream.
+    fn save_to_disk(&mut self, c: &BlockCopy) -> anyhow::Result<()> {
+        let spans = self.block_spans(c);
+        let mut data = vec![0u16; 2 * spans.iter().map(|(_, r)| r.len()).sum::<usize>()];
+        self.stream.synchronize()?;
+        let mut off = 0;
+        for (l, r) in spans {
+            for cache in [&self.k_cache[l], &self.v_cache[l]] {
+                let view = cache.slice(r.clone());
+                let (src, _g) = view.device_ptr(&self.stream);
+                unsafe { cu::memcpy_dtoh_sync(&mut data[off..off + r.len()], src) }?;
+                off += r.len();
+            }
+        }
+        self.block_store.as_mut().context("save with no block store")?.write_disk(c.hash, c.group, data);
+        Ok(())
+    }
+
     /// Queues a copy of the store's entry for `c` into the KV cache; false if the store lacks
     /// it.
     fn load_block(&mut self, c: &BlockCopy) -> anyhow::Result<bool> {
         let spans = self.block_spans(c);
-        let Some(mut at) = self.block_store.as_ref().and_then(|s| s.slot_ptr(&c.hash, c.group)) else { return Ok(false) };
+        let Some(store) = self.block_store.as_ref() else { return Ok(false) };
+        let Some(mut at) = store.slot_ptr(&c.hash, c.group) else {
+            let Some(data) = store.read_disk(&c.hash, c.group) else { return Ok(false) };
+            return self.load_from_host(spans, &data);
+        };
         let st = &self.stream;
         for (l, r) in spans {
             let n = 2 * r.len();
@@ -287,6 +320,23 @@ impl CudaExecutor {
         Ok(true)
     }
 
+    /// Queues copies of an entry read from disk into the KV cache spans it fills.
+    fn load_from_host(&mut self, spans: Vec<(usize, std::ops::Range<usize>)>, data: &[u16]) -> anyhow::Result<bool> {
+        let st = &self.stream;
+        let mut off = 0;
+        for (l, r) in spans {
+            let n = r.len();
+            for cache in [&mut self.k_cache[l], &mut self.v_cache[l]] {
+                let Some(src) = data.get(off..off + n) else { return Ok(false) };
+                let mut view = cache.slice_mut(r.clone());
+                let (dst, _g) = view.device_ptr_mut(st);
+                // Pageable memory: the copy is staged before this returns, so `data` may go.
+                unsafe { cu::memcpy_htod_async(dst, src, st.cu_stream()) }?;
+                off += n;
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl Executor for CudaExecutor {
@@ -299,7 +349,7 @@ impl Executor for CudaExecutor {
     }
 
     fn cache_spec(&self) -> CacheSpec {
-        CacheSpec { block_size: self.cfg.block_size, groups: self.groups.clone(), store_blocks: self.store_blocks, fingerprint: self.fingerprint.clone() }
+        CacheSpec { block_size: self.cfg.block_size, groups: self.groups.clone(), store_blocks: self.store_blocks, disk_blocks: self.disk_blocks, fingerprint: self.fingerprint.clone() }
     }
 
     /// Queues the step and returns; `wait` returns results in order.
@@ -312,7 +362,15 @@ impl Executor for CudaExecutor {
         for h in &delta.evicts {
             self.block_store.as_mut().context("evict with no block store")?.forget(h);
         }
+        for h in &delta.spills {
+            self.block_store.as_mut().context("spill with no block store")?.spill(h);
+        }
+        let spilled: std::collections::HashSet<_> = delta.spills.iter().collect();
         for c in &delta.saves {
+            if spilled.contains(&c.hash) {
+                self.save_to_disk(c)?;
+                continue;
+            }
             self.save(c)?;
         }
         let mut failed_loads = Vec::new();

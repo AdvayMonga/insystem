@@ -1019,6 +1019,7 @@ dependencies = [
  "insystem-kvkey",
  "serde",
  "serde_json",
+ "xxhash-rust",
 ]
 
 [[package]]

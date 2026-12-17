@@ -8,7 +8,8 @@
 //! - store to store, when the peer is on this machine and its store is the same kind of memory
 //!   as this engine's (`/kv/info` `shared_store`): this engine locates the entries
 //!   (`POST /kv/locate`), copies them out of its mapping of the peer's store, and locates them
-//!   again; entries whose slot generation changed meanwhile are dropped.
+//!   again; entries whose slot generation changed meanwhile are dropped. Entries the peer holds
+//!   only on disk cannot be mapped, so the rest of the prefix is then fetched as bytes.
 //! - bytes otherwise (`POST /kv/blocks`): one entry after another, hash (16 bytes), group (4),
 //!   element count (4), then that many bf16 values, all little-endian.
 
@@ -164,14 +165,21 @@ impl Transfer {
             }
         };
         let Ok((hashes, held)) = engine.held(prompt.to_vec(), salt.map(String::from)).await else { return };
-        let want = &hashes[held..];
+        let mut want = &hashes[held..];
+        let mut parent = held.checked_sub(1).map(|p| hashes[p]);
         if want.is_empty() {
             return;
         }
-        let log = |path: &str, blocks: usize| crate::log::info("kv fetched", json!({"source": source, "trace_id": trace_id, "path": path, "blocks": blocks, "wanted": want.len(), "ms": t0.elapsed().as_millis() as u64}));
+        let wanted = want.len();
+        let log = |path: &str, blocks: usize| crate::log::info("kv fetched", json!({"source": source, "trace_id": trace_id, "path": path, "blocks": blocks, "wanted": wanted, "ms": t0.elapsed().as_millis() as u64}));
         if let Some(store) = peer_store {
-            match self.copy(engine, source, store, want, tp).await {
-                Ok(n) => return log("store", n),
+            match self.copy(engine, source, store, want, parent, tp).await {
+                Ok(n) if n == want.len() => return log("store", n),
+                Ok(n) => {
+                    log("store", n);
+                    parent = n.checked_sub(1).map(|p| want[p]).or(parent);
+                    want = &want[n..];
+                }
                 Err(e) => {
                     // The peer may have restarted with a new store: describe it afresh next time.
                     self.forget(source);
@@ -182,7 +190,7 @@ impl Transfer {
         match self.bytes(source, want, tp).await {
             Ok(blocks) => {
                 let n = blocks.iter().map(|b| b.hash).collect::<HashSet<_>>().len();
-                match engine.import(blocks).await {
+                match engine.import(blocks, parent).await {
                     Ok(Ok(())) => log("bytes", n),
                     Ok(Err(e)) => crate::log::warn("kv import failed; computing the prompt", json!({"source": source, "trace_id": trace_id, "error": format!("{e:#}")})),
                     Err(_) => {}
@@ -215,17 +223,18 @@ impl Transfer {
         self.peers.lock().expect("peers lock").remove(source);
     }
 
-    /// Copies the prefix `hashes` from the peer's store into this engine's and indexes the
-    /// entries still in place after the copy. Returns the blocks kept.
-    async fn copy(&self, engine: &EngineHandle, source: &str, store: SharedStore, hashes: &[BlockHash], tp: Option<&HeaderValue>) -> Result<usize, String> {
-        let before = self.locate(source, &store, hashes, tp).await?;
-        engine.copy_from(store.clone(), before.clone()).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+    /// Copies the prefix `hashes`, as far as this engine's store memory holds, from the peer's
+    /// store and indexes the entries still in place after the copy. Returns the blocks kept.
+    async fn copy(&self, engine: &EngineHandle, source: &str, store: SharedStore, hashes: &[BlockHash], parent: Option<BlockHash>, tp: Option<&HeaderValue>) -> Result<usize, String> {
+        let mut before = self.locate(source, &store, hashes, tp).await?;
+        let copied = engine.copy_from(store.clone(), before.clone()).await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+        before.truncate(copied);
         let keep = match self.locate(source, &store, hashes, tp).await {
             Ok(after) => still_in_place(&before, &after),
             Err(_) => 0,
         };
         let entries: Vec<(BlockHash, u32)> = before.iter().map(|l| (l.hash, l.group)).collect();
-        engine.commit(entries, keep).await.map_err(|e| e.to_string())?;
+        engine.commit(entries, keep, parent).await.map_err(|e| e.to_string())?;
         Ok(before[..keep].iter().map(|l| l.hash).collect::<HashSet<_>>().len())
     }
 

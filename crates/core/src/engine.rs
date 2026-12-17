@@ -62,7 +62,8 @@ pub struct Engine<E: Executor> {
 impl<E: Executor> Engine<E> {
     /// An engine with its own block store index, sized by the executor.
     pub fn new(cfg: EngineConfig, exec: E) -> anyhow::Result<Self> {
-        let store = StoreIndex::handle(exec.cache_spec().store_blocks);
+        let spec = exec.cache_spec();
+        let store = StoreIndex::handle(spec.store_blocks, spec.disk_blocks);
         Self::with_store(cfg, exec, store)
     }
 
@@ -125,22 +126,37 @@ impl<E: Executor> Engine<E> {
         self.exec.store().and_then(|s| s.describe())
     }
 
-    /// Writes entries another engine exported, in prefix order, into the store and indexes
-    /// them; later requests over that prefix load them as a store hit.
-    pub fn import(&mut self, blocks: &[ExportedBlock]) -> anyhow::Result<()> {
-        let store = self.exec.store_mut().ok_or_else(|| anyhow::anyhow!("this engine has no block store"))?;
-        for b in blocks {
-            store.write(b.hash, b.group, &b.data)?;
+    /// Writes and indexes entries another engine exported, a prefix after `parent`.
+    pub fn import(&mut self, blocks: &[ExportedBlock], mut parent: Option<BlockHash>) -> anyhow::Result<()> {
+        anyhow::ensure!(self.exec.store().is_some(), "this engine has no block store");
+        let room = self.sched.store.lock().expect("store index lock").capacity();
+        let mut rest = blocks;
+        while !rest.is_empty() {
+            // Indexed first, so its spills free the slots the chunk is written to.
+            let end = chunk_end(rest, room);
+            let (chunk, tail) = rest.split_at(end);
+            let entries: Vec<(BlockHash, u32)> = chunk.iter().map(|b| (b.hash, b.group)).collect();
+            parent = self.index(&entries, parent);
+            self.flush_store()?;
+            let store = self.exec.store_mut().expect("checked");
+            for b in chunk {
+                store.write(b.hash, b.group, &b.data)?;
+            }
+            rest = tail;
         }
-        let entries: Vec<(BlockHash, u32)> = blocks.iter().map(|b| (b.hash, b.group)).collect();
-        self.commit(&entries, entries.len());
         Ok(())
     }
 
-    /// Copies `entries` of `peer`, a store on this machine, into the store. They stay out of
-    /// the index until [`Engine::commit`].
-    /// A copy that fails leaves none of `entries` in the store.
-    pub fn copy_from(&mut self, peer: &SharedStore, entries: &[Located]) -> anyhow::Result<()> {
+    /// Copies the leading `entries` of `peer`, a store on this machine, that fit memory, unindexed
+    /// until [`Engine::commit`]; returns how many.
+    /// A copy that fails leaves none of them.
+    pub fn copy_from(&mut self, peer: &SharedStore, entries: &[Located]) -> anyhow::Result<usize> {
+        let room = self.sched.store.lock().expect("store index lock").capacity();
+        let entries = &entries[..chunk_end(entries, room)];
+        anyhow::ensure!(self.exec.store().is_some(), "this engine has no block store");
+        // Slots the index does not free first would drop the copies.
+        self.sched.reserve_store(entries.iter().map(|l| l.hash).collect::<std::collections::HashSet<_>>().len());
+        self.flush_store()?;
         let store = self.exec.store_mut().ok_or_else(|| anyhow::anyhow!("this engine has no block store"))?;
         let copied = store.copy_from(peer, entries);
         if copied.is_err() {
@@ -148,29 +164,33 @@ impl<E: Executor> Engine<E> {
                 store.forget(&l.hash);
             }
         }
-        copied
+        copied.map(|()| entries.len())
     }
 
-    /// Indexes the first `keep` of `entries` (in prefix order, a hash's groups together) and
-    /// drops the rest from the store.
-    pub fn commit(&mut self, entries: &[(BlockHash, u32)], keep: usize) {
-        let mut parent = None;
+    /// Indexes the first `keep` of `entries` (a prefix after `parent`) and drops the rest.
+    pub fn commit(&mut self, entries: &[(BlockHash, u32)], keep: usize, parent: Option<BlockHash>) {
+        self.index(&entries[..keep], parent);
+        if let Some(store) = self.exec.store_mut() {
+            for (h, _) in &entries[keep..] {
+                store.forget(h);
+            }
+        }
+    }
+
+    /// Indexes `entries` as a prefix after `parent`; returns its last hash.
+    fn index(&mut self, entries: &[(BlockHash, u32)], mut parent: Option<BlockHash>) -> Option<BlockHash> {
         let mut i = 0;
-        while i < keep {
+        while i < entries.len() {
             let h = entries[i].0;
             let mut mask = 0u64;
-            while i < keep && entries[i].0 == h {
+            while i < entries.len() && entries[i].0 == h {
                 mask |= 1 << entries[i].1;
                 i += 1;
             }
             self.sched.import(h, mask, parent);
             parent = Some(h);
         }
-        if let Some(store) = self.exec.store_mut() {
-            for (h, _) in &entries[keep..] {
-                store.forget(h);
-            }
-        }
+        parent
     }
 
     /// Each hash of `hashes` with the groups the store index lists for it.
@@ -244,6 +264,36 @@ impl<E: Executor> Engine<E> {
         self.stats.exec_time += t2 - t1;
         self.stats.sched_time += (t1 - t0) + t2.elapsed();
         Ok(results)
+    }
+}
+
+/// How many leading `items` span at most `room` hashes (at least one).
+fn chunk_end<T: HasHash>(items: &[T], room: usize) -> usize {
+    let mut hashes = 0;
+    for (i, it) in items.iter().enumerate() {
+        if i == 0 || it.hash() != items[i - 1].hash() {
+            hashes += 1;
+            if hashes > room.max(1) {
+                return i;
+            }
+        }
+    }
+    items.len()
+}
+
+trait HasHash {
+    fn hash(&self) -> BlockHash;
+}
+
+impl HasHash for ExportedBlock {
+    fn hash(&self) -> BlockHash {
+        self.hash
+    }
+}
+
+impl HasHash for Located {
+    fn hash(&self) -> BlockHash {
+        self.hash
     }
 }
 

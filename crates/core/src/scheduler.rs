@@ -15,8 +15,9 @@
 //! no submitted step can still write them. Each sequence carries an epoch that changes when it
 //! is preempted, so results of steps scheduled before the preemption are dropped too.
 //!
-//! With a block store, every cached block the cache reuses is first saved to the store, and an
-//! admitted sequence whose prefix the store extends first loads those blocks: it waits out one
+//! With a block store, every cached block the cache reuses is first saved to the store (whose
+//! least recently used entries move to its disk tier, if any), and an admitted sequence whose
+//! prefix the store extends first loads those blocks, from memory or disk: it waits out one
 //! step in `loading`, then runs from the end of the loaded prefix. If a load fails it is admitted
 //! again without the store.
 
@@ -27,7 +28,7 @@ use insystem_kvkey::BlockHash;
 use crate::kvcache::{KvCache, Tables, NULL_BLOCK};
 use crate::request::{Constraint, FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 use crate::step::{Load, NewSeq, Sampling, SeqStep, StepDelta, StepResult};
-use crate::store::{BlockCopy, KvEvent, Medium, StoreHandle};
+use crate::store::{BlockCopy, KvEvent, Medium, Moves, StoreHandle};
 
 #[derive(Clone, Debug)]
 pub struct SchedulerConfig {
@@ -71,6 +72,8 @@ struct Seq {
     reported_cached: bool,
     /// Prefix hits may load from the block store (cleared after a failed load).
     use_store: bool,
+    /// Entries its pending store load reads from memory and from disk.
+    loads_by_tier: (u64, u64),
     constraint: Option<Constraint>,
 }
 
@@ -116,6 +119,7 @@ pub struct Scheduler {
     pub store: StoreHandle,
     /// Store traffic for the next step.
     evicts: Vec<BlockHash>,
+    spills: Vec<BlockHash>,
     saves: Vec<BlockCopy>,
     loads: Vec<Load>,
     events: Vec<KvEvent>,
@@ -131,6 +135,9 @@ pub struct Scheduler {
     pub aborted: Vec<RequestOutput>,
     pub spec_proposed: u64,
     pub spec_accepted: u64,
+    /// Store entries loaded into the cache from memory and from disk, by loads that succeeded.
+    pub store_loads: u64,
+    pub disk_loads: u64,
     /// The workload seen since the profile was last taken.
     pub profile: crate::profile::WorkloadProfile,
 }
@@ -147,6 +154,7 @@ impl Scheduler {
             inflight: VecDeque::new(),
             store,
             evicts: Vec::new(),
+            spills: Vec::new(),
             saves: Vec::new(),
             loads: Vec::new(),
             events: Vec::new(),
@@ -158,6 +166,8 @@ impl Scheduler {
             aborted: Vec::new(),
             spec_proposed: 0,
             spec_accepted: 0,
+            store_loads: 0,
+            disk_loads: 0,
             profile: crate::profile::WorkloadProfile::new(),
         }
     }
@@ -195,6 +205,7 @@ impl Scheduler {
             num_cached_tokens: 0,
             reported_cached: false,
             use_store: true,
+            loads_by_tier: (0, 0),
         });
         Ok(())
     }
@@ -233,7 +244,7 @@ impl Scheduler {
         self.inflight.len()
     }
     pub fn has_work(&self) -> bool {
-        !self.waiting.is_empty() || !self.running.is_empty() || !self.loading.is_empty() || !self.inflight.is_empty() || !self.saves.is_empty() || !self.evicts.is_empty()
+        !self.waiting.is_empty() || !self.running.is_empty() || !self.loading.is_empty() || !self.inflight.is_empty() || !self.saves.is_empty() || !self.evicts.is_empty() || !self.spills.is_empty()
     }
 
     /// Changes to the prefixes this engine holds, in the cache and the store, since the last call.
@@ -270,28 +281,49 @@ impl Scheduler {
                 store.touch(c.hash);
                 continue;
             }
-            let new = !store.has_hash(&c.hash);
-            let gone = store.insert(c.hash, 1 << c.group);
-            self.dropped_from_store(gone);
-            self.saves.push(c);
-            if new && self.kv.publish_events {
-                self.events.push(KvEvent::BlockStored { block_hashes: vec![c.hash], parent_block_hash: parent, medium: Medium::Store });
+            let was = store.medium(&c.hash);
+            let moves = store.insert(c.hash, 1 << c.group, parent);
+            // Spilled earlier in this step: its bytes are still in memory, so it stays there.
+            if was == Some(Medium::Disk) {
+                self.spills.retain(|h| *h != c.hash);
             }
+            self.apply_moves(moves);
+            self.saves.push(c);
+            self.stored(c.hash, parent, was);
         }
     }
 
-    /// Entries the store index dropped: the executor drops them too, or, saved in this same
-    /// step, never saves them.
-    fn dropped_from_store(&mut self, gone: Vec<BlockHash>) {
-        for h in gone {
-            let before = self.saves.len();
-            self.saves.retain(|s| s.hash != h);
-            if self.saves.len() == before {
-                self.evicts.push(h);
-            }
+    /// Events for an entry now in the store's memory that was in `was`.
+    fn stored(&mut self, hash: BlockHash, parent: Option<BlockHash>, was: Option<Medium>) {
+        if !self.kv.publish_events || was == Some(Medium::Store) {
+            return;
+        }
+        if was == Some(Medium::Disk) {
+            self.events.push(KvEvent::BlockRemoved { block_hashes: vec![hash], medium: Medium::Disk });
+        }
+        self.events.push(KvEvent::BlockStored { block_hashes: vec![hash], parent_block_hash: parent, medium: Medium::Store });
+    }
+
+    /// Sends what the store index moved to the executor: spills to disk and evictions.
+    fn apply_moves(&mut self, m: Moves) {
+        for (h, parent) in m.spilled {
+            self.spills.push(h);
             if self.kv.publish_events {
                 self.events.push(KvEvent::BlockRemoved { block_hashes: vec![h], medium: Medium::Store });
+                self.events.push(KvEvent::BlockStored { block_hashes: vec![h], parent_block_hash: parent, medium: Medium::Disk });
             }
+        }
+        for (h, medium) in m.evicted {
+            self.saves.retain(|s| s.hash != h);
+            self.spills.retain(|s| *s != h);
+            self.evicts.push(h);
+            self.removed(h, medium);
+        }
+    }
+
+    fn removed(&mut self, hash: BlockHash, medium: Medium) {
+        if self.kv.publish_events {
+            self.events.push(KvEvent::BlockRemoved { block_hashes: vec![hash], medium });
         }
     }
 
@@ -312,19 +344,26 @@ impl Scheduler {
     /// Records an entry another engine exported, holding `groups` (bits), as in the store; the
     /// caller writes its bytes to the executor's store.
     pub fn import(&mut self, hash: BlockHash, groups: u64, parent: Option<BlockHash>) {
-        let mut store = self.store.lock().expect("store index lock");
+        let store = self.store.clone();
+        let mut store = store.lock().expect("store index lock");
         if !store.is_enabled() {
             return;
         }
-        let new = !store.has_hash(&hash);
-        let gone = store.insert(hash, groups);
-        drop(store);
-        // An eviction of this hash still to be sent would drop the bytes just written.
+        let was = store.medium(&hash);
+        let moves = store.insert(hash, groups, parent);
+        // An eviction or spill of this hash still to be sent would drop or move the bytes just
+        // written.
         self.evicts.retain(|h| *h != hash);
-        self.dropped_from_store(gone);
-        if new && self.kv.publish_events {
-            self.events.push(KvEvent::BlockStored { block_hashes: vec![hash], parent_block_hash: parent, medium: Medium::Store });
-        }
+        self.spills.retain(|h| *h != hash);
+        self.apply_moves(moves);
+        self.stored(hash, parent, was);
+    }
+
+    /// Frees store memory for `n` entries the caller is about to write, unindexed.
+    pub fn reserve_store(&mut self, n: usize) {
+        let store = self.store.clone();
+        let moves = store.lock().expect("store index lock").reserve(n);
+        self.apply_moves(moves);
     }
 
     /// Saves a finished sequence's full blocks to the store.
@@ -508,7 +547,12 @@ impl Scheduler {
                 // The store extends the prefix: load it this step, compute from the next.
                 let mut s = self.waiting.pop_front().unwrap();
                 let mut store = self.store.lock().expect("store index lock");
+                s.loads_by_tier = (0, 0);
                 for c in &hit.loads {
+                    match store.medium(&c.hash) {
+                        Some(Medium::Disk) => s.loads_by_tier.1 += 1,
+                        _ => s.loads_by_tier.0 += 1,
+                    }
                     store.touch(c.hash);
                     self.loads.push(Load { seq: s.id, copy: *c });
                 }
@@ -558,7 +602,7 @@ impl Scheduler {
         let step = self.next_step;
         // Store traffic alone is a step too: a finished sequence's saves must reach the store
         // while the engine is otherwise idle.
-        if steps.is_empty() && self.loads.is_empty() && self.saves.is_empty() && self.evicts.is_empty() {
+        if steps.is_empty() && self.loads.is_empty() && self.saves.is_empty() && self.evicts.is_empty() && self.spills.is_empty() {
             return StepDelta { step, ..Default::default() };
         }
         if greedy_decodes > 0 {
@@ -569,6 +613,7 @@ impl Scheduler {
         StepDelta {
             step,
             evicts: std::mem::take(&mut self.evicts),
+            spills: std::mem::take(&mut self.spills),
             saves: std::mem::take(&mut self.saves),
             loads: std::mem::take(&mut self.loads),
             finished: std::mem::take(&mut self.to_drop),
@@ -577,16 +622,16 @@ impl Scheduler {
         }
     }
 
-    /// A step of only the store traffic held for the next step (saves and evictions), or
-    /// `None` when there is none.
+    /// A step of only the store traffic held for the next step (saves, spills and evictions),
+    /// or `None` when there is none.
     pub fn schedule_store(&mut self) -> Option<StepDelta> {
-        if self.saves.is_empty() && self.evicts.is_empty() {
+        if self.saves.is_empty() && self.evicts.is_empty() && self.spills.is_empty() {
             return None;
         }
         let step = self.next_step;
         self.next_step += 1;
         self.inflight.push_back(Submitted { step, seqs: Vec::new(), loading: Vec::new() });
-        Some(StepDelta { step, evicts: std::mem::take(&mut self.evicts), saves: std::mem::take(&mut self.saves), ..Default::default() })
+        Some(StepDelta { step, evicts: std::mem::take(&mut self.evicts), spills: std::mem::take(&mut self.spills), saves: std::mem::take(&mut self.saves), ..Default::default() })
     }
 
     /// Applies the result of the oldest in-flight step.
@@ -601,12 +646,10 @@ impl Scheduler {
                 let store = self.store.clone();
                 let mut store = store.lock().expect("store index lock");
                 for h in &s.hashes {
-                    if store.has_hash(h) {
-                        store.remove(h);
+                    if let Some(medium) = store.remove(h) {
+                        self.spills.retain(|x| x != h);
                         self.evicts.push(*h);
-                        if self.kv.publish_events {
-                            self.events.push(KvEvent::BlockRemoved { block_hashes: vec![*h], medium: Medium::Store });
-                        }
+                        self.removed(*h, medium);
                     }
                 }
                 let blocks = std::mem::replace(&mut s.blocks, self.kv.empty_tables());
@@ -618,6 +661,8 @@ impl Scheduler {
                 self.waiting.push_front(s);
                 continue;
             }
+            self.store_loads += s.loads_by_tier.0;
+            self.disk_loads += s.loads_by_tier.1;
             // The loaded blocks now serve prefix hits from the cache too.
             for k in 0..s.hashes.len() {
                 self.kv.register(&s.blocks, k, s.hashes[k], k.checked_sub(1).map(|p| s.hashes[p]));
@@ -707,7 +752,7 @@ mod tests {
         Scheduler::new(
             SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: budget, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: k, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
             KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: blocks }], true),
-            StoreIndex::handle(0),
+            StoreIndex::handle(0, 0),
         )
     }
 
@@ -725,6 +770,7 @@ mod tests {
         /// Per group, the tokens in each block's slots.
         cache: Vec<HashMap<u32, Vec<u32>>>,
         store: HashMap<(BlockHash, u32), Vec<u32>>,
+        disk: HashMap<(BlockHash, u32), Vec<u32>>,
         /// Every token of each live sequence that a finished step returned.
         hist: HashMap<RequestId, Vec<u32>>,
         /// Tokens run steps sampled that have not been returned yet.
@@ -749,6 +795,7 @@ mod tests {
                 rows: Rows::new(bs, kinds.len()),
                 cache: vec![HashMap::new(); kinds.len()],
                 store: HashMap::new(),
+                disk: HashMap::new(),
                 hist: HashMap::new(),
                 ahead: HashMap::new(),
                 fail_loads: false,
@@ -771,15 +818,34 @@ mod tests {
             let bs = self.bs;
             for h in &d.evicts {
                 self.store.retain(|(k, _), _| k != h);
+                self.disk.retain(|(k, _), _| k != h);
+            }
+            for h in &d.spills {
+                let moved: Vec<_> = self.store.keys().filter(|(k, _)| k == h).copied().collect();
+                assert!(!moved.is_empty() || d.saves.iter().any(|c| c.hash == *h), "spill of an entry not in memory");
+                for k in moved {
+                    let v = self.store.remove(&k).unwrap();
+                    self.disk.insert(k, v);
+                }
             }
             for c in &d.saves {
                 let v = self.cache[c.group as usize][&c.block].clone();
+                if d.spills.contains(&c.hash) {
+                    self.disk.insert((c.hash, c.group), v);
+                    continue;
+                }
+                let back: Vec<_> = self.disk.keys().filter(|(k, _)| *k == c.hash).copied().collect();
+                for k in back {
+                    let v = self.disk.remove(&k).unwrap();
+                    self.store.insert(k, v);
+                }
                 self.store.insert((c.hash, c.group), v);
             }
             let mut failed = Vec::new();
             for l in &d.loads {
                 self.num_loads += 1;
-                match self.store.get(&(l.copy.hash, l.copy.group)) {
+                let k = (l.copy.hash, l.copy.group);
+                match self.store.get(&k).or_else(|| self.disk.get(&k)) {
                     Some(v) if !self.fail_loads => {
                         self.cache[l.copy.group as usize].insert(l.copy.block, v.clone());
                     }
@@ -868,7 +934,7 @@ mod tests {
         for _ in 0..10_000 {
             while s.num_inflight() < depth {
                 let d = s.schedule();
-                if d.seqs.is_empty() && d.loads.is_empty() && d.saves.is_empty() && d.evicts.is_empty() {
+                if d.seqs.is_empty() && d.loads.is_empty() && d.saves.is_empty() && d.evicts.is_empty() && d.spills.is_empty() {
                     break;
                 }
                 x.submit(&d);
@@ -1016,7 +1082,7 @@ mod tests {
             let mut s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 3, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 2, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
                 KvCache::new(4, &groups(window_blocks), true),
-                StoreIndex::handle(0),
+                StoreIndex::handle(0, 0),
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full, KvKind::Window(8)]);
             for id in 1..=3 {
@@ -1036,16 +1102,17 @@ mod tests {
 
     /// An agent's next turn re-sends its whole context. After other work has pushed that
     /// context out of the cache, the store brings it back: the turn loads it and computes only
-    /// the new tokens. A failed load falls back to computing everything.
+    /// the new tokens. A failed load falls back to computing everything. A store too small for
+    /// the context keeps it through its disk tier.
     #[test]
     fn next_turn_resumes_from_the_store() {
-        for (depth, fail) in [(1, false), (2, false), (1, true), (2, true)] {
+        for (depth, fail, host, disk) in [(1, false, 64, 0), (2, false, 64, 0), (1, true, 64, 0), (2, true, 64, 0), (1, false, 16, 64), (2, false, 16, 64), (2, true, 16, 64)] {
             let kinds = [KvKind::Full, KvKind::Window(8)];
             let groups: Vec<GroupSpec> = kinds.iter().map(|&kind| GroupSpec { kind, num_blocks: 40 }).collect();
             let mut s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 32, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 2, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
                 KvCache::new(4, &groups, true),
-                StoreIndex::handle(64),
+                StoreIndex::handle(host, disk),
             );
             let mut x = FakeExec::new(&s, &kinds);
             x.fail_loads = fail;
@@ -1064,9 +1131,11 @@ mod tests {
             assert_eq!(tokens_of(&outs, 9).len(), 4);
             // Turn 1 left 47 tokens with computed KV: 11 full blocks.
             let cached = outs.iter().map(|o| o.num_cached_tokens).sum::<usize>();
-            assert_eq!(cached, if fail { 0 } else { 44 }, "depth {depth} fail {fail}");
+            assert_eq!(cached, if fail { 0 } else { 44 }, "depth {depth} fail {fail} host {host}");
             // 11 full-attention blocks, and the 2 window blocks under the window at token 44.
-            assert_eq!(x.num_loads, 13, "depth {depth} fail {fail}");
+            assert_eq!(x.num_loads, 13, "depth {depth} fail {fail} host {host}");
+            assert_eq!(s.disk_loads > 0, disk > 0 && !fail, "depth {depth} fail {fail} host {host}");
+            assert_eq!(s.store.lock().unwrap().disk_len(), x.disk.keys().map(|k| k.0).collect::<std::collections::HashSet<_>>().len());
             assert!(s.kv.all_free());
         }
     }
@@ -1080,7 +1149,7 @@ mod tests {
         let mut s = Scheduler::new(
             SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 64, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: true },
             KvCache::new(4, &groups, true),
-            StoreIndex::handle(64),
+            StoreIndex::handle(64, 0),
         );
         let mut x = FakeExec::new(&s, &kinds);
         let prompt: Vec<u32> = (1..=40).collect();
@@ -1108,7 +1177,7 @@ mod tests {
         let mut s = Scheduler::new(
             SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 64, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
             KvCache::new(4, &groups, true),
-            StoreIndex::handle(64),
+            StoreIndex::handle(64, 0),
         );
         let mut x = FakeExec::new(&s, &kinds);
         let req = |id, prompt: &[u32]| Request { id, prompt: prompt.to_vec(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } };
@@ -1129,6 +1198,57 @@ mod tests {
         assert!(s.prompt_hashes(&second, None).iter().all(|h| x.store.contains_key(&(*h, 0))), "a later finish saved");
     }
 
+    /// A drain whose cache (10 blocks) is larger than the store's memory (2) spills the rest to disk.
+    #[test]
+    fn save_cached_larger_than_memory_goes_to_disk() {
+        let groups = vec![GroupSpec { kind: KvKind::Full, num_blocks: 40 }];
+        let mut s = Scheduler::new(
+            SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 64, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
+            KvCache::new(4, &groups, true),
+            StoreIndex::handle(2, 64),
+        );
+        s.kv.publish_events = true;
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        let prompt: Vec<u32> = (1..=40).collect();
+        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        run(&mut s, &mut x, 1);
+        s.take_events();
+        s.save_cached();
+        let d = s.schedule_store().expect("saves held");
+        x.submit(&d);
+        s.update(&x.wait()).unwrap();
+        let hashes = s.prompt_hashes(&prompt, None);
+        assert_eq!(s.held_prefix_len(&hashes), 9);
+        assert!(hashes.iter().all(|h| x.store.contains_key(&(*h, 0)) != x.disk.contains_key(&(*h, 0))), "each block in one tier");
+        assert_eq!((x.store.len(), x.disk.len(), s.store.lock().unwrap().disk_len()), (2, 8, 8));
+        let on_disk = s.take_events().iter().filter(|e| matches!(e, KvEvent::BlockStored { medium: Medium::Disk, .. })).count();
+        assert_eq!(on_disk, 8);
+    }
+
+    /// A finished sequence larger than the store's memory (10 blocks, 2 in memory): the rest go
+    /// from the cache straight to disk, so the store keeps all of it.
+    #[test]
+    fn saves_larger_than_memory_go_to_disk() {
+        let groups = vec![GroupSpec { kind: KvKind::Full, num_blocks: 40 }];
+        let mut s = Scheduler::new(
+            SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 64, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: true },
+            KvCache::new(4, &groups, true),
+            StoreIndex::handle(2, 64),
+        );
+        s.kv.publish_events = true;
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        let prompt: Vec<u32> = (1..=40).collect();
+        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        run(&mut s, &mut x, 1);
+        assert!(s.schedule_store().is_none(), "saves sent");
+        let hashes = s.prompt_hashes(&prompt, None);
+        assert_eq!(s.held_prefix_len(&hashes), 9);
+        assert!(hashes.iter().all(|h| x.store.contains_key(&(*h, 0)) != x.disk.contains_key(&(*h, 0))), "each block in one tier");
+        assert_eq!((x.store.len(), x.disk.len(), s.store.lock().unwrap().disk_len()), (2, 8, 8));
+        let on_disk = s.take_events().iter().filter(|e| matches!(e, KvEvent::BlockStored { medium: Medium::Disk, .. })).count();
+        assert_eq!(on_disk, 8);
+    }
+
     /// A prefill engine keeps a finished prompt's blocks in its store; a decode engine that
     /// imports them serves the prompt from the import, with the same tokens as computing it.
     #[test]
@@ -1139,7 +1259,7 @@ mod tests {
             let s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 32, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished },
                 KvCache::new(4, &groups, true),
-                StoreIndex::handle(64),
+                StoreIndex::handle(64, 0),
             );
             let x = FakeExec::new(&s, &kinds);
             (s, x)
@@ -1183,7 +1303,7 @@ mod tests {
             let mut s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
                 KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 40 }], true),
-                StoreIndex::handle(0),
+                StoreIndex::handle(0, 0),
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             s.add(req(1, 60, 60)).unwrap();
@@ -1202,7 +1322,7 @@ mod tests {
             let mut s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 16, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: reserve, save_finished: false },
                 KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 34 }], true),
-                StoreIndex::handle(0),
+                StoreIndex::handle(0, 0),
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             for id in 1..=3 {
