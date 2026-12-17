@@ -2,8 +2,10 @@
 //! `/v1/models`, `/health` (alive), `/ready` (taking requests), `/metrics` (Prometheus), `/stats` (JSON), `/admin/kernels` to
 //! switch kernels on the live engine, and `/kv/events` and `/kv/info` for cache-aware routers.
 //!
-//! On SIGTERM or Ctrl-C the server drains: `/ready` and new generation requests answer 503 (a
-//! router sends them elsewhere), requests in flight finish, then it exits.
+//! On SIGTERM or Ctrl-C the server drains: it saves its cached KV to the block store, `/ready`
+//! and new generation requests answer 503 (a router sends them elsewhere, naming this engine in
+//! `x-kv-source`), requests in flight finish, the KV routes keep answering for
+//! `--drain-grace-s`, then it exits.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -92,11 +94,16 @@ pub struct ServeArgs {
     ssl_keyfile: Option<std::path::PathBuf>,
     #[arg(long, requires = "ssl_keyfile")]
     ssl_certfile: Option<std::path::PathBuf>,
+    /// Seconds a draining engine keeps serving its KV to peers after its last request, so moved
+    /// sessions resume from it; keep below the pod's termination grace period.
+    #[arg(long, default_value_t = 0)]
+    drain_grace_s: u64,
 }
 
 pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
     let addr = opts.addr;
+    let grace = opts.drain_grace_s;
     let dir = startup::time("resolve", || crate::hub::resolve(&args.model, opts.download_dir.clone(), &opts.revision, true))?;
     // A Hugging Face id is the model's name; a directory is named by its last part.
     let name = if dir == args.model { dir.file_name().map_or("model".into(), |s| s.to_string_lossy().to_string()) } else { args.model.to_string_lossy().to_string() };
@@ -141,7 +148,10 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let engine = engine_thread::spawn(engine, adapt, stall);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let api_key = opts.api_key.filter(|k| !k.is_empty());
-    let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?, api_key.as_deref())?;
+    let info = rt.block_on(engine.kv_info())?;
+    // Without a store there is no KV to serve peers.
+    let grace = if info.store_blocks > 0 { grace } else { 0 };
+    let transfer = Transfer::new(&args.kv_peers, &args.kv_peer_dns, &info, api_key.as_deref())?;
     let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer });
     rt.block_on(async move {
         let keyed = Router::new()
@@ -174,6 +184,10 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
         let drained = async move {
                 shutdown_signal().await;
                 log::info("draining", Value::Null);
+                // Saved before the first 503, so a peer that request moves to finds the KV.
+                if let Ok(Err(e)) = app.engine.save_cached().await {
+                    log::warn("could not save the cache for peers", json!({"error": format!("{e:#}")}));
+                }
                 app.draining.store(true, Ordering::Relaxed);
                 // Keep answering (503 to new work) until the engine has finished what it holds;
                 // then the server stops accepting and waits for responses still being written.
@@ -182,6 +196,14 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
                     let idle = app.engine.stats().await.map_or(true, |s| s["running"] == 0 && s["waiting"] == 0);
                     if idle {
                         break;
+                    }
+                }
+                if grace > 0 {
+                    log::info("serving kv to peers before exiting", json!({"seconds": grace}));
+                    // A second signal ends it early.
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(grace)) => {}
+                        _ = shutdown_signal() => {}
                     }
                 }
             };

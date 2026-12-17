@@ -123,6 +123,11 @@ impl KvCache {
         self.pools.iter().map(BlockPool::num_cached).collect()
     }
 
+    /// Every cached block of every group, with its parent.
+    pub fn cached(&self) -> Vec<(BlockCopy, Option<BlockHash>)> {
+        self.pools.iter().enumerate().flat_map(|(g, p)| p.cached_blocks().into_iter().map(move |e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent))).collect()
+    }
+
     pub fn reset_prefix_cache(&mut self) {
         self.note_evictions();
         self.evicted.clear();

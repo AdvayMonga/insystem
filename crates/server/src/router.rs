@@ -6,8 +6,11 @@
 //! `X-Dynamo-Session-ID` or `X-SMG-Routing-Key`, the first present). Requests without one go
 //! to the least-loaded engine. Responses, streamed or not, pass through unchanged. An engine
 //! that cannot be reached or is draining (503) is skipped for `DOWN_FOR`; its sessions move to
-//! other engines, and the request is retried once elsewhere. A request an engine refuses as
-//! overloaded (429) is retried once elsewhere without marking it down.
+//! other engines, and the request is retried once elsewhere. A session moved off an engine that
+//! is draining, overloaded or no longer listed by DNS is sent with `x-kv-source` naming it, so its
+//! new engine (which trusts it as a KV peer) fetches the session's KV from the old one instead of
+//! computing it; one found unreachable is not named. A request an engine refuses as overloaded
+//! (429) is retried once elsewhere without marking it down.
 //!
 //! With `--engines-dns NAME:PORT` the router re-resolves NAME every `DNS_EVERY` and serves
 //! `http://ADDR:PORT` for each address: new addresses join the pool, and an address that is no
@@ -56,9 +59,9 @@ pub struct RouterArgs {
 }
 
 /// Accepts NAME:PORT.
-fn name_port(s: &str) -> Result<String, String> {
+pub(crate) fn name_port(s: &str) -> Result<String, String> {
     match s.rsplit_once(':') {
-        Some((n, p)) if !n.is_empty() && p.parse::<u16>().is_ok() => Ok(s.to_string()),
+        Some((n, p)) if !n.is_empty() && !n.contains('/') && p.parse::<u16>().is_ok() => Ok(s.to_string()),
         _ => Err("expected NAME:PORT".into()),
     }
 }
@@ -75,11 +78,13 @@ struct EngineState {
     dns: bool,
     /// No longer listed by DNS.
     gone: bool,
+    /// Its last request failed to connect, so it serves no KV either.
+    unreachable: bool,
 }
 
 impl EngineState {
     fn new(url: &str, dns: bool) -> Self {
-        EngineState { url: url.trim_end_matches('/').to_string(), inflight: 0, down_until: None, dns, gone: false }
+        EngineState { url: url.trim_end_matches('/').to_string(), inflight: 0, down_until: None, dns, gone: false, unreachable: false }
     }
 }
 
@@ -121,8 +126,9 @@ impl Table {
     }
 
     /// The engine for a request: its session's engine while that one is up, else the least
-    /// loaded engine that is up and not in `skip`.
-    fn place(&mut self, session: Option<&str>, skip: Option<usize>) -> Option<usize> {
+    /// loaded engine that is up and not in `skip`. With it, the engine the session just moved
+    /// off, unless that one was found unreachable.
+    fn place(&mut self, session: Option<&str>, skip: Option<usize>) -> Option<(usize, Option<usize>)> {
         let now = Instant::now();
         let ttl = self.ttl;
         self.sessions.retain(|_, (_, t)| now.duration_since(*t) < ttl);
@@ -130,7 +136,7 @@ impl Table {
             if Some(*e) != skip && !self.engines[*e].gone && self.engines[*e].down_until.is_none_or(|d| now >= d) {
                 *t = now;
                 self.engines[*e].inflight += 1;
-                return Some(*e);
+                return Some((*e, None));
             }
         }
         // Fewest requests in flight, then fewest sessions, so sessions spread when idle too.
@@ -139,14 +145,13 @@ impl Table {
             held[*e] += 1;
         }
         let e = (0..self.engines.len()).filter(|&e| Some(e) != skip && self.up(e, now)).min_by_key(|&e| (self.engines[e].inflight, held[e]))?;
-        if let Some(s) = session {
-            if self.sessions.insert(s.to_string(), (e, now)).is_some() {
-                self.moved += 1;
-            }
+        let from = session.and_then(|s| self.sessions.insert(s.to_string(), (e, now))).map(|(f, _)| f);
+        if from.is_some() {
+            self.moved += 1;
         }
         self.placed += 1;
         self.engines[e].inflight += 1;
-        Some(e)
+        Some((e, from.filter(|&f| !self.engines[f].unreachable)))
     }
 
     /// The prefill engine for a request: the session's own (by hash) while it is up, else the
@@ -319,11 +324,17 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
     };
     let mut skip = None;
     let mut overloaded = false;
+    // The engine the session moved off, kept if the engine it moved to refuses too.
+    let mut handoff: Option<String> = None;
     for attempt in 0..2 {
-        let placed = s.0.lock().expect("router table lock").place(session.as_deref(), skip);
-        let Some(e) = placed else { break };
+        // URLs read under the lock `place` held, before `sync` can reuse a slot.
+        let placed = {
+            let mut t = s.0.lock().expect("router table lock");
+            t.place(session.as_deref(), skip).map(|(e, from)| (e, t.engines[e].url.clone(), handoff.clone().or_else(|| from.map(|f| t.engines[f].url.clone()))))
+        };
+        let Some((e, base, drained)) = placed else { break };
         let slot = Slot(s.clone(), e);
-        let base = s.0.lock().expect("router table lock").engines[e].url.clone();
+        handoff.clone_from(&drained);
         let url = format!("{base}{path}");
         let mut rb = s.1.request(parts.method.clone(), &url).body(Bytes::clone(&body));
         for (k, v) in &parts.headers {
@@ -331,14 +342,18 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                 rb = rb.header(k, v);
             }
         }
-        if let Some(src) = &source {
+        // A prefill engine holds the whole prompt; else the old engine the session's past turns.
+        if let Some(src) = source.as_ref().or(drained.as_ref()) {
             rb = rb.header(crate::transfer::SOURCE_HEADER, src.as_str());
         }
         match rb.send().await {
             // A draining or overloaded engine answers 503: try another.
             Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
                 crate::log::warn("engine unavailable", json!({"engine": url, "trace_id": trace_id}));
-                s.0.lock().expect("router table lock").engines[e].down_until = Some(Instant::now() + DOWN_FOR);
+                let mut t = s.0.lock().expect("router table lock");
+                t.engines[e].down_until = Some(Instant::now() + DOWN_FOR);
+                t.engines[e].unreachable = false;
+                drop(t);
                 skip = Some(e);
             }
             // A full engine is not down: try another, else pass its answer on.
@@ -347,6 +362,7 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                 skip = Some(e);
             }
             Ok(resp) => {
+                s.0.lock().expect("router table lock").engines[e].unreachable = false;
                 logged(Some(&base), resp.status());
                 let mut out = Response::builder().status(resp.status().as_u16());
                 for (k, v) in resp.headers() {
@@ -365,6 +381,7 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                 crate::log::warn("engine unreachable", json!({"engine": url, "trace_id": trace_id, "error": err.to_string()}));
                 let mut t = s.0.lock().expect("router table lock");
                 t.engines[e].down_until = Some(Instant::now() + DOWN_FOR);
+                t.engines[e].unreachable = true;
                 drop(t);
                 skip = Some(e);
             }
@@ -389,30 +406,57 @@ mod tests {
     #[test]
     fn sessions_stick_and_new_ones_spread() {
         let mut t = table(3);
-        let a = t.place(Some("a"), None).unwrap();
-        let b = t.place(Some("b"), None).unwrap();
+        let a = t.place(Some("a"), None).unwrap().0;
+        let b = t.place(Some("b"), None).unwrap().0;
         assert_ne!(a, b);
-        assert_eq!(t.place(Some("a"), None), Some(a));
+        assert_eq!(t.place(Some("a"), None), Some((a, None)));
         assert_eq!(t.engines[a].inflight, 2);
     }
 
     #[test]
     fn idle_engines_share_new_sessions() {
         let mut t = table(2);
-        let a = t.place(Some("a"), None).unwrap();
+        let a = t.place(Some("a"), None).unwrap().0;
         t.engines[a].inflight = 0;
-        assert_ne!(t.place(Some("b"), None).unwrap(), a);
+        assert_ne!(t.place(Some("b"), None).unwrap().0, a);
     }
 
     #[test]
     fn a_down_engine_loses_its_sessions() {
         let mut t = table(2);
-        let a = t.place(Some("a"), None).unwrap();
+        let a = t.place(Some("a"), None).unwrap().0;
         t.engines[a].down_until = Some(Instant::now() + DOWN_FOR);
-        let b = t.place(Some("a"), None).unwrap();
+        t.engines[a].unreachable = true;
+        let (b, from) = t.place(Some("a"), None).unwrap();
         assert_ne!(a, b);
+        assert_eq!(from, None, "an unreachable engine serves no KV");
         assert_eq!(t.moved, 1);
-        assert_eq!(t.place(Some("a"), None), Some(b));
+        assert_eq!(t.place(Some("a"), None), Some((b, None)));
+    }
+
+    #[test]
+    fn sessions_moved_off_a_draining_engine_name_it() {
+        let mut t = table(3);
+        let a = t.place(Some("a"), None).unwrap().0;
+        let c = t.place(Some("c"), None).unwrap().0;
+        assert_ne!(a, c);
+        t.engines[a].down_until = Some(Instant::now() + DOWN_FOR);
+        let (b, from) = t.place(Some("a"), Some(a)).unwrap();
+        assert_ne!(b, a);
+        assert_eq!(from, Some(a));
+        assert_eq!(t.place(Some("a"), None), Some((b, None)), "only the first request after the move");
+        assert_eq!(t.place(Some("new"), None).unwrap().1, None, "a new session has no past KV");
+    }
+
+    #[test]
+    fn sessions_moved_off_an_engine_dns_dropped_name_it() {
+        let mut t = table(0);
+        t.sync(&["d1".to_string(), "d2".to_string()]);
+        let a = t.place(Some("a"), None).unwrap().0;
+        t.engines[a].inflight = 0;
+        let left: Vec<String> = t.engines.iter().filter(|e| e.url != t.engines[a].url).map(|e| e.url.clone()).collect();
+        t.sync(&left);
+        assert_eq!(t.place(Some("a"), None).unwrap().1, Some(a));
     }
 
     fn urls(v: &[&str]) -> Vec<String> {
@@ -424,18 +468,18 @@ mod tests {
         let mut t = table(1);
         t.sync(&urls(&["d1", "d2"]));
         assert_eq!(t.engines.len(), 3);
-        let a = t.place(Some("a"), None).unwrap();
-        let b = t.place(Some("b"), None).unwrap();
-        let c = t.place(Some("c"), None).unwrap();
+        let a = t.place(Some("a"), None).unwrap().0;
+        let b = t.place(Some("b"), None).unwrap().0;
+        let c = t.place(Some("c"), None).unwrap().0;
         assert_eq!([a, b, c].iter().collect::<std::collections::HashSet<_>>().len(), 3, "new engines take new sessions");
         let d1 = t.engines.iter().position(|e| e.url == "d1").unwrap();
         let on_d1 = ["a", "b", "c"].into_iter().find(|s| t.sessions[*s].0 == d1).unwrap();
         // d1 leaves: its session moves, and nothing new lands on it.
         t.sync(&urls(&["d2"]));
         assert!(t.engines[d1].gone);
-        assert_ne!(t.place(Some(on_d1), None), Some(d1));
+        assert_ne!(t.place(Some(on_d1), None).map(|p| p.0), Some(d1));
         for s in ["x", "y", "z"] {
-            assert_ne!(t.place(Some(s), None), Some(d1));
+            assert_ne!(t.place(Some(s), None).map(|p| p.0), Some(d1));
         }
         // d1 comes back in the same slot and takes sessions again.
         t.sync(&urls(&["d1", "d2"]));
@@ -444,7 +488,7 @@ mod tests {
         for e in &mut t.engines {
             e.inflight = 0;
         }
-        assert_eq!(t.place(Some("w"), None), Some(d1));
+        assert_eq!(t.place(Some("w"), None).map(|p| p.0), Some(d1));
     }
 
     #[test]
@@ -452,6 +496,7 @@ mod tests {
         assert!(name_port("insystem-engine:8000").is_ok());
         assert!(name_port("insystem-engine").is_err());
         assert!(name_port(":8000").is_err());
+        assert!(name_port("http://insystem-engine:8000").is_err());
     }
 
     #[test]
@@ -467,7 +512,7 @@ mod tests {
     fn a_new_engine_reuses_an_unused_gone_slot() {
         let mut t = table(0);
         t.sync(&urls(&["d1"]));
-        assert_eq!(t.place(Some("a"), None), Some(0));
+        assert_eq!(t.place(Some("a"), None).map(|p| p.0), Some(0));
         // d1 has a request in flight, so d2 gets a new slot.
         t.sync(&urls(&["d2"]));
         assert_eq!(t.engines.len(), 2);
@@ -476,7 +521,7 @@ mod tests {
         t.sync(&urls(&["d3"]));
         assert_eq!((t.engines.len(), t.engines[0].url.as_str(), t.engines[1].url.as_str()), (2, "d1", "d3"));
         // Once a has moved, d1's slot is free.
-        assert_eq!(t.place(Some("a"), None), Some(1));
+        assert_eq!(t.place(Some("a"), None).map(|p| p.0), Some(1));
         t.sync(&urls(&["d4"]));
         assert_eq!((t.engines.len(), t.engines[0].url.as_str()), (2, "d4"));
     }

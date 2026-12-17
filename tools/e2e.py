@@ -402,6 +402,42 @@ def disagg(prefill, decode, router, prefill_proc, log_path):
     check("decode computes when prefill is down", status == 200 and r["usage"]["completion_tokens"] == 12, (status, r))
 
 
+def handoff(a, b, router, a_proc, log_path):
+    """Scale-down: SIGTERM the engine holding a session, whose next turn then runs on the other
+    engine from the KV it fetched there, with the answer computing gives; with the old engine
+    killed hard, a moved session's prompt is computed."""
+    def turn1(session, topic):
+        msgs = [{"role": "user", "content": " ".join(f"{topic} step {i}: read the file, run the tests, fix the failure." for i in range(12))}]
+        body = {"messages": msgs, "max_tokens": 8, "temperature": 0, "ignore_eos": True, "chat_template_kwargs": {"enable_thinking": False}}
+        status, r = call(router + "/v1/chat/completions", body, headers={"x-session-id": session})
+        if status != 200:
+            return status, 0, body
+        msgs = msgs + [r["choices"][0]["message"], {"role": "user", "content": "now run them again"}]
+        return status, r["usage"]["prompt_tokens"], {**body, "messages": msgs}
+
+    # Least-loaded placement: s1 and s3 on the first engine, s2 on the second.
+    turns = {s: turn1(s, s) for s in ("s1", "s2", "s3")}
+    check("sessions placed", all(t[0] == 200 for t in turns.values()), turns)
+    a_proc.send_signal(signal.SIGTERM)
+    time.sleep(1.0)
+    _, first, body = turns["s1"]
+    status, got = call(router + "/v1/chat/completions", body, headers={"x-session-id": "s1"})
+    cached = got.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0) if status == 200 else 0
+    check("moved session resumes from the drained engine's KV", status == 200 and cached >= first - 16, (status, cached, first, got))
+    fetched = [l.strip() for l in open(log_path) if l.startswith("kv fetched") and a in l]
+    check("kv fetched from the drained engine", fetched, fetched)
+    status, ready = call(a + "/ready")
+    check("drained engine serves kv while not ready", status == 503 and call(a + "/kv/info")[0] == 200, (status, ready))
+    status, want = call(b + "/v1/chat/completions", {**body, "cache_salt": "fresh"})
+    computed = status == 200 and want["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+    check("same answer as computing", computed and got["choices"][0]["message"] == want["choices"][0]["message"], (got, want))
+    a_proc.kill()
+    a_proc.wait()
+    _, _, body = turns["s3"]
+    status, r = call(router + "/v1/chat/completions", body, headers={"x-session-id": "s3"})
+    check("drained engine gone: the moved session computes", status == 200 and r["usage"]["completion_tokens"] == 8, (status, r))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="target/release/insystem")
@@ -425,6 +461,12 @@ def main():
     prep = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{pp}", "--role", "prefill"], stdout=log, stderr=log)
     decp = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{dp}", "--kv-peer", pre], stdout=log, stderr=log)
     drtr = subprocess.Popen([a.bin, "router", "--log-json", "--addr", f"127.0.0.1:{drp}", "--engine", dec, "--prefill", pre], stdout=log, stderr=log)
+    hap, hbp, hrp = free_port(), free_port(), free_port()
+    ha, hb, hrouter = f"http://127.0.0.1:{hap}", f"http://127.0.0.1:{hbp}", f"http://127.0.0.1:{hrp}"
+    # Each trusts the other through DNS (localhost), as the chart's peers service does.
+    hap_proc = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{hap}", "--kv-peer-dns", f"localhost:{hbp}", "--drain-grace-s", "60"], stdout=log, stderr=log)
+    hbp_proc = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{hbp}", "--kv-peer-dns", f"localhost:{hap}", "--drain-grace-s", "60"], stdout=log, stderr=log)
+    hrtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{hrp}", "--engine", ha, "--engine", hb], stdout=log, stderr=log)
     try:
         wait_ready(engine, eng)
         for _ in range(100):
@@ -442,8 +484,11 @@ def main():
         wait_ready(dec, decp)
         log.flush()
         disagg(pre, dec, drouter, prep, os.path.join(work, "engine.log"))
+        wait_ready(ha, hap_proc)
+        wait_ready(hb, hbp_proc)
+        handoff(ha, hb, hrouter, hap_proc, os.path.join(work, "engine.log"))
     finally:
-        for p in (eng, rtr, sml, srtr, prep, decp, drtr):
+        for p in (eng, rtr, sml, srtr, prep, decp, drtr, hap_proc, hbp_proc, hrtr):
             if p.poll() is None:
                 p.kill()
         log.close()

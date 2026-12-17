@@ -1,7 +1,9 @@
 //! KV transfer between engines. A prefill engine (`--role prefill`) keeps each finished
-//! request's blocks in its store; a decode engine sent a request with `x-kv-source: URL` (a peer
-//! it lists with `--kv-peer`) first fetches the prompt's blocks it lacks from there into its own
-//! store, so the request is admitted as a store hit. Two transports:
+//! request's blocks in its store, as a draining engine does; an engine sent a request with
+//! `x-kv-source: URL` (a peer it lists with `--kv-peer`) first fetches the prompt's blocks it
+//! lacks from there into its own store, so the request is admitted as a store hit. A source
+//! `http://IP:PORT` is also trusted when `--kv-peer-dns NAME:PORT` resolves to that address,
+//! e.g. a headless service listing every engine pod. Two transports:
 //!
 //! - store to store, when the peer is on this machine and its store is the same kind of memory
 //!   as this engine's (`/kv/info` `shared_store`): this engine locates the entries
@@ -57,6 +59,22 @@ pub fn decode(mut bytes: &[u8]) -> Result<Vec<ExportedBlock>, String> {
     Ok(out)
 }
 
+/// Whether `source` is a `--kv-peer`, or `http://IP:PORT` with that address among a
+/// `--kv-peer-dns` name's.
+async fn trusted(allowed: &[String], dns: &[String], source: &str) -> bool {
+    if allowed.iter().any(|p| p == source) {
+        return true;
+    }
+    let Some(addr) = source.strip_prefix("http://").and_then(|s| s.parse::<std::net::SocketAddr>().ok()) else { return false };
+    for name in dns {
+        let found = tokio::time::timeout(std::time::Duration::from_secs(2), tokio::net::lookup_host(name.as_str())).await;
+        if found.is_ok_and(|r| r.is_ok_and(|mut a| a.any(|a| a == addr))) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Deserialize)]
 pub struct Hashes {
     hashes: Vec<BlockHash>,
@@ -98,6 +116,8 @@ pub async fn kv_locate(State(app): State<Shared>, Json(req): Json<Hashes>) -> Re
 pub struct Transfer {
     /// The peers requests may name, base URLs.
     allowed: Vec<String>,
+    /// NAME:PORT whose addresses are peers too.
+    peer_dns: Vec<String>,
     client: reqwest::Client,
     /// This engine's KV layout; a peer must have the same.
     fingerprint: String,
@@ -110,13 +130,14 @@ pub struct Transfer {
 
 impl Transfer {
     /// `api_key` is sent to peers, which run with the same key as this engine.
-    pub fn new(allowed: &[String], own: &KvInfo, api_key: Option<&str>) -> anyhow::Result<Self> {
+    pub fn new(allowed: &[String], peer_dns: &[String], own: &KvInfo, api_key: Option<&str>) -> anyhow::Result<Self> {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(k) = api_key {
             headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {k}").parse()?);
         }
         Ok(Self {
             allowed: allowed.iter().map(|p| p.trim_end_matches('/').to_string()).collect(),
+            peer_dns: peer_dns.to_vec(),
             client: reqwest::Client::builder().no_proxy().default_headers(headers).connect_timeout(std::time::Duration::from_secs(2)).build()?,
             fingerprint: own.fingerprint.clone(),
             store_kind: own.shared_store.as_ref().map(|s| s.kind),
@@ -129,7 +150,7 @@ impl Transfer {
     pub async fn fetch_prefix(&self, engine: &EngineHandle, headers: &HeaderMap, prompt: &[u32], salt: Option<&str>) {
         let Some(source) = headers.get(SOURCE_HEADER).and_then(|v| v.to_str().ok()).map(|s| s.trim_end_matches('/')) else { return };
         let trace_id = crate::trace::id(headers);
-        if !self.allowed.iter().any(|p| p == source) {
+        if !trusted(&self.allowed, &self.peer_dns, source).await {
             crate::log::warn("kv source is not a --kv-peer; computing the prompt", json!({"source": source, "trace_id": trace_id}));
             return;
         }
@@ -259,5 +280,15 @@ mod tests {
         ];
         assert_eq!(decode(&encode(&blocks)).unwrap(), blocks);
         assert!(decode(&encode(&blocks)[..29]).is_err());
+    }
+
+    #[tokio::test]
+    async fn peers_are_listed_or_resolved() {
+        let (allowed, dns) = (vec!["http://10.0.0.5:8001".to_string()], vec!["localhost:8000".to_string()]);
+        assert!(trusted(&allowed, &dns, "http://10.0.0.5:8001").await);
+        assert!(trusted(&allowed, &dns, "http://127.0.0.1:8000").await);
+        for bad in ["http://10.0.0.5:8002", "http://127.0.0.1:8001", "https://127.0.0.1:8000", "http://127.0.0.1:8000/x", "http://evil@127.0.0.1:8000", "http://localhost:8000"] {
+            assert!(!trusted(&allowed, &dns, bad).await, "{bad}");
+        }
     }
 }

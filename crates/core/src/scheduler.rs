@@ -250,6 +250,14 @@ impl Scheduler {
         self.save(evicted);
     }
 
+    /// Saves every block the cache holds to the store, and from now on each finished
+    /// request's blocks, so a peer can fetch them before this engine exits.
+    pub fn save_cached(&mut self) {
+        self.cfg.save_finished = true;
+        let cached = self.kv.cached();
+        self.save(cached);
+    }
+
     /// Saves cached blocks to the store, unless it holds them already.
     fn save(&mut self, copies: Vec<(BlockCopy, Option<BlockHash>)>) {
         let store = self.store.clone();
@@ -1090,6 +1098,35 @@ mod tests {
         s.update(&x.wait()).unwrap();
         assert!(hashes.iter().all(|h| x.store.contains_key(&(*h, 0))), "written");
         assert!(s.schedule_store().is_none() && !s.has_work());
+    }
+
+    /// A draining engine saves what its cache holds, then each request that finishes after.
+    #[test]
+    fn save_cached_stores_the_cache_and_later_finishes() {
+        let kinds = [KvKind::Full, KvKind::Window(8)];
+        let groups: Vec<GroupSpec> = kinds.iter().map(|&kind| GroupSpec { kind, num_blocks: 40 }).collect();
+        let mut s = Scheduler::new(
+            SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 64, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
+            KvCache::new(4, &groups, true),
+            StoreIndex::handle(64),
+        );
+        let mut x = FakeExec::new(&s, &kinds);
+        let req = |id, prompt: &[u32]| Request { id, prompt: prompt.to_vec(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } };
+        let first: Vec<u32> = (1..=40).collect();
+        s.add(req(1, &first)).unwrap();
+        run(&mut s, &mut x, 1);
+        let hashes = s.prompt_hashes(&first, None);
+        assert!(hashes.iter().all(|h| !s.store.lock().unwrap().has_hash(h)), "nothing saved before the drain");
+        s.save_cached();
+        let d = s.schedule_store().expect("saves held");
+        x.submit(&d);
+        s.update(&x.wait()).unwrap();
+        assert!(hashes.iter().all(|h| x.store.contains_key(&(*h, 0))), "the cache's blocks written");
+        assert!(x.store.keys().any(|(_, g)| *g == 1), "window blocks too");
+        let second: Vec<u32> = (100..=140).collect();
+        s.add(req(2, &second)).unwrap();
+        run(&mut s, &mut x, 1);
+        assert!(s.prompt_hashes(&second, None).iter().all(|h| x.store.contains_key(&(*h, 0))), "a later finish saved");
     }
 
     /// A prefill engine keeps a finished prompt's blocks in its store; a decode engine that

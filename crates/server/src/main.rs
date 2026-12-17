@@ -130,10 +130,15 @@ pub struct EngineArgs {
     /// fetch (`GET /kv/blocks`); needs `--kv-store-gb`.
     #[arg(long, value_enum, default_value_t = Role::Both)]
     pub role: Role,
-    /// A prefill engine this engine may fetch KV from when a request names it in `x-kv-source`
-    /// (serve only); repeat for each.
+    /// An engine this engine may fetch KV from when a request names it in `x-kv-source` (serve
+    /// only): a prefill engine, or another engine behind the same router, whose moved sessions
+    /// resume from its KV while it drains. Repeat for each.
     #[arg(long = "kv-peer")]
     pub kv_peers: Vec<String>,
+    /// NAME:PORT whose resolved addresses are KV peers too, e.g. a headless service listing every
+    /// engine pod, draining ones included (serve only). Repeat for each.
+    #[arg(long = "kv-peer-dns", value_parser = router::name_port)]
+    pub kv_peer_dns: Vec<String>,
     /// Ranks the model is split over: attention heads and dense layers by tensor parallelism,
     /// experts by expert parallelism. Each rank gets `--kv-cache-gb` for its KV heads.
     #[arg(long, default_value_t = 1)]

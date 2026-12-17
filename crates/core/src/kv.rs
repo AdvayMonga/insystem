@@ -195,6 +195,26 @@ impl BlockPool {
         std::mem::take(&mut self.evicted)
     }
 
+    /// Every block holding a cached prefix, least recently used first: free ones in eviction
+    /// order, then those in use.
+    pub fn cached_blocks(&self) -> Vec<Evicted> {
+        let mut free = Vec::with_capacity(self.num_free);
+        let mut b = self.head;
+        while b != NIL {
+            free.push(b);
+            b = self.blocks[b as usize].next;
+        }
+        let in_use = self.cached.values().copied().filter(|&b| !self.blocks[b as usize].in_free);
+        free.into_iter()
+            .chain(in_use)
+            .filter_map(|b| {
+                let blk = &self.blocks[b as usize];
+                let h = blk.hash.filter(|h| self.cached.get(h) == Some(&b))?;
+                Some(Evicted { hash: h, parent: blk.parent, block: b })
+            })
+            .collect()
+    }
+
     /// Drops every cached hash (the blocks themselves stay where they are).
     pub fn reset_prefix_cache(&mut self) {
         for (_, b) in self.cached.drain() {
@@ -222,6 +242,21 @@ mod tests {
         m.acquire(a[0]);
         m.acquire(a[1]);
         assert_eq!(m.num_free(), 6);
+    }
+
+    #[test]
+    fn cached_blocks_come_least_recent_first() {
+        let mut m = BlockPool::new(4, true);
+        let a = m.allocate(2).unwrap();
+        m.register(a[0], BlockHash(1), None);
+        m.register(a[1], BlockHash(2), Some(BlockHash(1)));
+        m.release(&a);
+        let b = m.allocate(1).unwrap();
+        m.register(b[0], BlockHash(3), None);
+        // Released in reverse: block 2 is evicted before block 1; block 3 is still in use.
+        let order: Vec<u64> = m.cached_blocks().iter().map(|e| e.hash.0 as u64).collect();
+        assert_eq!(order, vec![2, 1, 3]);
+        assert_eq!(m.cached_blocks()[0].parent, Some(BlockHash(1)));
     }
 
     #[test]
