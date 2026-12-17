@@ -60,7 +60,9 @@ cache; later starts load from it.
 
 ## Platforms
 
-- Modal: `modal/app.py`. Put the command in the `subprocess.Popen` list.
+- Modal: `modal/app.py`, built from the checkout's Dockerfile. Put the command in the `subprocess.Popen`
+  list; `GPU=B200` picks another GPU (default H100). `modal run deploy/modal/app.py::check` runs
+  `tools/gpu_check.py` (startup timing, disk tier, drain handoff) on an H200.
 - Baseten: `baseten/config.yaml`. Put the command in `start_command`.
 - Kubernetes: `helm/insystem`.
 
