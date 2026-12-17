@@ -601,7 +601,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let rid = format!("{}-{id0}", if is_chat { "chatcmpl" } else { "cmpl" });
     let call_ids: Vec<String> = (0..n).map(|i| if i == 0 { rid.clone() } else { format!("{rid}-{i}") }).collect();
     let model = app.model.clone();
-    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::trace::id(&headers), session, n_prompt);
+    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::trace::id(&headers), session, &prompt);
     let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
     let timeout_msg = format!("request timed out after {}s", app.timeout.map_or(0, |t| t.as_secs()));
     let usage = move |choices: &[Choice]| {

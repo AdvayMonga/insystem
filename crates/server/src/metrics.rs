@@ -1,16 +1,29 @@
 //! Request metrics kept by the HTTP layer, and `/metrics` in the Prometheus text format with the
 //! engine's own counters and gauges.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use insystem_kvkey::BlockHash;
 
 use serde_json::{json, Value};
 
 /// Upper bounds in seconds; latencies from a millisecond to minutes.
 const LATENCY: &[f64] = &[0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 80.0];
+/// Seconds between a session's turns: tool calls, up to an hour.
+const GAP: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
+const TOKENS: &[f64] = &[16.0, 64.0, 256.0, 1024.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0, 131072.0, 262144.0];
+const RATIO: &[f64] = &[0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0];
+
+/// Tokens per block when comparing a session's prompts.
+const TURN_BLOCK: usize = 256;
+/// An idle session counts as parked for this long after its last turn.
+const PARKED_FOR: Duration = Duration::from_secs(300);
+/// Sessions held before idle ones past `PARKED_FOR` are dropped.
+const MAX_SESSIONS: usize = 4096;
 
 #[derive(Default)]
 struct Histogram {
@@ -20,21 +33,21 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn observe(&mut self, v: f64) {
+    fn observe(&mut self, bounds: &[f64], v: f64) {
         if self.counts.is_empty() {
-            self.counts = vec![0; LATENCY.len()];
+            self.counts = vec![0; bounds.len()];
         }
-        if let Some(i) = LATENCY.iter().position(|&b| v <= b) {
+        if let Some(i) = bounds.iter().position(|&b| v <= b) {
             self.counts[i] += 1;
         }
         self.sum += v;
         self.n += 1;
     }
 
-    fn render(&self, out: &mut String, name: &str, help: &str) {
+    fn render(&self, out: &mut String, bounds: &[f64], name: &str, help: &str) {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
         let mut acc = 0;
-        for (i, b) in LATENCY.iter().enumerate() {
+        for (i, b) in bounds.iter().enumerate() {
             acc += self.counts.get(i).copied().unwrap_or(0);
             let _ = writeln!(out, "{name}_bucket{{le=\"{b}\"}} {acc}");
         }
@@ -47,6 +60,10 @@ struct Inner {
     ttft: Histogram,
     itl: Histogram,
     e2e: Histogram,
+    turn_gap: Histogram,
+    uncached: Histogram,
+    prefix_kept: Histogram,
+    sessions: HashMap<String, Session>,
     prompt_tokens: u64,
     cached_tokens: u64,
     generation_tokens: u64,
@@ -54,6 +71,14 @@ struct Inner {
     finished: BTreeMap<String, u64>,
     /// Responses by path and status code.
     http: BTreeMap<(String, u16), u64>,
+}
+
+/// What a session's next turn is compared with.
+struct Session {
+    in_flight: usize,
+    last_end: Option<Instant>,
+    /// Block hashes of its last prompt, `TURN_BLOCK` tokens each.
+    hashes: Vec<BlockHash>,
 }
 
 #[derive(Default)]
@@ -134,9 +159,17 @@ impl Metrics {
         for (g, (t, free)) in arr("kv_total_blocks").iter().zip(arr("kv_free_blocks")).enumerate() {
             let _ = writeln!(out, "insystem_kv_group_usage_ratio{{group=\"{g}\"}} {}", if *t > 0.0 { 1.0 - free / t } else { 0.0 });
         }
-        m.ttft.render(&mut out, "insystem_time_to_first_token_seconds", "From request arrival to its first token.");
-        m.itl.render(&mut out, "insystem_inter_token_latency_seconds", "Between consecutive output tokens.");
-        m.e2e.render(&mut out, "insystem_request_latency_seconds", "From request arrival to its last token.");
+        let now = Instant::now();
+        let active = m.sessions.values().filter(|s| s.in_flight > 0).count();
+        let parked = m.sessions.values().filter(|s| s.in_flight == 0 && s.last_end.is_some_and(|t| now - t < PARKED_FOR)).count();
+        let _ = writeln!(out, "# HELP insystem_sessions_active Sessions with a request in flight.\n# TYPE insystem_sessions_active gauge\ninsystem_sessions_active {active}");
+        let _ = writeln!(out, "# HELP insystem_sessions_parked Sessions with nothing in flight whose last turn ended in the last {}s.\n# TYPE insystem_sessions_parked gauge\ninsystem_sessions_parked {parked}", PARKED_FOR.as_secs());
+        m.ttft.render(&mut out, LATENCY, "insystem_time_to_first_token_seconds", "From request arrival to its first token.");
+        m.itl.render(&mut out, LATENCY, "insystem_inter_token_latency_seconds", "Between consecutive output tokens.");
+        m.e2e.render(&mut out, LATENCY, "insystem_request_latency_seconds", "From request arrival to its last token.");
+        m.turn_gap.render(&mut out, GAP, "insystem_session_turn_gap_seconds", "From a session's last request finishing to its next arriving, with none in flight.");
+        m.uncached.render(&mut out, TOKENS, "insystem_prompt_uncached_tokens", "Prompt tokens of a finished request found in no cache.");
+        m.prefix_kept.render(&mut out, RATIO, "insystem_session_prefix_kept_ratio", "Share of a session's previous prompt its next one starts with (below 1 when the context was compacted or edited).");
         if let Some(model) = vllm_model {
             let aliases = vllm_names(&out, model);
             out.push_str(&aliases);
@@ -211,14 +244,40 @@ pub struct Tracker {
     prompt: usize,
     cached: usize,
     out: usize,
+    /// Seconds since the session's last turn ended, and the share of that turn's prompt kept.
+    gap: Option<f64>,
+    kept: Option<f64>,
     done: bool,
 }
 
 impl Tracker {
-    pub fn new(m: Arc<Metrics>, id: String, trace: Option<String>, session: Option<String>, prompt: usize) -> Self {
+    pub fn new(m: Arc<Metrics>, id: String, trace: Option<String>, session: Option<String>, prompt: &[u32]) -> Self {
         let now = Instant::now();
         m.1.fetch_add(1, Ordering::Relaxed);
-        Self { m, id, trace, session, start: now, first: None, last: now, prompt, cached: 0, out: 0, done: false }
+        let (mut gap, mut kept) = (None, None);
+        if let Some(name) = &session {
+            let hashes = insystem_kvkey::block_hashes(insystem_kvkey::root("turns"), prompt, TURN_BLOCK);
+            let mut i = m.0.lock().expect("metrics lock");
+            if i.sessions.len() >= MAX_SESSIONS {
+                i.sessions.retain(|_, s| s.in_flight > 0 || s.last_end.is_some_and(|t| now - t < PARKED_FOR));
+            }
+            let s = i.sessions.entry(name.clone()).or_insert(Session { in_flight: 0, last_end: None, hashes: Vec::new() });
+            if s.in_flight == 0 {
+                gap = s.last_end.map(|t| (now - t).as_secs_f64());
+            }
+            if !s.hashes.is_empty() {
+                kept = Some(s.hashes.iter().zip(&hashes).take_while(|(a, b)| a == b).count() as f64 / s.hashes.len() as f64);
+            }
+            s.in_flight += 1;
+            s.hashes = hashes;
+            if let Some(g) = gap {
+                i.turn_gap.observe(GAP, g);
+            }
+            if let Some(k) = kept {
+                i.prefix_kept.observe(RATIO, k);
+            }
+        }
+        Self { m, id, trace, session, start: now, first: None, last: now, prompt: prompt.len(), cached: 0, out: 0, gap, kept, done: false }
     }
 
     /// `n` new tokens arrived, `cached` prompt tokens reported with them.
@@ -232,12 +291,12 @@ impl Tracker {
         if self.first.is_none() {
             let t = (now - self.start).as_secs_f64();
             self.first = Some(t);
-            m.ttft.observe(t);
+            m.ttft.observe(LATENCY, t);
         } else {
             // Tokens arriving together (accepted drafts) share the gap.
             let gap = (now - self.last).as_secs_f64() / n as f64;
             for _ in 0..n {
-                m.itl.observe(gap);
+                m.itl.observe(LATENCY, gap);
             }
         }
         self.last = now;
@@ -251,7 +310,12 @@ impl Tracker {
         let e2e = self.start.elapsed().as_secs_f64();
         {
             let mut m = self.m.0.lock().expect("metrics lock");
-            m.e2e.observe(e2e);
+            m.e2e.observe(LATENCY, e2e);
+            m.uncached.observe(TOKENS, self.prompt.saturating_sub(self.cached) as f64);
+            if let Some(s) = self.session.as_ref().and_then(|n| m.sessions.get_mut(n)) {
+                s.in_flight -= 1;
+                s.last_end = Some(Instant::now());
+            }
             m.prompt_tokens += self.prompt as u64;
             m.cached_tokens += self.cached as u64;
             m.generation_tokens += self.out as u64;
@@ -261,7 +325,7 @@ impl Tracker {
         crate::log::info(
             "request",
             json!({"id": self.id, "trace_id": self.trace, "session": self.session, "finish": reason, "prompt_tokens": self.prompt, "cached_tokens": self.cached,
-                   "completion_tokens": self.out, "ttft_s": self.first, "latency_s": e2e}),
+                   "completion_tokens": self.out, "ttft_s": self.first, "latency_s": e2e, "turn_gap_s": self.gap, "prefix_kept": self.kept}),
         );
     }
 }
@@ -275,6 +339,39 @@ impl Drop for Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session's turns: the second extends the first, the third starts over (a compaction).
+    #[test]
+    fn session_turns_measure_gap_kept_prefix_and_uncached() {
+        let m = Arc::new(Metrics::default());
+        let turn = |prompt: &[u32], cached| {
+            let mut t = Tracker::new(m.clone(), "r".into(), None, Some("s".into()), prompt);
+            t.tokens(1, cached);
+            t
+        };
+        let first: Vec<u32> = (0..512).collect();
+        let t = turn(&first, 0);
+        let text = m.render(&Value::Null, None);
+        assert!(text.contains("insystem_sessions_active 1\n") && text.contains("insystem_sessions_parked 0\n"));
+        drop(t);
+        let second: Vec<u32> = (0..800).collect();
+        drop(turn(&second, 512));
+        drop(turn(&[7; 600], 0));
+        let text = m.render(&Value::Null, None);
+        for want in [
+            "insystem_sessions_active 0",
+            "insystem_sessions_parked 1",
+            "insystem_session_turn_gap_seconds_count 2",
+            "insystem_session_prefix_kept_ratio_bucket{le=\"0.1\"} 1",
+            "insystem_session_prefix_kept_ratio_bucket{le=\"0.99\"} 1",
+            "insystem_session_prefix_kept_ratio_count 2",
+            "insystem_prompt_uncached_tokens_bucket{le=\"256\"} 0",
+            "insystem_prompt_uncached_tokens_bucket{le=\"1024\"} 3",
+            "insystem_prompt_uncached_tokens_sum 1400",
+        ] {
+            assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
+        }
+    }
 
     #[test]
     fn kv_stats_render_by_tier_group_and_distance() {
@@ -305,7 +402,7 @@ mod tests {
         let m = Metrics::default();
         {
             let mut i = m.0.lock().unwrap();
-            i.ttft.observe(0.02);
+            i.ttft.observe(LATENCY, 0.02);
             i.prompt_tokens = 3;
             i.finished.insert("stop".into(), 1);
         }
