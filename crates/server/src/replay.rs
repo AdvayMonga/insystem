@@ -507,8 +507,8 @@ fn finish(
 mod tests {
     use super::*;
 
-    /// With one sequence at a time the second request waits for the first; both waits and
-    /// every step's tokens are recorded.
+    /// With one sequence at a time each request waits for the one before; every wait and
+    /// step is recorded, and a prompt sent again computes one token in a mixed step.
     #[test]
     fn engine_records_queue_wait_and_step_tokens() {
         let cost = CostModel { step_s: 0.0, flops_per_token: 0.0, attn_flops_per_ctx: 0.0, flops_per_s: 1.0, kv_bytes_per_token: 0.0, hbm_bytes_per_s: 1.0, link_bytes_per_s: 1.0 };
@@ -516,17 +516,17 @@ mod tests {
         let exec = SimExecutor { rows: Rows::new(4, 1), spec: spec.clone(), cost, clock: 0.0, busy: 0.0, results: VecDeque::new() };
         let cfg = EngineConfig { max_num_seqs: 1, max_num_batched_tokens: 64, max_model_len: 128, enable_prefix_caching: true, eos_token_ids: vec![], num_speculative_tokens: 0, pipeline_depth: 1, publish_kv_events: false, decode_reserve_tokens: 0, save_finished: false };
         let mut e = Engine::new(cfg, exec).unwrap();
-        for id in 1..=2 {
-            e.add_request(Request { id, prompt: (1..=20).map(|t| t + id as u32 * 100).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 3, ignore_eos: true, ..Default::default() } }).unwrap();
+        for id in 1..=3u64 {
+            e.add_request(Request { id, prompt: (1..=17).map(|t| t + id.min(2) as u32 * 100).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 3, ignore_eos: true, ..Default::default() } }).unwrap();
         }
         while e.has_work() {
             e.step().unwrap();
         }
         let s = &e.stats;
-        assert_eq!(s.queue_wait.counts.iter().sum::<u64>(), 2);
-        // Per request: a 20-token prefill, then two decodes of one token.
-        assert_eq!((s.step_tokens_mixed.counts.iter().sum::<u64>(), s.step_tokens_mixed.sum), (2, 40.0));
-        assert_eq!((s.step_tokens_decode.counts.iter().sum::<u64>(), s.step_tokens_decode.sum), (4, 4.0));
+        assert_eq!(s.queue_wait.counts.iter().sum::<u64>(), 3);
+        // Per request a prefill (17, 17, then 1 token past request 2's cached 16), then two decodes.
+        assert_eq!((s.step_tokens_mixed.counts.iter().sum::<u64>(), s.step_tokens_mixed.sum), (3, 35.0));
+        assert_eq!((s.step_tokens_decode.counts.iter().sum::<u64>(), s.step_tokens_decode.sum), (6, 6.0));
         assert!(e.sched.stalls.seqs > 0);
     }
 }

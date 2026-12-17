@@ -680,7 +680,8 @@ impl Scheduler {
             budget -= n;
         }
 
-        if !self.waiting.is_empty() {
+        // Counted for passes that submit compute, so passes that find nothing to run do not.
+        if !self.waiting.is_empty() && (!steps.is_empty() || !self.loads.is_empty()) {
             let st = &mut self.stalls;
             match () {
                 _ if no_room => st.kv += 1,
@@ -1100,7 +1101,7 @@ mod tests {
             let (stored, missed) = if store > 0 { (3, 12) } else { (0, 15) };
             assert_eq!((k.lookup_device, k.lookup_store, k.lookup_miss, k.lookup_disk), (1, stored, missed, 0), "store {store}");
             assert_eq!(k.recomputed_tokens, if store > 0 { 0 } else { 12 }, "store {store}");
-            assert_eq!((&k.reuse_distance[..2], k.reuse_distance_sum), (&[2, 1][..], 3), "store {store}");
+            assert_eq!((&k.reuse_distance.counts[..2], k.reuse_distance.sum), (&[2, 1][..], 3.0), "store {store}");
         }
     }
 
@@ -1123,6 +1124,23 @@ mod tests {
         assert_eq!((st.seqs, st.kv, st.budget, st.preempted), (0, 1, 0, 0));
         let st = two(sched(64, 8, 0));
         assert_eq!((st.seqs, st.kv, st.budget, st.preempted), (0, 0, 1, 0));
+        // Two running sequences outgrow 6 blocks: the newer is preempted while a third waits.
+        let mut s = sched(6, 64, 0);
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        for id in 1..=2 {
+            s.add(req(id, 8, 12)).unwrap();
+        }
+        let d = s.schedule();
+        x.submit(&d);
+        s.update(&x.wait()).unwrap();
+        s.add(req(3, 8, 1)).unwrap();
+        let before = s.stalls.preempted;
+        while s.num_preemptions == 0 {
+            let d = s.schedule();
+            x.submit(&d);
+            s.update(&x.wait()).unwrap();
+        }
+        assert!(s.stalls.preempted > before);
     }
 
     /// Pipelining and speculation change how work is batched, never the tokens.

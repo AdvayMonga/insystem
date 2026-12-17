@@ -6,11 +6,15 @@ use std::collections::{HashMap, VecDeque};
 use insystem_kvkey::BlockHash;
 use serde::Serialize;
 
+use crate::engine::Hist;
+
 /// Ghost entries kept at most (about 100 MB).
 const MAX_GHOST: usize = 1 << 21;
 
-/// Reuse distances of up to `2^b` device evictions fall in bucket `b`.
-pub const DISTANCE_BUCKETS: usize = 24;
+/// Upper bounds in evictions of `KvStats::reuse_distance`: powers of two to `2^22`.
+pub const DISTANCE_BOUNDS: &[f64] = &[
+    1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0, 131072.0, 262144.0, 524288.0, 1048576.0, 2097152.0, 4194304.0,
+];
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct KvStats {
@@ -24,9 +28,8 @@ pub struct KvStats {
     /// Store entries dropped for room, from memory and from disk.
     pub store_evicted: u64,
     pub disk_evicted: u64,
-    /// `reuse_distance[b]`: blocks asked for again after up to `2^b` device evictions.
-    pub reuse_distance: Vec<u64>,
-    pub reuse_distance_sum: u64,
+    /// Primary-group evictions between a block leaving the cache and a request asking for it.
+    pub reuse_distance: Hist,
 }
 
 impl KvStats {
@@ -38,22 +41,11 @@ impl KvStats {
         self.recomputed_tokens += o.recomputed_tokens;
         self.store_evicted += o.store_evicted;
         self.disk_evicted += o.disk_evicted;
-        if self.reuse_distance.len() < o.reuse_distance.len() {
-            self.reuse_distance.resize(o.reuse_distance.len(), 0);
-        }
-        for (a, b) in self.reuse_distance.iter_mut().zip(&o.reuse_distance) {
-            *a += b;
-        }
-        self.reuse_distance_sum += o.reuse_distance_sum;
+        self.reuse_distance.add(&o.reuse_distance);
     }
 
     pub fn observe_distance(&mut self, d: u64) {
-        if self.reuse_distance.is_empty() {
-            self.reuse_distance = vec![0; DISTANCE_BUCKETS];
-        }
-        let b = (u64::BITS - d.max(1).saturating_sub(1).leading_zeros()) as usize;
-        self.reuse_distance[b.min(DISTANCE_BUCKETS - 1)] += 1;
-        self.reuse_distance_sum += d;
+        self.reuse_distance.observe(DISTANCE_BOUNDS, d as f64);
     }
 }
 
@@ -114,7 +106,7 @@ mod tests {
         for d in [0, 1, 2, 3, 1 << 40] {
             s.observe_distance(d);
         }
-        assert_eq!(&s.reuse_distance[..3], &[2, 1, 1]);
-        assert_eq!(s.reuse_distance[DISTANCE_BUCKETS - 1], 1);
+        assert_eq!(&s.reuse_distance.counts[..3], &[2, 1, 1]);
+        assert_eq!(s.reuse_distance.counts[DISTANCE_BOUNDS.len()], 1);
     }
 }

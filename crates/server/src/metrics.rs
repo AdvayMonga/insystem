@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use insystem_core::engine::{STEP_BOUNDS, WAIT_BOUNDS};
+use insystem_core::kvstats::DISTANCE_BOUNDS;
 use insystem_kvkey::BlockHash;
 
 use serde_json::{json, Value};
@@ -131,7 +132,7 @@ impl Metrics {
         }
         let _ = writeln!(out, "# HELP insystem_kv_store_evicted_blocks_total Block store entries dropped for room, by tier.\n# TYPE insystem_kv_store_evicted_blocks_total counter");
         let _ = writeln!(out, "insystem_kv_store_evicted_blocks_total{{medium=\"store\"}} {}\ninsystem_kv_store_evicted_blocks_total{{medium=\"disk\"}} {}", kv("store_evicted"), kv("disk_evicted"));
-        reuse_distance(&mut out, stats);
+        engine_hist(&mut out, stats, "/kv_stats/reuse_distance", DISTANCE_BOUNDS, "insystem_kv_reuse_distance_evictions", "Blocks the KV cache gave up between giving a block up and a request asking for it again.", "");
         let _ = writeln!(out, "# HELP insystem_admission_stalls_total Scheduling passes that left requests waiting, by what stopped admission.\n# TYPE insystem_admission_stalls_total counter");
         for reason in ["kv", "budget", "seqs", "preempted"] {
             let n = stats.pointer(&format!("/admission_stalls/{reason}")).and_then(Value::as_f64).unwrap_or(0.0);
@@ -188,22 +189,6 @@ impl Metrics {
         }
         out
     }
-}
-
-/// `insystem_kv_reuse_distance_evictions`: for each block a request asked for after the cache
-/// gave it up, how many blocks the cache gave up in between.
-fn reuse_distance(out: &mut String, stats: &Value) {
-    let name = "insystem_kv_reuse_distance_evictions";
-    let _ = writeln!(out, "# HELP {name} Blocks the KV cache gave up between giving a block up and a request asking for it again.\n# TYPE {name} histogram");
-    let counts: Vec<u64> = stats.pointer("/kv_stats/reuse_distance").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-    let mut acc = 0;
-    for (b, n) in counts.iter().enumerate().take(counts.len().saturating_sub(1)) {
-        acc += n;
-        let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {acc}", 1u64 << b);
-    }
-    let total: u64 = counts.iter().sum();
-    let sum = stats.pointer("/kv_stats/reuse_distance_sum").and_then(Value::as_u64).unwrap_or(0);
-    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {total}\n{name}_sum {sum}\n{name}_count {total}");
 }
 
 /// The lines of a histogram the engine keeps at `pointer` in `stats`, under `labels`; with
@@ -471,7 +456,7 @@ mod tests {
     #[test]
     fn kv_stats_render_by_tier_group_and_distance() {
         let stats = json!({
-            "kv_stats": {"lookup_device": 5, "lookup_miss": 2, "recomputed_tokens": 8, "disk_evicted": 1, "reuse_distance": [2, 1, 0, 3], "reuse_distance_sum": 15},
+            "kv_stats": {"lookup_device": 5, "lookup_miss": 2, "recomputed_tokens": 8, "disk_evicted": 1, "reuse_distance": {"counts": [2, 1, 0, 3], "sum": 15.0}},
             "kv_evicted_blocks": [4, 6], "kv_total_blocks": [10, 10], "kv_free_blocks": [5, 10],
         });
         let text = Metrics::default().render(&stats, None);

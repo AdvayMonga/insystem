@@ -59,6 +59,16 @@ impl Hist {
         self.counts[bounds.iter().position(|&b| v <= b).unwrap_or(bounds.len())] += 1;
         self.sum += v;
     }
+
+    pub fn add(&mut self, o: &Hist) {
+        if self.counts.len() < o.counts.len() {
+            self.counts.resize(o.counts.len(), 0);
+        }
+        for (a, b) in self.counts.iter_mut().zip(&o.counts) {
+            *a += b;
+        }
+        self.sum += o.sum;
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -271,7 +281,9 @@ impl<E: Executor> Engine<E> {
         self.stats.prefill_tokens += delta.seqs.iter().filter(|s| s.num_tokens > 1).map(|s| s.num_tokens as u64).sum::<u64>();
         let shape = StepShape::of(&delta);
         if !delta.seqs.is_empty() {
-            let hist = if shape.prefill_seqs == 0 { &mut self.stats.step_tokens_decode } else { &mut self.stats.step_tokens_mixed };
+            // A newly admitted sequence computes prompt tokens, even one alone after a long hit.
+            let prompt = shape.prefill_seqs > 0 || !delta.new_seqs.is_empty();
+            let hist = if prompt { &mut self.stats.step_tokens_mixed } else { &mut self.stats.step_tokens_decode };
             hist.observe(STEP_BOUNDS, (shape.decode + shape.prefill_tokens) as f64);
         }
         self.inflight.push_back(shape);
