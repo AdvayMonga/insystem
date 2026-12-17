@@ -3,20 +3,23 @@
     modal serve deploy/modal/app.py              a temporary endpoint, until Ctrl-C
     modal deploy deploy/modal/app.py             a lasting endpoint, scaled to zero when idle
     modal run deploy/modal/app.py::check         tools/gpu_check.py on one H200
+    modal run deploy/modal/app.py::smoke         tools/gpu-smoke.sh on a published image (IMAGE)
 
 GPU (default H100) picks the GPU, e.g. GPU=B200 modal deploy deploy/modal/app.py. The kernels
-need sm_90 or newer.
+need sm_90 or newer. IMAGE (default ghcr.io/advaymonga/insystem:vllm) is the image smoke checks.
 """
 
 import os
 import pathlib
 import subprocess
+import time
 
 import modal
 
 MODEL = "openai/gpt-oss-20b"
 PORT = 8000
 GPU = os.environ.get("GPU", "H100")
+IMAGE = os.environ.get("IMAGE", "ghcr.io/advaymonga/insystem:vllm")
 # In the container this file is /root/app.py and the image is already built.
 REPO = pathlib.Path(__file__).parents[2] if modal.is_local() else pathlib.Path("/")
 
@@ -47,3 +50,22 @@ def serve():
 @app.function(**common, gpu="H200", timeout=60 * 60)
 def check():
     subprocess.run(["python", "/opt/insystem/gpu_check.py", "--bin", "insystem", "--model", MODEL], check=True)
+
+
+published = (
+    modal.Image.from_registry(IMAGE, add_python="3.12")
+    .entrypoint([])
+    .apt_install("curl")
+    .add_local_file(REPO / "tools/gpu-smoke.sh", "/opt/insystem/gpu-smoke.sh")
+)
+
+
+@app.function(**{**common, "image": published}, gpu=GPU, timeout=40 * 60)
+def smoke():
+    server = subprocess.Popen(["vllm", "serve", MODEL, "--api-key", "smoke", "--host", "127.0.0.1"])
+    while subprocess.run(["curl", "-sf", "http://127.0.0.1:8000/ready"], capture_output=True).returncode:
+        if server.poll() is not None:
+            raise RuntimeError(f"the server exited with {server.returncode} before it was ready")
+        time.sleep(5)
+    subprocess.run(["bash", "/opt/insystem/gpu-smoke.sh", "http://127.0.0.1:8000"], check=True)
+    server.kill()
