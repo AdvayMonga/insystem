@@ -6,6 +6,7 @@
 //! executor-side half: the sequence state every executor keeps, and the flat
 //! [`plan::BatchPlan`] it builds for kernels.
 
+pub mod attnstats;
 pub mod blockstore;
 pub mod disk;
 pub mod engine;

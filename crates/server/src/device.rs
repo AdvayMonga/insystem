@@ -4,6 +4,7 @@ use insystem_core::Executor;
 use insystem_cuda::CudaExecutor;
 use insystem_kernels::KernelSet;
 use insystem_model::ModelSpec;
+use insystem_core::attnstats::AttnStats;
 use insystem_core::OpTimes;
 use insystem_runtime::{CpuExecutor, TpExecutor};
 use serde_json::{json, Value};
@@ -17,6 +18,11 @@ pub trait Device: Executor + Send {
 
     /// Per-op timings, when the executor keeps them.
     fn profile(&mut self) -> Option<&mut OpTimes>;
+
+    /// Where attention went, when the executor probes it.
+    fn attention(&self) -> Option<&AttnStats> {
+        None
+    }
 
     /// Switches kernels on the live engine, checked on a probe batch; returns the probe's
     /// relative error.
@@ -34,6 +40,10 @@ impl Device for CpuExecutor {
 
     fn profile(&mut self) -> Option<&mut OpTimes> {
         self.profile.as_mut()
+    }
+
+    fn attention(&self) -> Option<&AttnStats> {
+        Some(&self.attention)
     }
 
     fn swap_kernels(&mut self, ks: KernelSet, tol: f32) -> anyhow::Result<f32> {

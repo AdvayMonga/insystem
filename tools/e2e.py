@@ -284,10 +284,14 @@ def run_checks(engine, router):
     check("get plan", status == 200 and r["plan"]["version"] == 1, r)
     status, r = call(engine + "/stats")
     check("stats", status == 200 and r["steps"] > 0, str(r)[:200])
+    full = r.get("attention", {}).get("full", {})
+    probes, mass = full.get("probes", 0), sum(full.get("mass_by_distance", []))
+    check("attention probes", probes > 0 and abs(mass - probes) < 1e-3 * probes and len(full["cover"]) == 3, str(r.get("attention"))[:300])
     status, r = call(engine + "/metrics")
     series = {line.split(" ")[0]: float(line.split(" ")[1]) for line in str(r).splitlines() if line and not line.startswith("#")}
     ok = status == 200 and series.get("insystem_time_to_first_token_seconds_count", 0) > 0 and series.get("insystem_generation_tokens_total", 0) > 0 \
-        and series.get('insystem_http_responses_total{path="/v1/chat/completions",code="400"}', 0) >= 3 and "insystem_kv_cache_usage_ratio" in series
+        and series.get('insystem_http_responses_total{path="/v1/chat/completions",code="400"}', 0) >= 3 and "insystem_kv_cache_usage_ratio" in series \
+        and series.get('insystem_attention_probes_total{kind="full"}', 0) > 0
     check("prometheus metrics", ok, str(r)[:500])
     status, r = call(engine + "/kv/info")
     check("kv info", status == 200 and r["block_size"] > 0, r)

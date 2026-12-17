@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use insystem_core::engine::{STEP_BOUNDS, WAIT_BOUNDS};
+use insystem_core::attnstats::{COVER_BOUNDS, COVER_MASS, DISTANCE_BOUNDS as ATTN_DISTANCE_BOUNDS};
 use insystem_core::kvstats::DISTANCE_BOUNDS;
 use insystem_kvkey::BlockHash;
 
@@ -143,6 +144,7 @@ impl Metrics {
         for phase in ["decode", "mixed"] {
             engine_hist(&mut out, stats, &format!("/step_tokens/{phase}"), STEP_BOUNDS, "insystem_step_tokens", "", &format!("phase=\"{phase}\""));
         }
+        attention(&mut out, stats);
         let _ = writeln!(out, "# HELP insystem_requests_finished_total Requests finished, by reason.\n# TYPE insystem_requests_finished_total counter");
         for (reason, n) in &m.finished {
             let _ = writeln!(out, "insystem_requests_finished_total{{reason=\"{reason}\"}} {n}");
@@ -188,6 +190,42 @@ impl Metrics {
             out.push_str(&aliases);
         }
         out
+    }
+}
+
+/// Attention probes (`/stats` `attention`), by layer kind: probes, mass by distance from the
+/// query (cumulative, as histogram buckets are), sink mass, and the share of blocks covering
+/// each share of the mass.
+fn attention(out: &mut String, stats: &Value) {
+    if stats.get("attention").is_none_or(Value::is_null) {
+        return;
+    }
+    let kinds = ["full", "window"];
+    let get = |kind: &str, k: &str| stats.pointer(&format!("/attention/{kind}/{k}")).and_then(Value::as_f64).unwrap_or(0.0);
+    let _ = writeln!(out, "# HELP insystem_attention_probes_total Attention probes: one query token in one layer, its mass averaged over heads.\n# TYPE insystem_attention_probes_total counter");
+    for kind in kinds {
+        let _ = writeln!(out, "insystem_attention_probes_total{{kind=\"{kind}\"}} {}", get(kind, "probes"));
+    }
+    let _ = writeln!(out, "# HELP insystem_attention_mass_within_distance_total Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).\n# TYPE insystem_attention_mass_within_distance_total counter");
+    for kind in kinds {
+        let mass: Vec<f64> = stats.pointer(&format!("/attention/{kind}/mass_by_distance")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+        let mut acc = 0.0;
+        for (i, b) in ATTN_DISTANCE_BOUNDS.iter().enumerate() {
+            acc += mass.get(i).copied().unwrap_or(0.0);
+            let _ = writeln!(out, "insystem_attention_mass_within_distance_total{{kind=\"{kind}\",le=\"{b}\"}} {acc}");
+        }
+        let _ = writeln!(out, "insystem_attention_mass_within_distance_total{{kind=\"{kind}\",le=\"+Inf\"}} {}", mass.iter().sum::<f64>());
+    }
+    let _ = writeln!(out, "# HELP insystem_attention_first_block_mass_total Probed attention mass on a sequence's first block (attention sinks).\n# TYPE insystem_attention_first_block_mass_total counter");
+    for kind in kinds {
+        let _ = writeln!(out, "insystem_attention_first_block_mass_total{{kind=\"{kind}\"}} {}", get(kind, "first_block_mass"));
+    }
+    let name = "insystem_attention_cover_ratio";
+    let _ = writeln!(out, "# HELP {name} Share of a probe's attended blocks that holds `mass` of its attention.\n# TYPE {name} histogram");
+    for kind in kinds {
+        for (i, share) in COVER_MASS.iter().enumerate() {
+            engine_hist(out, stats, &format!("/attention/{kind}/cover/{i}"), COVER_BOUNDS, name, "", &format!("kind=\"{kind}\",mass=\"{share}\""));
+        }
     }
 }
 
@@ -451,6 +489,32 @@ mod tests {
             assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
         }
         assert_eq!(text.matches("# TYPE insystem_step_tokens histogram").count(), 1);
+    }
+
+    #[test]
+    fn attention_renders_by_kind_distance_and_cover() {
+        let stats = json!({"attention": {
+            "full": {"probes": 2, "mass_by_distance": [0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.25], "first_block_mass": 0.75,
+                     "cover": [{"counts": [0, 1, 1], "sum": 0.03}, {"counts": [], "sum": 0.0}, {"counts": [], "sum": 0.0}]},
+            "window": {"probes": 0, "mass_by_distance": [], "first_block_mass": 0.0, "cover": [{"counts": [], "sum": 0.0}, {"counts": [], "sum": 0.0}, {"counts": [], "sum": 0.0}]},
+        }});
+        let text = Metrics::default().render(&stats, None);
+        for want in [
+            "insystem_attention_probes_total{kind=\"full\"} 2",
+            "insystem_attention_mass_within_distance_total{kind=\"full\",le=\"0\"} 0.5",
+            "insystem_attention_mass_within_distance_total{kind=\"full\",le=\"16\"} 0.75",
+            "insystem_attention_mass_within_distance_total{kind=\"full\",le=\"262144\"} 1.75",
+            "insystem_attention_mass_within_distance_total{kind=\"full\",le=\"+Inf\"} 2",
+            "insystem_attention_first_block_mass_total{kind=\"full\"} 0.75",
+            "insystem_attention_cover_ratio_bucket{kind=\"full\",mass=\"0.5\",le=\"0.02\"} 1",
+            "insystem_attention_cover_ratio_count{kind=\"full\",mass=\"0.5\"} 2",
+            "insystem_attention_cover_ratio_count{kind=\"window\",mass=\"0.99\"} 0",
+            "insystem_attention_probes_total{kind=\"window\"} 0",
+        ] {
+            assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
+        }
+        // An executor that doesn't probe renders no attention series.
+        assert!(!Metrics::default().render(&json!({"attention": null}), None).contains("insystem_attention"));
     }
 
     #[test]

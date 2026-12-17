@@ -1,9 +1,10 @@
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use std::collections::VecDeque;
 
+use insystem_core::attnstats::AttnStats;
 use insystem_core::kvcache::KvBudget;
 use insystem_core::{BatchPlan, BlockCopy, BlockStore, CacheSpec, Executor, GroupSpec, KvKind, Rows, Sampled, SamplerSpec, SeqSlice, StepDelta, StepResult};
 use insystem_kernels::attention::{AttnArgs, AttnSeq};
@@ -107,12 +108,21 @@ pub struct CpuExecutor {
     disk_blocks: usize,
     results: VecDeque<StepResult>,
     pub profile: Option<OpTimes>,
+    /// Where attention went, from a probe every `ATTN_PROBE_EVERY` forward passes.
+    pub attention: AttnStats,
+    forwards: u64,
+    /// The sequence this pass probes, in every layer, at its last token.
+    probing: Option<usize>,
+    /// Time spent probing in the current instruction, kept out of op timings.
+    probe_time: Duration,
     /// This executor's part of the model, and the other ranks' link when it is split.
     shard: Shard,
     comm: Option<Box<dyn Comm>>,
 }
 
 const PROBE_TOKENS: usize = 48;
+/// Forward passes per attention probe.
+const ATTN_PROBE_EVERY: u64 = 64;
 
 /// A zeroed buffer whose pages are all touched now, so no step pays first-touch page faults.
 fn prefaulted(n: usize) -> Vec<u16> {
@@ -191,7 +201,7 @@ impl CpuExecutor {
         } else {
             None
         };
-        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store, store_blocks, disk_blocks, results: VecDeque::new(), profile, shard, comm })
+        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store, store_blocks, disk_blocks, results: VecDeque::new(), profile, attention: AttnStats::default(), forwards: 0, probing: None, probe_time: Duration::ZERO, shard, comm })
     }
 
     pub fn config(&self) -> &ExecutorConfig {
@@ -288,7 +298,7 @@ impl CpuExecutor {
                 let (nh, nkv, d) = (a.n_heads, a.n_kv_heads, a.head_dim);
                 let stride = (nh + 2 * nkv) * d;
                 ensure_len(&mut self.bufs.attn, t * nh * d);
-                (self.kernels.attention.run)(&AttnArgs {
+                let args = AttnArgs {
                     q: &self.bufs.qkv[..t * stride],
                     q_stride: stride,
                     k_cache: &self.k_cache[layer],
@@ -301,7 +311,15 @@ impl CpuExecutor {
                     block_size: self.cfg.block_size,
                     scale: 1.0 / (d as f32).sqrt(),
                     window: a.sliding_window,
-                });
+                };
+                (self.kernels.attention.run)(&args);
+                if let Some(si) = self.probing {
+                    let t0 = Instant::now();
+                    let (first, mass) = insystem_kernels::attention::block_mass(&args, si);
+                    let pos = args.seqs[si].ctx_len - 1;
+                    self.attention.record(a.sliding_window.is_some(), first, &mass, pos, self.cfg.block_size);
+                    self.probe_time += t0.elapsed();
+                }
             }
             Instr::SiluMul { inter } => {
                 ensure_len(&mut self.bufs.act, t * inter);
@@ -411,6 +429,15 @@ impl CpuExecutor {
             .flat_map(|(s, sp)| (0..s.n_sample).map(move |r| ((s.q_start + s.q_len - s.n_sample + r) as usize, sp, s.mask.as_deref())))
             .collect();
         let mut out = Vec::new();
+        // Live passes only: not the kernel-check batch, nor a rank of a split model, whose heads
+        // are partial.
+        self.probing = None;
+        if self.comm.is_none() && !plan.seqs.is_empty() && plan.seqs[0].seq_id != u64::MAX {
+            if self.forwards.is_multiple_of(ATTN_PROBE_EVERY) {
+                self.probing = Some((self.forwards / ATTN_PROBE_EVERY) as usize % plan.seqs.len());
+            }
+            self.forwards += 1;
+        }
         let instrs = std::mem::take(&mut self.program.instrs);
         let mut prof = self.profile.take();
         let phase = if plan.num_prefill_tokens > 0 { "mixed" } else { "decode" };
@@ -418,7 +445,7 @@ impl CpuExecutor {
             if let Some(p) = prof.as_mut() {
                 let t0 = Instant::now();
                 self.run_instr(ins, plan, &attn_seqs, &sampled, &mut out);
-                p.add(&ins.label(), phase, t0.elapsed());
+                p.add(&ins.label(), phase, t0.elapsed().saturating_sub(std::mem::take(&mut self.probe_time)));
             } else {
                 self.run_instr(ins, plan, &attn_seqs, &sampled, &mut out);
             }
