@@ -700,10 +700,10 @@ session's context, which for agent sessions is the whole prompt again on the nex
 - Every failure (no store, the old engine gone, blocks evicted, a layout mismatch) computes the
   prompt, as before. A pod that died without draining also leaves DNS and is named; the fetch
   costs at most the 2 s connect timeout, once per moved session.
-- Needs `--kv-store-gb` large enough for the cache; a smaller store keeps the most recently
-  used blocks (saved least recent first). Without a store the engine skips the grace period. The
-  grace period is bounded by the pod's termination grace period less the longest request; the
-  chart defaults it to 30 s.
+- Needs `--kv-store-gb` (with a disk tier, D65, plus `--kv-disk-gb`) large enough for the
+  cache; a smaller store keeps the most recently used blocks (saved least recent first).
+  Without a store the engine skips the grace period. The grace period is bounded by the pod's
+  termination grace period less the longest request; the chart defaults it to 30 s.
 
 **D65. The block store has a local-disk tier behind its memory** (`--kv-disk-gb`,
 `--kv-disk-dir`). Agent sessions pause for minutes between turns, longer than host memory can
@@ -726,7 +726,8 @@ memory for the same reason. The tier extends D31 rather than adding a path besid
   bytes (`POST /kv/blocks`), which reads disk. A copy first frees the memory it writes to. An
   import is indexed and written a memory-sized chunk at a time, so a prefix longer than the
   decode engine's memory spills to its own disk instead of being dropped. A drain (D64) saves
-  through the same index, so a cache larger than memory spills to disk too.
+  through the same index, so a cache larger than memory spills to disk too, up to the 1 GiB
+  queue: the cache is saved in one step, faster than a disk writes.
 - Events carry `medium: disk`; a spill is a `BlockRemoved` from the store and a `BlockStored` on
   disk. `/metrics` has entries per tier, disk usage, and blocks loaded per tier (successful
   loads). Disk write failures are not counted yet: they show only as lost hits.
