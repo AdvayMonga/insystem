@@ -85,8 +85,26 @@ impl Metrics {
         counter("insystem_preemptions_total", "Sequences preempted for KV room.", f("preemptions"));
         counter("insystem_spec_draft_tokens_total", "Draft tokens proposed.", f("spec_proposed"));
         counter("insystem_spec_accepted_tokens_total", "Draft tokens accepted.", f("spec_accepted"));
+        counter("insystem_scheduled_tokens_total", "Input tokens computed by engine steps.", f("scheduled_tokens"));
+        counter("insystem_prefill_tokens_total", "Input tokens computed in prompt chunks of more than one token.", f("prefill_tokens"));
+        counter("insystem_sampled_tokens_total", "Tokens sampled by engine steps.", f("sampled_tokens"));
+        counter("insystem_exec_seconds_total", "Time the engine waited on the executor.", f("exec_seconds"));
+        counter("insystem_sched_seconds_total", "Time the engine spent scheduling.", f("sched_seconds"));
+        let kv = |k: &str| stats.pointer(&format!("/kv_stats/{k}")).and_then(Value::as_f64).unwrap_or(0.0);
+        counter("insystem_kv_recomputed_tokens_total", "Prompt tokens computed again whose blocks this engine had computed and given up.", kv("recomputed_tokens"));
         let _ = writeln!(out, "# HELP insystem_kv_store_loaded_blocks_total Block store entries loaded into the KV cache, by tier.\n# TYPE insystem_kv_store_loaded_blocks_total counter");
         let _ = writeln!(out, "insystem_kv_store_loaded_blocks_total{{medium=\"store\"}} {}\ninsystem_kv_store_loaded_blocks_total{{medium=\"disk\"}} {}", f("kv_store_loads"), f("kv_disk_loads"));
+        let _ = writeln!(out, "# HELP insystem_kv_lookup_blocks_total Prompt blocks of admitted requests, by where they were found.\n# TYPE insystem_kv_lookup_blocks_total counter");
+        for tier in ["device", "store", "disk", "miss"] {
+            let _ = writeln!(out, "insystem_kv_lookup_blocks_total{{tier=\"{tier}\"}} {}", kv(&format!("lookup_{tier}")));
+        }
+        let _ = writeln!(out, "# HELP insystem_kv_evicted_blocks_total Cached blocks the KV cache gave up, by group.\n# TYPE insystem_kv_evicted_blocks_total counter");
+        for (g, n) in stats.get("kv_evicted_blocks").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            let _ = writeln!(out, "insystem_kv_evicted_blocks_total{{group=\"{g}\"}} {}", n.as_f64().unwrap_or(0.0));
+        }
+        let _ = writeln!(out, "# HELP insystem_kv_store_evicted_blocks_total Block store entries dropped for room, by tier.\n# TYPE insystem_kv_store_evicted_blocks_total counter");
+        let _ = writeln!(out, "insystem_kv_store_evicted_blocks_total{{medium=\"store\"}} {}\ninsystem_kv_store_evicted_blocks_total{{medium=\"disk\"}} {}", kv("store_evicted"), kv("disk_evicted"));
+        reuse_distance(&mut out, stats);
         let _ = writeln!(out, "# HELP insystem_requests_finished_total Requests finished, by reason.\n# TYPE insystem_requests_finished_total counter");
         for (reason, n) in &m.finished {
             let _ = writeln!(out, "insystem_requests_finished_total{{reason=\"{reason}\"}} {n}");
@@ -104,11 +122,18 @@ impl Metrics {
         let sum = |k: &str| stats.get(k).and_then(Value::as_array).map_or(0.0, |a| a.iter().filter_map(Value::as_f64).sum());
         let total = sum("kv_total_blocks");
         gauge("insystem_kv_cache_usage_ratio", "Share of KV cache blocks in use, over all groups.", if total > 0.0 { 1.0 - sum("kv_free_blocks") / total } else { 0.0 });
+        gauge("insystem_kv_cached_blocks", "KV cache blocks holding a cached prefix, over all groups.", sum("kv_cached_blocks"));
+        gauge("insystem_steps_in_flight", "Engine steps submitted and not yet returned.", f("inflight_steps"));
         gauge("insystem_kv_store_blocks", "Block store entries in memory.", f("kv_store_entries"));
         gauge("insystem_kv_disk_blocks", "Block store entries on disk.", f("kv_disk_entries"));
         gauge("insystem_kv_disk_usage_ratio", "Share of the disk tier's entries in use.", if f("kv_disk_capacity") > 0.0 { f("kv_disk_entries") / f("kv_disk_capacity") } else { 0.0 });
         gauge("insystem_plan_version", "Plans applied since start.", stats.pointer("/plan/version").and_then(Value::as_f64).unwrap_or(0.0));
         gauge("insystem_plan_speculative_tokens", "Draft tokens per step in the current plan.", stats.pointer("/plan/num_speculative_tokens").and_then(Value::as_f64).unwrap_or(0.0));
+        let arr = |k: &str| stats.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
+        let _ = writeln!(out, "# HELP insystem_kv_group_usage_ratio Share of a KV group's blocks in use.\n# TYPE insystem_kv_group_usage_ratio gauge");
+        for (g, (t, free)) in arr("kv_total_blocks").iter().zip(arr("kv_free_blocks")).enumerate() {
+            let _ = writeln!(out, "insystem_kv_group_usage_ratio{{group=\"{g}\"}} {}", if *t > 0.0 { 1.0 - free / t } else { 0.0 });
+        }
         m.ttft.render(&mut out, "insystem_time_to_first_token_seconds", "From request arrival to its first token.");
         m.itl.render(&mut out, "insystem_inter_token_latency_seconds", "Between consecutive output tokens.");
         m.e2e.render(&mut out, "insystem_request_latency_seconds", "From request arrival to its last token.");
@@ -118,6 +143,22 @@ impl Metrics {
         }
         out
     }
+}
+
+/// `insystem_kv_reuse_distance_evictions`: for each block a request asked for after the cache
+/// gave it up, how many blocks the cache gave up in between.
+fn reuse_distance(out: &mut String, stats: &Value) {
+    let name = "insystem_kv_reuse_distance_evictions";
+    let _ = writeln!(out, "# HELP {name} Blocks the KV cache gave up between giving a block up and a request asking for it again.\n# TYPE {name} histogram");
+    let counts: Vec<u64> = stats.pointer("/kv_stats/reuse_distance").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    let mut acc = 0;
+    for (b, n) in counts.iter().enumerate().take(counts.len().saturating_sub(1)) {
+        acc += n;
+        let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {acc}", 1u64 << b);
+    }
+    let total: u64 = counts.iter().sum();
+    let sum = stats.pointer("/kv_stats/reuse_distance_sum").and_then(Value::as_u64).unwrap_or(0);
+    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {total}\n{name}_sum {sum}\n{name}_count {total}");
 }
 
 /// insystem metrics and the vLLM names that report the same thing (old and new where vLLM
@@ -234,6 +275,30 @@ impl Drop for Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_stats_render_by_tier_group_and_distance() {
+        let stats = json!({
+            "kv_stats": {"lookup_device": 5, "lookup_miss": 2, "recomputed_tokens": 8, "disk_evicted": 1, "reuse_distance": [2, 1, 0, 3], "reuse_distance_sum": 15},
+            "kv_evicted_blocks": [4, 6], "kv_total_blocks": [10, 10], "kv_free_blocks": [5, 10],
+        });
+        let text = Metrics::default().render(&stats, None);
+        for want in [
+            "insystem_kv_lookup_blocks_total{tier=\"device\"} 5",
+            "insystem_kv_lookup_blocks_total{tier=\"store\"} 0",
+            "insystem_kv_lookup_blocks_total{tier=\"miss\"} 2",
+            "insystem_kv_recomputed_tokens_total 8",
+            "insystem_kv_evicted_blocks_total{group=\"1\"} 6",
+            "insystem_kv_store_evicted_blocks_total{medium=\"disk\"} 1",
+            "insystem_kv_group_usage_ratio{group=\"0\"} 0.5",
+            "insystem_kv_reuse_distance_evictions_bucket{le=\"2\"} 3",
+            "insystem_kv_reuse_distance_evictions_bucket{le=\"4\"} 3",
+            "insystem_kv_reuse_distance_evictions_bucket{le=\"+Inf\"} 6",
+            "insystem_kv_reuse_distance_evictions_sum 15",
+        ] {
+            assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
+        }
+    }
 
     #[test]
     fn vllm_names_carry_the_model_label() {

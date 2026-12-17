@@ -11,6 +11,7 @@ pub mod disk;
 pub mod engine;
 pub mod kv;
 pub mod kvcache;
+pub mod kvstats;
 pub mod optimes;
 pub mod plan;
 pub mod profile;

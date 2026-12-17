@@ -50,6 +50,8 @@ pub struct KvCache {
     events: Vec<KvEvent>,
     /// Cached blocks of every group taken for reuse, with their parents.
     evicted: Vec<(BlockCopy, Option<BlockHash>)>,
+    /// Cached blocks taken for reuse in each group, since start.
+    pub evicted_blocks: Vec<u64>,
 }
 
 /// A prefix taken from the cache: its tables, and the entries to fill from the block store.
@@ -76,6 +78,7 @@ impl KvCache {
             publish_events: false,
             events: Vec::new(),
             evicted: Vec::new(),
+            evicted_blocks: vec![0; groups.len()],
         }
     }
 
@@ -98,11 +101,21 @@ impl KvCache {
             if gone.is_empty() {
                 continue;
             }
+            self.evicted_blocks[g] += gone.len() as u64;
             if g == self.primary && self.publish_events {
                 self.events.push(KvEvent::BlockRemoved { block_hashes: gone.iter().map(|e| e.hash).collect(), medium: Medium::Device });
             }
             self.evicted.extend(gone.iter().map(|e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent)));
         }
+    }
+
+    /// The first full-attention group, which decides how far a prefix reaches.
+    pub fn primary(&self) -> usize {
+        self.primary
+    }
+
+    pub fn primary_blocks(&self) -> usize {
+        self.pools[self.primary].num_blocks()
     }
 
     pub fn num_groups(&self) -> usize {

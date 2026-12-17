@@ -388,6 +388,8 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
                         "kv_disk_capacity": engine.sched.store.lock().map(|s| s.disk_capacity()).unwrap_or(0),
                         "kv_store_loads": engine.sched.store_loads,
                         "kv_disk_loads": engine.sched.disk_loads,
+                        "kv_stats": engine.sched.kv_stats,
+                        "kv_evicted_blocks": engine.sched.kv.evicted_blocks,
                         "inflight_steps": engine.sched.num_inflight(),
                         "kernels": engine.exec.kernels(),
                         "profile": engine.exec.profile().map(|p| p.to_json()),

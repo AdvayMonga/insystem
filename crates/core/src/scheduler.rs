@@ -21,11 +21,12 @@
 //! step in `loading`, then runs from the end of the loaded prefix. If a load fails it is admitted
 //! again without the store.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use insystem_kvkey::BlockHash;
 
 use crate::kvcache::{KvCache, Tables, NULL_BLOCK};
+use crate::kvstats::{Ghost, KvStats};
 use crate::request::{Constraint, FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 use crate::step::{Load, NewSeq, Sampling, SeqStep, StepDelta, StepResult};
 use crate::store::{BlockCopy, KvEvent, Medium, Moves, StoreHandle};
@@ -138,6 +139,9 @@ pub struct Scheduler {
     /// Store entries loaded into the cache from memory and from disk, by loads that succeeded.
     pub store_loads: u64,
     pub disk_loads: u64,
+    pub kv_stats: KvStats,
+    /// Blocks the primary group gave up, about twice as many as every tier holds.
+    ghost: Ghost,
     /// The workload seen since the profile was last taken.
     pub profile: crate::profile::WorkloadProfile,
 }
@@ -145,6 +149,7 @@ pub struct Scheduler {
 impl Scheduler {
     /// `store` is the block store's index, this engine's own or shared with others.
     pub fn new(cfg: SchedulerConfig, kv: KvCache, store: StoreHandle) -> Self {
+        let held = kv.primary_blocks() + store.lock().map(|s| s.capacity() + s.disk_capacity()).unwrap_or(0);
         Self {
             cfg,
             kv,
@@ -168,6 +173,8 @@ impl Scheduler {
             spec_accepted: 0,
             store_loads: 0,
             disk_loads: 0,
+            kv_stats: KvStats::default(),
+            ghost: Ghost::new(2 * held),
             profile: crate::profile::WorkloadProfile::new(),
         }
     }
@@ -258,6 +265,10 @@ impl Scheduler {
     /// drop to hold them. The executor copies them before the step that reuses them runs.
     fn save_evicted(&mut self) {
         let evicted = self.kv.take_evicted();
+        let primary = self.kv.primary() as u32;
+        for (c, _) in evicted.iter().filter(|(c, _)| c.group == primary) {
+            self.ghost.evicted(c.hash);
+        }
         self.save(evicted);
     }
 
@@ -314,6 +325,10 @@ impl Scheduler {
             }
         }
         for (h, medium) in m.evicted {
+            match medium {
+                Medium::Disk => self.kv_stats.disk_evicted += 1,
+                _ => self.kv_stats.store_evicted += 1,
+            }
             self.saves.retain(|s| s.hash != h);
             self.spills.retain(|s| *s != h);
             self.evicts.push(h);
@@ -375,6 +390,31 @@ impl Scheduler {
             })
             .collect();
         self.save(copies);
+    }
+
+    /// Tallies where an admitted prompt's blocks were found (`hit` of them, `loads` from the
+    /// store), and how far back it reached for those the cache had given up.
+    fn count_lookup(&mut self, prompt: &[BlockHash], hit: usize, loads: &[BlockCopy]) {
+        let loaded: HashSet<BlockHash> = loads.iter().map(|c| c.hash).collect();
+        let store = self.store.lock().expect("store index lock");
+        let st = &mut self.kv_stats;
+        for (k, h) in prompt.iter().enumerate() {
+            if k < hit && !loaded.contains(h) {
+                st.lookup_device += 1;
+                continue;
+            }
+            if let Some(d) = self.ghost.reused(h) {
+                st.observe_distance(d);
+                if k >= hit {
+                    st.recomputed_tokens += self.kv.block_size as u64;
+                }
+            }
+            match (k < hit, store.medium(h)) {
+                (false, _) => st.lookup_miss += 1,
+                (true, Some(Medium::Disk)) => st.lookup_disk += 1,
+                (true, _) => st.lookup_store += 1,
+            }
+        }
     }
 
     fn new_seq(s: &Seq) -> NewSeq {
@@ -546,6 +586,7 @@ impl Scheduler {
             if !hit.loads.is_empty() {
                 // The store extends the prefix: load it this step, compute from the next.
                 let mut s = self.waiting.pop_front().unwrap();
+                self.count_lookup(&s.prefix_hashes, hashes.len(), &hit.loads);
                 let mut store = self.store.lock().expect("store index lock");
                 s.loads_by_tier = (0, 0);
                 for c in &hit.loads {
@@ -575,6 +616,7 @@ impl Scheduler {
                 break;
             }
             let mut s = self.waiting.pop_front().unwrap();
+            self.count_lookup(&s.prefix_hashes, hashes.len(), &[]);
             if !s.reported_cached {
                 s.num_cached_tokens = cached;
             }
@@ -981,6 +1023,33 @@ mod tests {
         s.add(req(2, 17, 1)).unwrap();
         let outs = run(&mut s, &mut x, 1);
         assert_eq!(outs[0].num_cached_tokens, 16);
+    }
+
+    /// A prompt sent again after another evicted most of it: one block still cached, three
+    /// recomputed without a store or loaded with one, each three or fewer evictions back.
+    #[test]
+    fn lookups_count_where_blocks_were_and_how_far_back() {
+        for store in [0, 64] {
+            let mut s = Scheduler::new(
+                SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: 64, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
+                KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 10 }], true),
+                StoreIndex::handle(store, 0),
+            );
+            let mut x = FakeExec::new(&s, &[KvKind::Full]);
+            s.add(req(1, 17, 1)).unwrap();
+            run(&mut s, &mut x, 1);
+            // Nine blocks: the six uncached free ones, then three of the first prompt's four.
+            s.add(Request { id: 2, prompt: (100..133).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+            run(&mut s, &mut x, 1);
+            assert_eq!(s.kv.evicted_blocks, vec![3]);
+            s.add(req(3, 17, 1)).unwrap();
+            run(&mut s, &mut x, 1);
+            let k = &s.kv_stats;
+            let (stored, missed) = if store > 0 { (3, 12) } else { (0, 15) };
+            assert_eq!((k.lookup_device, k.lookup_store, k.lookup_miss, k.lookup_disk), (1, stored, missed, 0), "store {store}");
+            assert_eq!(k.recomputed_tokens, if store > 0 { 0 } else { 12 }, "store {store}");
+            assert_eq!((&k.reuse_distance[..2], k.reuse_distance_sum), (&[2, 1][..], 3), "store {store}");
+        }
     }
 
     /// Pipelining and speculation change how work is batched, never the tokens.
