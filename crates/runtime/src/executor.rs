@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use std::collections::VecDeque;
@@ -111,8 +111,10 @@ pub struct CpuExecutor {
     /// Where attention went, from a probe every `ATTN_PROBE_EVERY` forward passes.
     pub attention: AttnStats,
     forwards: u64,
-    /// This pass probes the first sequence's last token in every layer.
-    probing: bool,
+    /// The sequence this pass probes, in every layer, at its last token.
+    probing: Option<usize>,
+    /// Time spent probing in the current instruction, kept out of op timings.
+    probe_time: Duration,
     /// This executor's part of the model, and the other ranks' link when it is split.
     shard: Shard,
     comm: Option<Box<dyn Comm>>,
@@ -199,7 +201,7 @@ impl CpuExecutor {
         } else {
             None
         };
-        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store, store_blocks, disk_blocks, results: VecDeque::new(), profile, attention: AttnStats::default(), forwards: 0, probing: false, shard, comm })
+        Ok(Self { spec, program, weights, kernels, store, cfg, k_cache, v_cache, groups, layer_group, probe_blocks, rope, bufs: Bufs::default(), rows, block_store, store_blocks, disk_blocks, results: VecDeque::new(), profile, attention: AttnStats::default(), forwards: 0, probing: None, probe_time: Duration::ZERO, shard, comm })
     }
 
     pub fn config(&self) -> &ExecutorConfig {
@@ -311,10 +313,12 @@ impl CpuExecutor {
                     window: a.sliding_window,
                 };
                 (self.kernels.attention.run)(&args);
-                if self.probing {
-                    let (first, mass) = insystem_kernels::attention::block_mass(&args, 0);
-                    let pos = args.seqs[0].ctx_len - 1;
+                if let Some(si) = self.probing {
+                    let t0 = Instant::now();
+                    let (first, mass) = insystem_kernels::attention::block_mass(&args, si);
+                    let pos = args.seqs[si].ctx_len - 1;
                     self.attention.record(a.sliding_window.is_some(), first, &mass, pos, self.cfg.block_size);
+                    self.probe_time += t0.elapsed();
                 }
             }
             Instr::SiluMul { inter } => {
@@ -425,8 +429,15 @@ impl CpuExecutor {
             .flat_map(|(s, sp)| (0..s.n_sample).map(move |r| ((s.q_start + s.q_len - s.n_sample + r) as usize, sp, s.mask.as_deref())))
             .collect();
         let mut out = Vec::new();
-        self.probing = !plan.seqs.is_empty() && self.forwards.is_multiple_of(ATTN_PROBE_EVERY);
-        self.forwards += 1;
+        // Live passes only: not the kernel-check batch, nor a rank of a split model, whose heads
+        // are partial.
+        self.probing = None;
+        if self.comm.is_none() && !plan.seqs.is_empty() && plan.seqs[0].seq_id != u64::MAX {
+            if self.forwards.is_multiple_of(ATTN_PROBE_EVERY) {
+                self.probing = Some((self.forwards / ATTN_PROBE_EVERY) as usize % plan.seqs.len());
+            }
+            self.forwards += 1;
+        }
         let instrs = std::mem::take(&mut self.program.instrs);
         let mut prof = self.profile.take();
         let phase = if plan.num_prefill_tokens > 0 { "mixed" } else { "decode" };
@@ -434,7 +445,7 @@ impl CpuExecutor {
             if let Some(p) = prof.as_mut() {
                 let t0 = Instant::now();
                 self.run_instr(ins, plan, &attn_seqs, &sampled, &mut out);
-                p.add(&ins.label(), phase, t0.elapsed());
+                p.add(&ins.label(), phase, t0.elapsed().saturating_sub(std::mem::take(&mut self.probe_time)));
             } else {
                 self.run_instr(ins, plan, &attn_seqs, &sampled, &mut out);
             }

@@ -197,6 +197,9 @@ impl Metrics {
 /// query (cumulative, as histogram buckets are), sink mass, and the share of blocks covering
 /// each share of the mass.
 fn attention(out: &mut String, stats: &Value) {
+    if stats.get("attention").is_none_or(Value::is_null) {
+        return;
+    }
     let kinds = ["full", "window"];
     let get = |kind: &str, k: &str| stats.pointer(&format!("/attention/{kind}/{k}")).and_then(Value::as_f64).unwrap_or(0.0);
     let _ = writeln!(out, "# HELP insystem_attention_probes_total Attention probes: one query token in one layer, its mass averaged over heads.\n# TYPE insystem_attention_probes_total counter");
@@ -510,6 +513,8 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
         }
+        // An executor that doesn't probe renders no attention series.
+        assert!(!Metrics::default().render(&json!({"attention": null}), None).contains("insystem_attention"));
     }
 
     #[test]

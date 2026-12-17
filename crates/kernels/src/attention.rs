@@ -9,6 +9,7 @@
 use crate::bf16_to_f32;
 use crate::matmul::dot_bf16;
 use crate::par::{par_for, SendPtr};
+use rayon::prelude::*;
 
 /// Offset of kv head `g` of flat slot `slot` (block * block_size + offset) in a K or V cache.
 #[inline(always)]
@@ -217,22 +218,28 @@ pub fn block_mass(a: &AttnArgs, si: usize) -> (usize, Vec<f32>) {
     let pos = s.ctx_len - 1;
     let lo = a.window.map(|w| (pos + 1).saturating_sub(w)).unwrap_or(0);
     let first = lo / bs;
-    let mut mass = vec![0f32; pos / bs + 1 - first];
+    let n = pos / bs + 1 - first;
     let row = s.q_start + s.q_len - 1;
-    let mut sc = Vec::with_capacity(pos + 1 - lo);
-    for head in 0..h {
+    let per_head = |head: usize| {
         let q = &a.q[row * a.q_stride + head * d..][..d];
-        sc.clear();
-        for p in lo..=pos {
-            let off = kv_offset(s.block_table[p / bs] as usize * bs + p % bs, head / (h / kvh), kvh, d, bs);
-            sc.push(dot_bf16(q, &a.k_cache[off..off + d]) * a.scale);
-        }
+        let sc: Vec<f32> = (lo..=pos)
+            .map(|p| {
+                let off = kv_offset(s.block_table[p / bs] as usize * bs + p % bs, head / (h / kvh), kvh, d, bs);
+                dot_bf16(q, &a.k_cache[off..off + d]) * a.scale
+            })
+            .collect();
         let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let sum: f32 = sc.iter().map(|x| (x - mx).exp()).sum();
+        let mut m = vec![0f32; n];
         for (i, x) in sc.iter().enumerate() {
-            mass[(lo + i) / bs - first] += (x - mx).exp() / sum / h as f32;
+            m[(lo + i) / bs - first] += (x - mx).exp() / sum / h as f32;
         }
-    }
+        m
+    };
+    let mass = (0..h).into_par_iter().map(per_head).reduce(|| vec![0f32; n], |mut acc, m| {
+        acc.iter_mut().zip(&m).for_each(|(a, b)| *a += b);
+        acc
+    });
     (first, mass)
 }
 
