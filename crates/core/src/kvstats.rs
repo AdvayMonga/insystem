@@ -30,6 +30,23 @@ pub struct KvStats {
 }
 
 impl KvStats {
+    pub fn add(&mut self, o: &KvStats) {
+        self.lookup_device += o.lookup_device;
+        self.lookup_store += o.lookup_store;
+        self.lookup_disk += o.lookup_disk;
+        self.lookup_miss += o.lookup_miss;
+        self.recomputed_tokens += o.recomputed_tokens;
+        self.store_evicted += o.store_evicted;
+        self.disk_evicted += o.disk_evicted;
+        if self.reuse_distance.len() < o.reuse_distance.len() {
+            self.reuse_distance.resize(o.reuse_distance.len(), 0);
+        }
+        for (a, b) in self.reuse_distance.iter_mut().zip(&o.reuse_distance) {
+            *a += b;
+        }
+        self.reuse_distance_sum += o.reuse_distance_sum;
+    }
+
     pub fn observe_distance(&mut self, d: u64) {
         if self.reuse_distance.is_empty() {
             self.reuse_distance = vec![0; DISTANCE_BUCKETS];
@@ -40,7 +57,8 @@ impl KvStats {
     }
 }
 
-/// The primary group's evicted block hashes, each with the eviction count when it left.
+/// Evicted block hashes of every group, each with the primary group's eviction count when it
+/// left; distances count the primary group's evictions.
 pub struct Ghost {
     cap: usize,
     evictions: u64,
@@ -53,8 +71,8 @@ impl Ghost {
         Self { cap: cap.min(MAX_GHOST), evictions: 0, order: VecDeque::new(), at: HashMap::new() }
     }
 
-    pub fn evicted(&mut self, hash: BlockHash) {
-        self.evictions += 1;
+    pub fn evicted(&mut self, hash: BlockHash, primary: bool) {
+        self.evictions += primary as u64;
         self.at.insert(hash, self.evictions);
         self.order.push_back((hash, self.evictions));
         while self.order.len() > self.cap {
@@ -65,9 +83,13 @@ impl Ghost {
         }
     }
 
-    /// Evictions since `hash` left the cache, forgetting it; `None` if it is not held.
-    pub fn reused(&mut self, hash: &BlockHash) -> Option<u64> {
-        self.at.remove(hash).map(|t| self.evictions - t)
+    /// Primary evictions since `hash` left the cache; `None` if it is not held.
+    pub fn distance(&self, hash: &BlockHash) -> Option<u64> {
+        self.at.get(hash).map(|t| self.evictions - t)
+    }
+
+    pub fn forget(&mut self, hash: &BlockHash) {
+        self.at.remove(hash);
     }
 }
 
@@ -79,11 +101,15 @@ mod tests {
     fn ghost_measures_evictions_since_and_forgets_the_oldest() {
         let mut g = Ghost::new(2);
         for i in 1..=3 {
-            g.evicted(BlockHash(i));
+            g.evicted(BlockHash(i), true);
         }
-        assert_eq!(g.reused(&BlockHash(1)), None, "aged out");
-        assert_eq!(g.reused(&BlockHash(2)), Some(1));
-        assert_eq!(g.reused(&BlockHash(2)), None, "forgotten once reused");
+        assert_eq!(g.distance(&BlockHash(1)), None, "aged out");
+        assert_eq!(g.distance(&BlockHash(2)), Some(1));
+        g.forget(&BlockHash(2));
+        assert_eq!(g.distance(&BlockHash(2)), None);
+        // Other groups' evictions are held but do not move the count.
+        g.evicted(BlockHash(4), false);
+        assert_eq!(g.distance(&BlockHash(4)), Some(0));
         let mut s = KvStats::default();
         for d in [0, 1, 2, 3, 1 << 40] {
             s.observe_distance(d);
