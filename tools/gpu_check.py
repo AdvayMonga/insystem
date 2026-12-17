@@ -138,6 +138,15 @@ def handoff(a, b, router, procs, router_log):
     check("drained engine still serves kv", call(old + "/kv/info")[0] == 200)
 
 
+def attention(url):
+    """Attention probes ran in both layer kinds, and each probe's mass on blocks and sinks sums to 1."""
+    a = call(url + "/stats")[1].get("attention") or {}
+    for kind in ("full", "window"):
+        k = a.get(kind, {})
+        n, total = k.get("probes", 0), sum(k.get("mass_by_distance", [])) + k.get("sink_logit_mass", 0)
+        check(f"attention probes ({kind})", n > 0 and abs(total - n) < 1e-2 * n, k)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
@@ -164,6 +173,7 @@ def main():
         wait_ready(url, proc, log)
         startup(log)
         disk_tier(url, a.prompts)
+        attention(url)
         proc.kill()
         proc.wait()
 

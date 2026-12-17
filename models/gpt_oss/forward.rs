@@ -227,6 +227,16 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         unsafe { k.ptr_mut(&mut s.attn).int(nh).int(d).int(parts as i32).run(Shape { grid: (tn, nh as u32, 1), block: 128, pdl: true }) }?;
         }
 
+        if let Some(row) = x.probe.row {
+            let at = (layer * x.probe.max_blocks) as i32;
+            let k = kernel(&st, pkg.get("attention_block_mass")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]);
+            let k = match &lw.sinks {
+                Some(sinks) => k.ptr(sinks),
+                None => k.null(),
+            };
+            unsafe { k.ptr_mut(&mut x.probe.mass).ptr_mut(&mut x.probe.sink).int(row).int(at).int(layer as i32).int(nh).int(nkv).int(d).int(bs).int(window).float(scale).run(Shape { grid: (nh as u32, 1, 1), block: 256, pdl: false }) }?;
+        }
+
         x.marks.op(&st, "o")?;
         if gemv_ok(t, x.spec.hidden, (nh * d) as usize) {
             unsafe { kernel(&st, pkg.get("gemv_bf16_mma")?).ptr(&s.attn).ptr(&lw.o).ptr_mut(&mut s.delta).int(t as i32).int(h).int(nh * d).int(1).run(Shape { grid: ((x.spec.hidden / 16) as u32, 1, 1), block: 256, pdl: true }) }?;

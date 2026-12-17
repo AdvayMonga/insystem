@@ -84,6 +84,10 @@ impl Device for CudaExecutor {
         self.times.as_mut()
     }
 
+    fn attention(&self) -> Option<&AttnStats> {
+        Some(&self.attention)
+    }
+
     fn swap_kernels(&mut self, _ks: KernelSet, _tol: f32) -> anyhow::Result<f32> {
         anyhow::bail!("live kernel swaps are implemented on the single-rank CPU executor only")
     }

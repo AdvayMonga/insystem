@@ -536,3 +536,38 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
         if (tb2 < n_tokens) *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)tb2 * n_heads + h) * d + c) = __floats2bfloat162_rn(o[j][2] * i1, o[j][3] * i1);
     }
 }
+
+// q . k * scale for key position k of the table, over d dims of `q` (already scaled).
+__device__ __forceinline__ float probe_score(const float* q, const int* table, const __nv_bfloat16* kc, int k, int g, int n_kv, int bs, int d) {
+    const __nv_bfloat16* key = kc + kv_offset(table[k / bs], g, k % bs, n_kv, bs, d);
+    float s = 0.f;
+    for (int j = 0; j < d; j++) s += q[j] * bf(key[j]);
+    return s;
+}
+
+// Attention probe of token `t`: the softmax mass of its query on each key in [lo, p], summed per
+// KV block of the sequence into mass[at + block] and on the learned sink into sink[layer], each
+// averaged over heads. Reads what attention reads; writes nothing it does. d <= 128.
+// Grid: n_heads; block: 256.
+extern "C" __global__ void attention_block_mass(const float* qkv, const int* positions, const int* tok_bt, const int* tables, const __nv_bfloat16* kc, const __nv_bfloat16* sinks,
+                                                float* mass, float* sink, int t, int at, int layer, int n_heads, int n_kv, int d, int bs, int window, float scale) {
+    __shared__ float red[32];
+    __shared__ float q[128];
+    pdl_wait();
+    int h = blockIdx.x, g = h / (n_heads / n_kv);
+    int p = positions[t], lo = window > 0 ? max(0, p - window + 1) : 0;
+    const float* qrow = qkv + (size_t)t * (n_heads + 2 * n_kv) * d + h * d;
+    for (int j = threadIdx.x; j < d; j += blockDim.x) q[j] = qrow[j] * scale;
+    __syncthreads();
+    const int* table = tables + tok_bt[t];
+    float sk = sinks ? bf(sinks[h]) : -INFINITY;
+    float m = sk;
+    for (int k = lo + threadIdx.x; k <= p; k += blockDim.x) m = fmaxf(m, probe_score(q, table, kc, k, g, n_kv, bs, d));
+    m = block_max(m, red);
+    float l = 0.f;
+    for (int k = lo + threadIdx.x; k <= p; k += blockDim.x) l += __expf(probe_score(q, table, kc, k, g, n_kv, bs, d) - m);
+    l = block_sum(l, red) + (sinks ? __expf(sk - m) : 0.f);
+    float inv = 1.f / (l * n_heads);
+    for (int k = lo + threadIdx.x; k <= p; k += blockDim.x) atomicAdd(mass + at + k / bs, __expf(probe_score(q, table, kc, k, g, n_kv, bs, d) - m) * inv);
+    if (sinks && threadIdx.x == 0) atomicAdd(sink + layer, __expf(sk - m) * inv);
+}
