@@ -197,14 +197,14 @@ impl CudaExecutor {
         let kv_cache_bytes = match cfg.kv_cache_bytes {
             Some(b) => b,
             None => {
-                // Room kept for cuBLAS workspaces and the decode graphs. The share counts this
-                // process's memory only, so engines can split a GPU.
+                // Room kept for cuBLAS workspaces and the decode graphs. The share counts the drop
+                // in free memory since load began, so engines splitting a GPU must start in turn.
                 const RESERVE: usize = 1 << 30;
                 let (free, total) = ctx.mem_get_info()?;
                 let budget = (total as f64 * cfg.gpu_memory_utilization) as usize;
                 let used = free_at_start.saturating_sub(free);
                 let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
-                ensure!(budget > used + RESERVE && free > 2 * RESERVE, "--gpu-memory-utilization {} leaves no room for the KV cache: this engine uses {:.1} GiB, {:.1} GiB of {:.1} GiB free", cfg.gpu_memory_utilization, gib(used), gib(free), gib(total));
+                ensure!(budget > used + RESERVE && free > 2 * RESERVE, "--gpu-memory-utilization {} leaves no room for the KV cache: this engine uses {:.1} GiB, {:.1} GiB of {:.1} GiB free (engines sharing a GPU must start one at a time)", cfg.gpu_memory_utilization, gib(used), gib(free), gib(total));
                 (budget - used - RESERVE).min(free - 2 * RESERVE)
             }
         };
