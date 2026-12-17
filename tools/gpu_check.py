@@ -180,11 +180,12 @@ def main():
         print("== drain handoff", flush=True)
         pa, pb = port(), port()
         shared = ["--gpu-memory-utilization", "0.45", "--kv-store-gb", "1", "--drain-grace-s", "60"]
+        # One at a time: an engine sizes its KV cache from the drop in free GPU memory while it
+        # loads, which would also count the other engine's load.
         for mine, peer in ((pa, pb), (pb, pa)):
             procs.append(subprocess.Popen([*common, "--addr", f"127.0.0.1:{mine}", "--kv-peer-dns", f"localhost:{peer}", *shared], stdout=out, stderr=out))
+            wait_ready(f"http://127.0.0.1:{mine}", procs[-1], log)
         ea, eb = f"http://127.0.0.1:{pa}", f"http://127.0.0.1:{pb}"
-        wait_ready(ea, procs[-2], log)
-        wait_ready(eb, procs[-1], log)
         rp = port()
         procs.append(subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{rp}", "--engine", ea, "--engine", eb], stdout=rout, stderr=rout))
         router = f"http://127.0.0.1:{rp}"
