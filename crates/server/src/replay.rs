@@ -432,6 +432,10 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
     let busy_max = busy.iter().cloned().fold(0.0, f64::max);
     let elapsed = engines.iter().map(|e| e.exec.clock).fold(0.0, f64::max);
     let tokens = (prompt_tokens + output_tokens) as f64;
+    let lookups = {
+        let n = |f: fn(&insystem_core::kvstats::KvStats) -> u64| engines.iter().map(|e| f(&e.sched.kv_stats)).sum::<u64>();
+        json!({"device": n(|k| k.lookup_device), "store": n(|k| k.lookup_store), "disk": n(|k| k.lookup_disk), "miss": n(|k| k.lookup_miss)})
+    };
     println!(
         "{}",
         json!({
@@ -453,6 +457,8 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             "hit_rate": cached_tokens as f64 / prompt_tokens.max(1) as f64,
             "store_loaded_blocks": engines.iter().map(|e| e.sched.store_loads).sum::<u64>(),
             "disk_loaded_blocks": engines.iter().map(|e| e.sched.disk_loads).sum::<u64>(),
+            "lookup_blocks": lookups,
+            "recomputed_tokens": engines.iter().map(|e| e.sched.kv_stats.recomputed_tokens).sum::<u64>(),
             "prefill_tokens_computed": engines.iter().map(|e| e.stats.prefill_tokens).sum::<u64>(),
             "output_tokens": output_tokens,
             "preemptions": engines.iter().map(|e| e.sched.num_preemptions).sum::<u64>(),
