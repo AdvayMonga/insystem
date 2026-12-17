@@ -392,6 +392,7 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
                         "queue_wait": s.queue_wait,
                         "step_tokens": {"decode": s.step_tokens_decode, "mixed": s.step_tokens_mixed},
                         "admission_stalls": engine.sched.stalls,
+                        "attention": engine.exec.attention(),
                         "kv_evicted_blocks": engine.sched.kv.evicted_blocks,
                         "inflight_steps": engine.sched.num_inflight(),
                         "kernels": engine.exec.kernels(),

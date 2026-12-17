@@ -209,6 +209,33 @@ fn flash_task(a: &AttnArgs, s: &AttnSeq, g: usize, t0: usize, group: usize, d: u
     }
 }
 
+/// For the last query token of `a.seqs[si]`: its first attended KV block, and the softmax mass
+/// on each attended block from there, averaged over heads (each head's mass sums to 1).
+pub fn block_mass(a: &AttnArgs, si: usize) -> (usize, Vec<f32>) {
+    let (h, kvh, d, bs) = (a.n_heads, a.n_kv_heads, a.head_dim, a.block_size);
+    let s = &a.seqs[si];
+    let pos = s.ctx_len - 1;
+    let lo = a.window.map(|w| (pos + 1).saturating_sub(w)).unwrap_or(0);
+    let first = lo / bs;
+    let mut mass = vec![0f32; pos / bs + 1 - first];
+    let row = s.q_start + s.q_len - 1;
+    let mut sc = Vec::with_capacity(pos + 1 - lo);
+    for head in 0..h {
+        let q = &a.q[row * a.q_stride + head * d..][..d];
+        sc.clear();
+        for p in lo..=pos {
+            let off = kv_offset(s.block_table[p / bs] as usize * bs + p % bs, head / (h / kvh), kvh, d, bs);
+            sc.push(dot_bf16(q, &a.k_cache[off..off + d]) * a.scale);
+        }
+        let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = sc.iter().map(|x| (x - mx).exp()).sum();
+        for (i, x) in sc.iter().enumerate() {
+            mass[(lo + i) / bs - first] += (x - mx).exp() / sum / h as f32;
+        }
+    }
+    (first, mass)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +262,47 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Mass per block matches the dense softmax, sums to 1, and starts at the window.
+    #[test]
+    fn block_mass_sums_dense_weights_per_block() {
+        let (h, kvh, d, bs, ctx): (usize, usize, usize, usize, usize) = (4, 2, 64, 4, 11);
+        let q = rand_vec(h * d, 3);
+        let k: Vec<f32> = rand_vec(ctx.div_ceil(bs) * bs * kvh * d, 4).into_iter().map(|x| bf16_to_f32(crate::f32_to_bf16(x))).collect();
+        let mut kp = vec![0u16; k.len()];
+        for slot in 0..ctx.div_ceil(bs) * bs {
+            for g in 0..kvh {
+                let o = kv_offset(slot, g, kvh, d, bs);
+                for (dst, &src) in kp[o..o + d].iter_mut().zip(&k[(slot * kvh + g) * d..][..d]) {
+                    *dst = crate::f32_to_bf16(src);
+                }
+            }
+        }
+        let bt: Vec<u32> = (0..ctx.div_ceil(bs) as u32).collect();
+        let seqs = [AttnSeq { q_start: 0, q_len: 1, ctx_len: ctx, block_table: &bt }];
+        let mut out = vec![0f32; h * d];
+        let ptr = SendPtr(out.as_mut_ptr());
+        let args = |window| AttnArgs { q: &q, q_stride: h * d, k_cache: &kp, v_cache: &kp, out: ptr, seqs: &seqs, n_heads: h, n_kv_heads: kvh, head_dim: d, block_size: bs, scale: 0.17, window };
+        let (first, mass) = block_mass(&args(None), 0);
+        let mut want = vec![0f32; 3];
+        for head in 0..h {
+            let sc: Vec<f32> = (0..ctx).map(|p| q[head * d..][..d].iter().zip(&k[(p * kvh + head / 2) * d..][..d]).map(|(a, b)| a * b).sum::<f32>() * 0.17).collect();
+            let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let z: f32 = sc.iter().map(|x| (x - m).exp()).sum();
+            for (p, x) in sc.iter().enumerate() {
+                want[p / bs] += (x - m).exp() / z / h as f32;
+            }
+        }
+        assert_eq!(first, 0);
+        for (a, b) in mass.iter().zip(&want) {
+            assert!((a - b).abs() < 1e-4, "{mass:?} vs {want:?}");
+        }
+        assert!((mass.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        // A window of 6 at position 10 sees 5..=10: blocks 1 and 2.
+        let (first, mass) = block_mass(&args(Some(6)), 0);
+        assert_eq!((first, mass.len()), (1, 2));
+        assert!((mass.iter().sum::<f32>() - 1.0).abs() < 1e-4);
     }
 
     #[test]
