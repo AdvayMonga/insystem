@@ -275,12 +275,13 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
     let mut log = EventLog { events: VecDeque::new(), next: 0 };
     let mut plan = Plan { version: 0, num_speculative_tokens: engine.sched.cfg.num_speculative_tokens, matmul: None, attention: None, expected: None, admit_every: Some(engine.sched.admit_every), prefill_tokens: None };
     let mut planned = Instant::now();
+    let mut admission = insystem_core::profile::AdmissionPlanner::default();
     loop {
         if adapt.is_some_and(|d| planned.elapsed() >= d) {
             planned = Instant::now();
             let mut next = insystem_core::profile::plan(&engine.sched.profile, plan.num_speculative_tokens);
-            let every = insystem_core::profile::admission(&engine.sched.profile, engine.sched.admit_every, ADMIT_WAIT_S);
-            next.admit_every = every.map(|(n, _, _)| n);
+            let every = (engine.sched.profile.schedules >= insystem_core::profile::ADMISSION_WINDOW).then(|| admission.plan(&engine.sched.profile, engine.sched.admit_every, ADMIT_WAIT_S)).flatten();
+            next.admit_every = every;
             engine.sched.profile = WorkloadProfile::new();
             if next.num_speculative_tokens != plan.num_speculative_tokens || every.is_some() {
                 let _ = apply(&mut engine, &mut plan, next);

@@ -249,6 +249,49 @@ pub fn admission(p: &WorkloadProfile, current: usize, max_wait_s: f64) -> Option
     (best != current).then(|| (best, tok_s(best), tok_s(current)))
 }
 
+/// Steps a profile needs before an admission interval is planned from it.
+pub const ADMISSION_WINDOW: u64 = 200;
+/// Gain in measured decode throughput a longer admission interval must show to be kept.
+const KEPT_GAIN: f64 = 1.02;
+
+/// Plans the admission interval one profile window at a time, and checks each longer interval
+/// it chose against what the next window measured.
+#[derive(Clone, Debug, Default)]
+pub struct AdmissionPlanner {
+    /// The interval left for a longer one last window, and the decode tokens per second then.
+    trial: Option<(usize, f64)>,
+    /// The bucket of decode rows and the interval a longer one failed to beat there.
+    refused: Option<(usize, usize)>,
+}
+
+impl AdmissionPlanner {
+    /// The interval to run next, given the window `p` measured under `current`; none to keep
+    /// `current`. A longer interval that did not raise measured decode throughput by 2% is
+    /// given up, and none longer is tried until the decode batch changes size bucket.
+    pub fn plan(&mut self, p: &WorkloadProfile, current: usize, max_wait_s: f64) -> Option<usize> {
+        let b = bucket((p.decode_rows as f64 / p.schedules.max(1) as f64).round() as usize);
+        let busy: f64 = p.pure_seconds.iter().chain(&p.mixed_seconds).sum();
+        let measured = p.decode_rows as f64 / busy.max(1e-9);
+        if let Some((from, before)) = self.trial.take() {
+            if measured < before * KEPT_GAIN {
+                self.refused = Some((b, from));
+                return Some(from);
+            }
+        }
+        if self.refused.is_some_and(|(rb, _)| rb != b) {
+            self.refused = None;
+        }
+        let (next, _, _) = admission(p, current, max_wait_s)?;
+        if next > current {
+            if self.refused.is_some() {
+                return None;
+            }
+            self.trial = Some((current, measured));
+        }
+        Some(next)
+    }
+}
+
 /// Steps a bucket needs before its time is trusted.
 const MIN_STEPS: u64 = 20;
 /// Shadow drafts needed before draft hits are trusted.
@@ -333,6 +376,23 @@ mod tests {
         assert_eq!(admission(&arrivals(64, 0.5, 0.0), 8, 0.05).map(|x| x.0), Some(1));
         // Too little data.
         assert_eq!(admission(&WorkloadProfile::new(), 1, 0.05), None);
+    }
+
+    #[test]
+    fn a_longer_interval_is_kept_only_when_throughput_rose() {
+        let p = arrivals(512, 0.5, 0.016);
+        let mut planner = AdmissionPlanner::default();
+        let n = planner.plan(&p, 1, 0.05).unwrap();
+        assert!(n > 1);
+        // The next window is no faster: back to every step, and no second try at this size.
+        assert_eq!(planner.plan(&p, n, 0.05), Some(1));
+        assert_eq!(planner.plan(&p, 1, 0.05), None);
+        // The decode batch changes size: tried again, and kept when the window is faster.
+        assert_eq!(planner.plan(&arrivals(64, 0.5, 0.0), 1, 0.05), None);
+        let n = planner.plan(&p, 1, 0.05).unwrap();
+        let mut faster = p.clone();
+        faster.pure_seconds.iter_mut().chain(&mut faster.mixed_seconds).chain(&mut faster.mixed_tokens_seconds).for_each(|t| *t *= 0.8);
+        assert_ne!(planner.plan(&faster, n, 0.05), Some(1));
     }
 
     #[test]

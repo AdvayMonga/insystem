@@ -72,6 +72,9 @@ pub struct ReplayArgs {
     /// While sequences run, waiting requests are admitted on every this-many-th step.
     #[arg(long, default_value_t = 1)]
     pub admit_every: usize,
+    /// Changes of `--concurrency` during the run, `seconds:sessions` each (`20:64,40:512`).
+    #[arg(long, value_delimiter = ',', value_parser = parse_shift)]
+    pub concurrency_at: Vec<(f64, usize)>,
     /// Simulated seconds between plans: the admission interval follows the workload profile.
     #[arg(long)]
     pub adapt_every_s: Option<f64>,
@@ -131,6 +134,11 @@ pub struct CostModel {
     /// `--decode-step`; such a step costs this plus the modelled time of its prefill tokens.
     #[arg(long, value_delimiter = ',', value_parser = parse_step)]
     pub mixed_step: Vec<(usize, f64)>,
+}
+
+fn parse_shift(s: &str) -> Result<(f64, usize), String> {
+    let (t, n) = s.split_once(':').ok_or("expected seconds:sessions")?;
+    Ok((t.parse().map_err(|e| format!("{e}"))?, n.parse().map_err(|e| format!("{e}"))?))
 }
 
 fn parse_step(s: &str) -> Result<(usize, f64), String> {
@@ -338,6 +346,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
     }
     let root = engines[0].sched.cfg.kv_root;
     let mut planned = vec![0.0f64; engines.len()];
+    let mut planners = vec![insystem_core::profile::AdmissionPlanner::default(); engines.len()];
     let mut plans: Vec<(f64, usize)> = Vec::new();
 
     // Pending issues: (time, session, request). Per session: remaining requests and, per
@@ -381,6 +390,11 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
     let mut e2e = Vec::new();
     let mut done = 0usize;
     let mut stalled = 0usize;
+    // Output tokens in each simulated second, and each first token's time and wait.
+    let mut per_second: Vec<u64> = Vec::new();
+    let mut ttft_at: Vec<(f64, f64)> = Vec::new();
+    let mut shifts: VecDeque<(f64, usize)> = a.concurrency_at.iter().copied().collect();
+    let (mut cap, mut surplus) = (a.concurrency, 0usize);
     let total: usize = sessions.iter().map(Vec::len).sum();
     let load = |e: &Engine<SimExecutor>| e.sched.num_running() + e.sched.num_waiting();
     let mut alive = vec![true; engines.len()];
@@ -396,6 +410,21 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             }
             sticky.retain(|_, e| *e != 0);
             continue;
+        }
+        let now = engines.iter().map(|e| e.exec.clock).fold(f64::INFINITY, f64::min);
+        if let Some(&(t, n)) = shifts.front().filter(|(t, _)| *t <= now) {
+            shifts.pop_front();
+            if n < cap {
+                surplus += cap - n;
+            } else {
+                let grow = (n - cap).saturating_sub(surplus);
+                surplus -= surplus.min(n - cap);
+                for _ in 0..grow.min(sessions.len() - next_session) {
+                    start_session(next_session, t, &mut heap);
+                    next_session += 1;
+                }
+            }
+            cap = n;
         }
         // The busy engine furthest behind steps next, unless a request is due before its clock.
         let next_engine = (0..engines.len()).filter(|&e| alive[e] && engines[e].has_work()).min_by(|&x, &y| engines[x].exec.clock.total_cmp(&engines[y].exec.clock));
@@ -435,7 +464,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
                 Err(_) => {
                     // Too long for this configuration: counted, and its followers go on.
                     skipped += 1;
-                    finish(si, ri, t, &sessions, &followers, &mut remaining, &mut heap, &mut next_session, &start_session);
+                    finish(si, ri, t, &sessions, &followers, &mut remaining, &mut heap, &mut next_session, &mut surplus, &start_session);
                 }
             }
             continue;
@@ -446,11 +475,11 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         let outs = eng.step()?;
         if a.adapt_every_s.is_some_and(|d| eng.exec.clock - planned[e] >= d) {
             planned[e] = eng.exec.clock;
-            if let Some((n, _, _)) = insystem_core::profile::admission(&eng.sched.profile, eng.sched.admit_every, a.admit_wait_s) {
-                eng.sched.admit_every = n;
-                plans.push((eng.exec.clock, n));
-            }
-            if eng.sched.profile.schedules >= 200 {
+            if eng.sched.profile.schedules >= insystem_core::profile::ADMISSION_WINDOW {
+                if let Some(n) = planners[e].plan(&eng.sched.profile, eng.sched.admit_every, a.admit_wait_s) {
+                    eng.sched.admit_every = n;
+                    plans.push((eng.exec.clock, n));
+                }
                 eng.sched.profile = insystem_core::profile::WorkloadProfile::new();
             }
         }
@@ -466,9 +495,15 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             if entry.3.is_none() && !o.new_tokens.is_empty() {
                 entry.3 = Some(now);
                 ttft.push(now - entry.2);
+                ttft_at.push((now, now - entry.2));
                 cached_tokens += o.num_cached_tokens as u64;
             }
             output_tokens += o.new_tokens.len() as u64;
+            let sec = now as usize;
+            if per_second.len() <= sec {
+                per_second.resize(sec + 1, 0u64);
+            }
+            per_second[sec] += o.new_tokens.len() as u64;
             if o.finished.is_some() {
                 let (si, ri, t_issue, first, _) = inflight.remove(&o.id).unwrap();
                 e2e.push(now - t_issue);
@@ -477,7 +512,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
                     itl.push((now - f) / (out - 1.0));
                 }
                 done += 1;
-                finish(si, ri, now, &sessions, &followers, &mut remaining, &mut heap, &mut next_session, &start_session);
+                finish(si, ri, now, &sessions, &followers, &mut remaining, &mut heap, &mut next_session, &mut surplus, &start_session);
             }
         }
     }
@@ -519,6 +554,8 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             "ttft_p90_s": pct(&mut ttft, 0.9),
             "e2e_p50_s": pct(&mut e2e, 0.5),
             "admit_every_plans": plans,
+            "output_tokens_per_second": per_second,
+            "ttft_at": if a.concurrency_at.is_empty() { vec![] } else { ttft_at },
             "steps": engines.iter().map(|e| e.stats.steps).sum::<u64>(),
         })
     );
@@ -526,7 +563,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
 }
 
 /// Marks a request done: issues its followers, and when its session has nothing left, starts
-/// the next session.
+/// the next session, unless `surplus` sessions are still to end without a successor.
 #[allow(clippy::too_many_arguments)]
 fn finish(
     si: usize,
@@ -537,13 +574,16 @@ fn finish(
     remaining: &mut [usize],
     heap: &mut BinaryHeap<Reverse<(u64, usize, usize)>>,
     next_session: &mut usize,
+    surplus: &mut usize,
     start_session: &dyn Fn(usize, f64, &mut BinaryHeap<Reverse<(u64, usize, usize)>>),
 ) {
     for &f in &followers[si][ri] {
         heap.push(Reverse((((now + sessions[si][f].gap) * 1e9) as u64, si, f)));
     }
     remaining[si] -= 1;
-    if remaining[si] == 0 && *next_session < sessions.len() {
+    if remaining[si] == 0 && *surplus > 0 {
+        *surplus -= 1;
+    } else if remaining[si] == 0 && *next_session < sessions.len() {
         start_session(*next_session, now, heap);
         *next_session += 1;
     }
