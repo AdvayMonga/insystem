@@ -100,6 +100,9 @@ pub struct EngineArgs {
     /// 2, 4, 8, then every 16. `max_num_seqs` is always one.
     #[arg(long, value_delimiter = ',')]
     pub decode_menu: Vec<usize>,
+    /// While sequences run, waiting requests are admitted on every this-many-th step.
+    #[arg(long, default_value_t = 1)]
+    pub admit_every: usize,
     /// Requests the server holds beyond `max_num_seqs` (serve only); more are answered 429.
     #[arg(long, default_value_t = 1024)]
     pub max_queued_requests: usize,
@@ -280,6 +283,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
         },
         exec,
     )?;
+    engine.sched.admit_every = a.admit_every;
     engine.step_log = step_log.map(|f| Box::new(std::io::LineWriter::new(f)) as _);
     Ok(engine)
 }
