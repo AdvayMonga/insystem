@@ -72,6 +72,12 @@ pub struct ReplayArgs {
     /// While sequences run, waiting requests are admitted on every this-many-th step.
     #[arg(long, default_value_t = 1)]
     pub admit_every: usize,
+    /// Simulated seconds between plans: the admission interval follows the workload profile.
+    #[arg(long)]
+    pub adapt_every_s: Option<f64>,
+    /// Longest mean wait before admission a planned admission interval may add, seconds.
+    #[arg(long, default_value_t = 0.05)]
+    pub admit_wait_s: f64,
     #[command(flatten)]
     pub cost: CostModel,
 }
@@ -173,6 +179,7 @@ struct SimExecutor {
     clock: f64,
     /// Modelled time spent running steps.
     busy: f64,
+    last: f64,
     results: VecDeque<StepResult>,
 }
 
@@ -186,6 +193,7 @@ impl Executor for SimExecutor {
         let t = self.cost.step_time(&delta, &plan, self.spec.block_size);
         self.clock += t;
         self.busy += t;
+        self.last = t;
         let sampled = vec![Sampled { token: 0, logprob: 0.0, top: vec![] }; plan.num_sampled()];
         self.results.push_back(self.rows.finish(&plan, &sampled)?);
         Ok(())
@@ -193,6 +201,10 @@ impl Executor for SimExecutor {
 
     fn wait(&mut self) -> anyhow::Result<StepResult> {
         self.results.pop_front().ok_or_else(|| anyhow::anyhow!("wait with no step submitted"))
+    }
+
+    fn step_seconds(&self) -> Option<f64> {
+        Some(self.last)
     }
 
     /// The simulator keeps no KV bytes.
@@ -316,7 +328,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
     let shared = StoreIndex::handle(spec.store_blocks);
     let mut engines = Vec::with_capacity(a.engines);
     for _ in 0..a.engines.max(1) {
-        let exec = SimExecutor { rows: Rows::new(block_size, 1), spec: spec.clone(), cost: a.cost.clone(), clock: 0.0, busy: 0.0, results: VecDeque::new() };
+        let exec = SimExecutor { rows: Rows::new(block_size, 1), spec: spec.clone(), cost: a.cost.clone(), clock: 0.0, busy: 0.0, last: 0.0, results: VecDeque::new() };
         let store = match a.store_scope {
             StoreScope::Engine => StoreIndex::handle(spec.store_blocks),
             StoreScope::Shared => shared.clone(),
@@ -325,6 +337,8 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         engines.last_mut().unwrap().sched.admit_every = a.admit_every;
     }
     let root = engines[0].sched.cfg.kv_root;
+    let mut planned = vec![0.0f64; engines.len()];
+    let mut plans: Vec<(f64, usize)> = Vec::new();
 
     // Pending issues: (time, session, request). Per session: remaining requests and, per
     // request, the ones that follow it.
@@ -430,6 +444,16 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         let eng = &mut engines[e];
         let before = eng.stats.steps;
         let outs = eng.step()?;
+        if a.adapt_every_s.is_some_and(|d| eng.exec.clock - planned[e] >= d) {
+            planned[e] = eng.exec.clock;
+            if let Some((n, _, _)) = insystem_core::profile::admission(&eng.sched.profile, eng.sched.admit_every, a.admit_wait_s) {
+                eng.sched.admit_every = n;
+                plans.push((eng.exec.clock, n));
+            }
+            if eng.sched.profile.schedules >= 200 {
+                eng.sched.profile = insystem_core::profile::WorkloadProfile::new();
+            }
+        }
         if eng.stats.steps == before {
             stalled += 1;
             anyhow::ensure!(stalled < 1000, "engine {e} stalled: {} running, {} waiting, free blocks {:?}, clock {:.1}s", eng.sched.num_running(), eng.sched.num_waiting(), eng.sched.kv.num_free(), eng.exec.clock);
@@ -494,6 +518,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             "ttft_p50_s": pct(&mut ttft, 0.5),
             "ttft_p90_s": pct(&mut ttft, 0.9),
             "e2e_p50_s": pct(&mut e2e, 0.5),
+            "admit_every_plans": plans,
             "steps": engines.iter().map(|e| e.stats.steps).sum::<u64>(),
         })
     );

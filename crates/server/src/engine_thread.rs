@@ -154,6 +154,9 @@ enum Cmd {
     Commit { entries: Vec<(BlockHash, u32)>, keep: usize, reply: oneshot::Sender<()> },
 }
 
+/// Longest mean wait before admission a planned admission interval may add.
+const ADMIT_WAIT_S: f64 = 0.05;
+
 /// Puts `next` into effect: its kernels, if it names any, only once they pass the probe check.
 fn apply(engine: &mut ServerEngine, current: &mut Plan, mut next: Plan) -> Result<Plan, String> {
     if next.matmul.is_some() || next.attention.is_some() {
@@ -163,6 +166,11 @@ fn apply(engine: &mut ServerEngine, current: &mut Plan, mut next: Plan) -> Resul
         engine.exec.swap_kernels(ks, 1e-2).map_err(|e| e.to_string())?;
     }
     engine.sched.cfg.num_speculative_tokens = next.num_speculative_tokens;
+    next.admit_every = Some(next.admit_every.unwrap_or(engine.sched.admit_every).max(1));
+    engine.sched.admit_every = next.admit_every.unwrap_or(1);
+    if let Some(t) = next.prefill_tokens {
+        engine.sched.prefill_tokens = t.max(1);
+    }
     next.version = current.version + 1;
     crate::log::info("plan", serde_json::json!({"version": next.version, "num_speculative_tokens": next.num_speculative_tokens, "matmul": next.matmul, "attention": next.attention, "expected_decode_tok_s": next.expected.map(|e| e.0), "current_decode_tok_s": next.expected.map(|e| e.1)}));
     *current = next.clone();
@@ -265,14 +273,16 @@ pub fn spawn(engine: ServerEngine, adapt: Option<Duration>, stall_limit: Option<
 fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<Cmd>, hb: &Heartbeat) {
     let mut streams: HashMap<RequestId, amp::UnboundedSender<RequestOutput>> = HashMap::new();
     let mut log = EventLog { events: VecDeque::new(), next: 0 };
-    let mut plan = Plan { version: 0, num_speculative_tokens: engine.sched.cfg.num_speculative_tokens, matmul: None, attention: None, expected: None };
+    let mut plan = Plan { version: 0, num_speculative_tokens: engine.sched.cfg.num_speculative_tokens, matmul: None, attention: None, expected: None, admit_every: Some(engine.sched.admit_every), prefill_tokens: None };
     let mut planned = Instant::now();
     loop {
         if adapt.is_some_and(|d| planned.elapsed() >= d) {
             planned = Instant::now();
-            let next = insystem_core::profile::plan(&engine.sched.profile, plan.num_speculative_tokens);
+            let mut next = insystem_core::profile::plan(&engine.sched.profile, plan.num_speculative_tokens);
+            let every = insystem_core::profile::admission(&engine.sched.profile, engine.sched.admit_every, ADMIT_WAIT_S);
+            next.admit_every = every.map(|(n, _, _)| n);
             engine.sched.profile = WorkloadProfile::new();
-            if next.num_speculative_tokens != plan.num_speculative_tokens {
+            if next.num_speculative_tokens != plan.num_speculative_tokens || every.is_some() {
                 let _ = apply(&mut engine, &mut plan, next);
             }
         }

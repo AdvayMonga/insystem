@@ -130,6 +130,8 @@ pub struct Scheduler {
     pub admit_every: usize,
     /// Steps scheduled with sequences running since the last step that admitted.
     since_admit: usize,
+    /// Most prompt tokens one step computes; decode rows do not count against it.
+    pub prefill_tokens: usize,
     next_step: u64,
     pub num_preemptions: u64,
     pub aborted: Vec<RequestOutput>,
@@ -159,6 +161,7 @@ impl Scheduler {
             to_drop: Vec::new(),
             admit_every: 1,
             since_admit: 0,
+            prefill_tokens: usize::MAX,
             next_step: 0,
             num_preemptions: 0,
             aborted: Vec::new(),
@@ -410,15 +413,30 @@ impl Scheduler {
         let mut preempted = false;
         let mut greedy_decodes = 0;
 
+        // Decoding sequences first, then the ones still prefilling, which share `prefill`.
+        let mut prefill = self.prefill_tokens;
+        let (mut decoding, mut continuing) = (0usize, false);
         let mut i = 0;
-        while i < self.running.len() && budget > 0 {
+        let mut prefilling = false;
+        loop {
+            if i >= self.running.len() || budget == 0 {
+                if prefilling || preempted || budget == 0 {
+                    break;
+                }
+                (prefilling, i) = (true, 0);
+                continue;
+            }
             let s = &self.running[i];
             // With several decode steps in flight, scheduled positions run ahead of known tokens.
             let known_left = s.tokens.len().saturating_sub(s.num_scheduled);
+            if (known_left > 1) != prefilling || (prefilling && prefill == 0) {
+                i += 1;
+                continue;
+            }
             // A decode step feeds one token: the last known one, or the one an in-flight step
             // will sample.
             let (n, max_drafts) = if known_left > 1 {
-                (known_left.min(budget), 0)
+                (known_left.min(budget).min(prefill), 0)
             } else if (known_left == 1 || (s.num_scheduled < s.tokens.len() + s.inflight_samples && s.constraint.is_none()))
                 && s.min_generated() < s.params.max_tokens as usize
                 && s.max_len() < self.cfg.max_model_len
@@ -468,6 +486,12 @@ impl Scheduler {
             steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: max_drafts as u32, new_blocks, mask });
             record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts, samples });
             budget -= n + max_drafts;
+            if prefilling {
+                prefill -= n;
+                continuing = true;
+            } else {
+                decoding += 1;
+            }
             i += 1;
         }
 
@@ -480,7 +504,9 @@ impl Scheduler {
         if gathered && !self.waiting.is_empty() {
             self.since_admit = 0;
         }
-        while gathered && !preempted && budget > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
+        let admitted_from = new_seqs.len();
+        let budget_before = budget;
+        while gathered && !preempted && budget > 0 && prefill > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
             let free: usize = self.kv.num_free().iter().sum();
             if self.blocked.is_some_and(|(id, f)| id == self.waiting[0].id && free <= f) {
                 break;
@@ -526,7 +552,7 @@ impl Scheduler {
                 continue;
             }
             let hit = hit.tables;
-            let n = (s.tokens.len() - cached).min(budget);
+            let n = (s.tokens.len() - cached).min(budget).min(prefill);
             let need = (cached + n).div_ceil(self.kv.block_size) - hit[0].len();
             if !self.kv.can_allocate(need) {
                 self.kv.release(&hit);
@@ -555,6 +581,10 @@ impl Scheduler {
             record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts: 0, samples });
             self.running.push(s);
             budget -= n;
+            prefill -= n;
+        }
+        if decoding > 0 {
+            self.profile.record_schedule(decoding, new_seqs.len() - admitted_from, budget_before - budget, continuing);
         }
 
         self.save_evicted();
@@ -896,6 +926,56 @@ mod tests {
         let d = s.schedule();
         assert_eq!(d.seqs[0].num_tokens, 8);
         assert_eq!(d.new_seqs[0].tokens.len(), 20);
+    }
+
+    #[test]
+    fn decode_rows_run_first_and_prompts_share_their_own_allowance() {
+        let mut s = sched(64, 16, 0);
+        s.prefill_tokens = 6;
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        s.add(req(2, 3, 12)).unwrap();
+        s.add(req(1, 30, 2)).unwrap();
+        let mut decoded_beside_prefill = 0;
+        for _ in 0..40 {
+            let d = s.schedule();
+            if d.seqs.is_empty() {
+                break;
+            }
+            let prompt: u32 = d.seqs.iter().filter(|q| q.num_tokens > 1 || q.id == 1).map(|q| q.num_tokens).sum();
+            assert!(prompt <= 6, "{prompt} prompt tokens in a step");
+            if d.seqs.iter().any(|q| q.id == 1 && q.num_tokens > 1) && d.seqs.iter().any(|q| q.id == 2 && q.num_tokens == 1) {
+                decoded_beside_prefill += 1;
+                assert_eq!(d.seqs[0].id, 2);
+            }
+            x.submit(&d);
+            s.update(&x.wait()).unwrap();
+        }
+        assert!(decoded_beside_prefill >= 3);
+        assert!(!s.has_work());
+    }
+
+    #[test]
+    fn waiting_requests_join_on_every_nth_step() {
+        let mut s = sched(64, 16, 0);
+        s.admit_every = 4;
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        s.add(req(1, 3, 30)).unwrap();
+        let mut joined = vec![];
+        for step in 0..12 {
+            if step == 1 {
+                s.add(req(2, 3, 30)).unwrap();
+                s.add(req(3, 3, 30)).unwrap();
+            }
+            let d = s.schedule();
+            joined.push(d.new_seqs.len());
+            x.submit(&d);
+            s.update(&x.wait()).unwrap();
+        }
+        // The first is admitted at once, engine idle; the two that arrive later join together.
+        assert_eq!(joined[0], 1);
+        assert_eq!(joined.iter().sum::<usize>(), 3);
+        assert_eq!(joined.iter().filter(|&&n| n > 0).count(), 2);
+        assert!(joined[1..4].iter().all(|&n| n == 0));
     }
 
     #[test]

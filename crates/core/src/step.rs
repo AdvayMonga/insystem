@@ -127,6 +127,12 @@ pub trait Executor {
     /// KV bytes (a simulator).
     fn store(&self) -> Option<&dyn BlockStore>;
     fn store_mut(&mut self) -> Option<&mut dyn BlockStore>;
+
+    /// The time of the step whose result `wait` last returned, when the executor models time
+    /// instead of spending it (a simulator).
+    fn step_seconds(&self) -> Option<f64> {
+        None
+    }
 }
 
 impl<E: Executor + ?Sized> Executor for Box<E> {
@@ -140,6 +146,10 @@ impl<E: Executor + ?Sized> Executor for Box<E> {
 
     fn wait(&mut self) -> anyhow::Result<StepResult> {
         (**self).wait()
+    }
+
+    fn step_seconds(&self) -> Option<f64> {
+        (**self).step_seconds()
     }
 
     fn store(&self) -> Option<&dyn BlockStore> {

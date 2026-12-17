@@ -257,8 +257,9 @@ impl<E: Executor> Engine<E> {
         // from its scheduling for the first; its rows are its tokens and the drafts it ran.
         let shape = self.inflight.pop_front().unwrap_or_default();
         let drafts = res.seqs.iter().map(|s| s.num_drafts as usize).sum::<usize>();
-        let seconds = (t2 - self.last_result.unwrap_or(t0)).as_secs_f64();
+        let seconds = self.exec.step_seconds().unwrap_or((t2 - self.last_result.unwrap_or(t0)).as_secs_f64());
         self.sched.profile.record_step((shape.decode + shape.prefill_tokens) as usize + drafts, seconds);
+        self.sched.profile.record_shape(shape.decode as usize, shape.prefill_tokens as usize, seconds);
         if let Some(log) = &mut self.step_log {
             writeln!(log, "{},{},{},{drafts},{seconds:.6}", shape.decode, shape.prefill_seqs, shape.prefill_tokens)?;
         }

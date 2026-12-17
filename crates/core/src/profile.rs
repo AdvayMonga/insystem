@@ -24,6 +24,36 @@ pub struct WorkloadProfile {
     pub decode_seqs: u64,
     /// `draft_runs[r]`: shadow drafts whose first `r` tokens were right and no more.
     pub draft_runs: Vec<u64>,
+    /// Per bucket of decode rows: steps that only decoded, and steps that also computed prompt
+    /// tokens, with their total times.
+    #[serde(default)]
+    pub pure_count: Vec<u64>,
+    #[serde(default)]
+    pub pure_seconds: Vec<f64>,
+    #[serde(default)]
+    pub mixed_count: Vec<u64>,
+    #[serde(default)]
+    pub mixed_seconds: Vec<f64>,
+    /// Per bucket, over the steps that also computed prompt tokens: those tokens, their squares
+    /// and their products with the step's time, summed.
+    #[serde(default)]
+    pub mixed_tokens: Vec<f64>,
+    #[serde(default)]
+    pub mixed_tokens_sq: Vec<f64>,
+    #[serde(default)]
+    pub mixed_tokens_seconds: Vec<f64>,
+    /// Steps scheduled with sequences decoding: their decode rows, the requests they admitted,
+    /// the prompt tokens of those, and how many also carried a prompt already under way.
+    #[serde(default)]
+    pub schedules: u64,
+    #[serde(default)]
+    pub decode_rows: u64,
+    #[serde(default)]
+    pub admitted: u64,
+    #[serde(default)]
+    pub admitted_tokens: u64,
+    #[serde(default)]
+    pub continuing: u64,
 }
 
 fn bucket(rows: usize) -> usize {
@@ -32,7 +62,25 @@ fn bucket(rows: usize) -> usize {
 
 impl WorkloadProfile {
     pub fn new() -> Self {
-        Self { step_count: vec![0; BUCKETS], step_seconds: vec![0.0; BUCKETS], decode_steps: 0, decode_seqs: 0, draft_runs: vec![0; MAX_DRAFTS + 1] }
+        Self {
+            step_count: vec![0; BUCKETS],
+            step_seconds: vec![0.0; BUCKETS],
+            decode_steps: 0,
+            decode_seqs: 0,
+            draft_runs: vec![0; MAX_DRAFTS + 1],
+            pure_count: vec![0; BUCKETS],
+            pure_seconds: vec![0.0; BUCKETS],
+            mixed_count: vec![0; BUCKETS],
+            mixed_seconds: vec![0.0; BUCKETS],
+            mixed_tokens: vec![0.0; BUCKETS],
+            mixed_tokens_sq: vec![0.0; BUCKETS],
+            mixed_tokens_seconds: vec![0.0; BUCKETS],
+            schedules: 0,
+            decode_rows: 0,
+            admitted: 0,
+            admitted_tokens: 0,
+            continuing: 0,
+        }
     }
 
     /// A step of `rows` rows that took `seconds`.
@@ -40,6 +88,46 @@ impl WorkloadProfile {
         let b = bucket(rows).min(BUCKETS - 1);
         self.step_count[b] += 1;
         self.step_seconds[b] += seconds;
+    }
+
+    /// A step of `decode` one-token rows and `prefill_tokens` prompt tokens that took `seconds`.
+    pub fn record_shape(&mut self, decode: usize, prefill_tokens: usize, seconds: f64) {
+        if decode == 0 {
+            return;
+        }
+        let b = bucket(decode).min(BUCKETS - 1);
+        let (count, time) = if prefill_tokens == 0 { (&mut self.pure_count, &mut self.pure_seconds) } else { (&mut self.mixed_count, &mut self.mixed_seconds) };
+        count[b] += 1;
+        time[b] += seconds;
+        if prefill_tokens > 0 {
+            let t = prefill_tokens as f64;
+            self.mixed_tokens[b] += t;
+            self.mixed_tokens_sq[b] += t * t;
+            self.mixed_tokens_seconds[b] += t * seconds;
+        }
+    }
+
+    /// In bucket `b`, the time of a step that also computes prompt tokens as `a + c * tokens`,
+    /// fitted by least squares; none when its steps' token counts do not vary.
+    fn mixed_time(&self, b: usize) -> Option<(f64, f64)> {
+        let n = self.mixed_count[b] as f64;
+        let (mx, my) = (self.mixed_tokens[b] / n, self.mixed_seconds[b] / n);
+        let sxx = self.mixed_tokens_sq[b] - n * mx * mx;
+        if sxx <= 1e-9 * self.mixed_tokens_sq[b].max(1.0) {
+            return None;
+        }
+        let c = ((self.mixed_tokens_seconds[b] - n * mx * my) / sxx).max(0.0);
+        Some((my - c * mx, c))
+    }
+
+    /// A step scheduled with `decode` rows that admitted `admitted` requests computing `tokens`
+    /// prompt tokens; `continuing` when it also carried a prompt already under way.
+    pub fn record_schedule(&mut self, decode: usize, admitted: usize, tokens: usize, continuing: bool) {
+        self.schedules += 1;
+        self.decode_rows += decode as u64;
+        self.admitted += admitted as u64;
+        self.admitted_tokens += tokens as u64;
+        self.continuing += continuing as u64;
     }
 
     /// A decode step with `seqs` greedy sequences that may take drafts.
@@ -114,6 +202,51 @@ pub struct Plan {
     /// Why: decode tokens per second expected under this plan and under the current one.
     #[serde(default)]
     pub expected: Option<(f64, f64)>,
+    /// While sequences run, waiting requests are admitted on every this-many-th step.
+    #[serde(default)]
+    pub admit_every: Option<usize>,
+    /// Most prompt tokens one step computes.
+    #[serde(default)]
+    pub prefill_tokens: Option<usize>,
+}
+
+/// Longest admission interval the planner considers.
+pub const MAX_ADMIT_EVERY: usize = 16;
+
+/// The shortest admission interval within 5% of the best expected decode throughput on `p`,
+/// with the decode tokens per second expected under it and under `current`; none when the
+/// profile cannot tell or it is `current`. An interval is considered only while the mean wait
+/// it adds before admission stays within `max_wait_s`.
+///
+/// Requests arrive at `rate` per step. Admitting on every `n`-th step, a step carries prompt
+/// tokens when a prompt is under way or, one step in `n`, when a request arrived in those `n`;
+/// an arrival waits `(n - 1) / 2` steps on average, its row empty meanwhile. A step that
+/// carries prompt tokens costs a fixed time over a decode step and a time per token: gathering
+/// saves the fixed part only.
+pub fn admission(p: &WorkloadProfile, current: usize, max_wait_s: f64) -> Option<(usize, f64, f64)> {
+    if p.schedules < MIN_STEPS || p.pure_count.is_empty() {
+        return None;
+    }
+    let rows = p.decode_rows as f64 / p.schedules as f64;
+    let b = bucket(rows.round() as usize).min(BUCKETS - 1);
+    if p.pure_count[b] < MIN_STEPS || p.mixed_count[b] < MIN_STEPS {
+        return None;
+    }
+    let pure = p.pure_seconds[b] / p.pure_count[b] as f64;
+    let fixed = (p.mixed_time(b)?.0 - pure).max(0.0);
+    let rate = p.admitted as f64 / p.schedules as f64;
+    let under_way = p.continuing as f64 / p.schedules as f64;
+    let full = rows + rate * (current as f64 - 1.0) / 2.0;
+    let tok_s = |n: usize| {
+        let n = n as f64;
+        let carries = under_way + (1.0 - under_way) * (1.0 - (-rate * n).exp()) / n;
+        (full - rate * (n - 1.0) / 2.0).max(0.0) / (pure + fixed * carries)
+    };
+    // The shortest interval within 5% of the best one's throughput.
+    let allowed = |n: &usize| *n == 1 || (*n as f64 - 1.0) / 2.0 * pure <= max_wait_s;
+    let top = (1..=MAX_ADMIT_EVERY).filter(allowed).map(tok_s).fold(0.0, f64::max);
+    let best = (1..=MAX_ADMIT_EVERY).filter(allowed).find(|&n| tok_s(n) * MIN_GAIN >= top)?;
+    (best != current).then(|| (best, tok_s(best), tok_s(current)))
 }
 
 /// Steps a bucket needs before its time is trusted.
@@ -133,7 +266,7 @@ const TRIAL_GAIN: f64 = 1.25;
 /// larger ones: then a depth is tried if right drafts would pay well, so the next profile has
 /// its cost.
 pub fn plan(p: &WorkloadProfile, current: usize) -> Plan {
-    let keep = Plan { version: 0, num_speculative_tokens: current, matmul: None, attention: None, expected: None };
+    let keep = Plan { version: 0, num_speculative_tokens: current, matmul: None, attention: None, expected: None, admit_every: None, prefill_tokens: None };
     if p.draft_samples() < MIN_DRAFTS || p.decode_steps == 0 {
         return keep;
     }
@@ -173,6 +306,33 @@ mod tests {
             p.record_draft(&toks[..n]);
         }
         p
+    }
+
+    /// A profile of steps of `rows` decode rows, `rate` requests arriving per step, where a step
+    /// that carries prompt tokens costs `fixed` seconds over a decode step.
+    fn arrivals(rows: usize, rate: f64, fixed: f64) -> WorkloadProfile {
+        let mut p = WorkloadProfile::new();
+        for i in 0..400 {
+            let admitted = ((i + 1) as f64 * rate) as usize - (i as f64 * rate) as usize;
+            let tokens = admitted * (8 + i % 5);
+            p.record_schedule(rows, admitted, tokens, false);
+            p.record_shape(rows, tokens, 0.020 + if tokens > 0 { fixed + 1e-5 * tokens as f64 } else { 0.0 });
+        }
+        p
+    }
+
+    #[test]
+    fn admission_gathers_when_a_prompt_slows_the_whole_step() {
+        // Half the steps admit and each pays most of a decode step again: gather.
+        let (n, new, old) = admission(&arrivals(512, 0.5, 0.016), 1, 0.05).unwrap();
+        assert!((2..=5).contains(&n) && new > old * 1.05, "{n} {new} {old}");
+        // No time to wait: stay.
+        assert_eq!(admission(&arrivals(512, 0.5, 0.016), 1, 0.0), None);
+        // Prompt tokens cost only their own time: gathering saves nothing, so go back to every step.
+        assert_eq!(admission(&arrivals(64, 0.5, 0.0), 1, 0.05), None);
+        assert_eq!(admission(&arrivals(64, 0.5, 0.0), 8, 0.05).map(|x| x.0), Some(1));
+        // Too little data.
+        assert_eq!(admission(&WorkloadProfile::new(), 1, 0.05), None);
     }
 
     #[test]
