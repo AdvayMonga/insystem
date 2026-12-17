@@ -2,19 +2,29 @@
 # GPU smoke test of an image, run on a host with docker and one NVIDIA GPU: serves gpt-oss-20b
 # through the vllm entrypoint and checks the API. CI has no GPU, so run it before a release.
 #   tools/gpu-smoke.sh ghcr.io/advaymonga/insystem:0.1.5-vllm
+# Given a URL instead, it checks a server already started with `--api-key smoke` (Modal's smoke).
+#   tools/gpu-smoke.sh http://127.0.0.1:8000
 set -euo pipefail
-IMAGE=$1
 MODEL=${MODEL:-openai/gpt-oss-20b}
-URL=http://127.0.0.1:8000
 KEY=smoke
-trap 'docker rm -f insystem-smoke >/dev/null 2>&1 || true' EXIT
-docker run -d --name insystem-smoke --gpus all --network host -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  "$IMAGE" "$MODEL" --api-key "$KEY" --host 127.0.0.1 >/dev/null
-
-fail() { echo "FAIL: $*" >&2; docker logs --tail 30 insystem-smoke >&2; exit 1; }
+case $1 in
+  http*)
+    URL=$1
+    fail() { echo "FAIL: $*" >&2; exit 1; }
+    running() { true; }
+    ;;
+  *)
+    URL=http://127.0.0.1:8000
+    trap 'docker rm -f insystem-smoke >/dev/null 2>&1 || true' EXIT
+    docker run -d --name insystem-smoke --gpus all --network host -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+      "$1" "$MODEL" --api-key "$KEY" --host 127.0.0.1 >/dev/null
+    fail() { echo "FAIL: $*" >&2; docker logs --tail 30 insystem-smoke >&2; exit 1; }
+    running() { docker ps -q -f name=insystem-smoke | grep -q .; }
+    ;;
+esac
 for _ in $(seq 1 360); do
   curl -sf "$URL/ready" >/dev/null && break
-  docker ps -q -f name=insystem-smoke | grep -q . || fail "the server exited before it was ready"
+  running || fail "the server exited before it was ready"
   sleep 5
 done
 curl -sf "$URL/ready" >/dev/null || fail "not ready after 30 minutes"
@@ -41,4 +51,4 @@ for _ in $(seq 1 16); do chat '"temperature": 0.7' >/dev/null & done
 wait
 curl -sf "$URL/metrics" | grep -q '^vllm:generation_tokens_total' || fail "no vllm metrics"
 curl -sf "$URL/ready" >/dev/null || fail "not ready after the requests"
-echo "ok: $IMAGE"
+echo "ok: $1"
