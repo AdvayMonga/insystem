@@ -22,7 +22,8 @@ const RATIO: &[f64] = &[0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0];
 const TURN_BLOCK: usize = 256;
 /// An idle session counts as parked for this long after its last turn.
 const PARKED_FOR: Duration = Duration::from_secs(300);
-/// Sessions held before idle ones past `PARKED_FOR` are dropped.
+/// Sessions held before idle ones are dropped: first those past `PARKED_FOR`, then the oldest,
+/// down to three quarters of this.
 const MAX_SESSIONS: usize = 4096;
 
 #[derive(Default)]
@@ -260,16 +261,23 @@ impl Tracker {
             let mut i = m.0.lock().expect("metrics lock");
             if i.sessions.len() >= MAX_SESSIONS {
                 i.sessions.retain(|_, s| s.in_flight > 0 || s.last_end.is_some_and(|t| now - t < PARKED_FOR));
+                let mut idle: Vec<(Instant, String)> = i.sessions.iter().filter(|(_, s)| s.in_flight == 0).map(|(n, s)| (s.last_end.unwrap_or(now), n.clone())).collect();
+                idle.sort_unstable();
+                let excess = i.sessions.len().saturating_sub(MAX_SESSIONS * 3 / 4);
+                for (_, n) in idle.into_iter().take(excess) {
+                    i.sessions.remove(&n);
+                }
             }
             let s = i.sessions.entry(name.clone()).or_insert(Session { in_flight: 0, last_end: None, hashes: Vec::new() });
+            // A request beside one in flight (a subagent) is not the session's next turn.
             if s.in_flight == 0 {
                 gap = s.last_end.map(|t| (now - t).as_secs_f64());
-            }
-            if !s.hashes.is_empty() {
-                kept = Some(s.hashes.iter().zip(&hashes).take_while(|(a, b)| a == b).count() as f64 / s.hashes.len() as f64);
+                if !s.hashes.is_empty() {
+                    kept = Some(s.hashes.iter().zip(&hashes).take_while(|(a, b)| a == b).count() as f64 / s.hashes.len() as f64);
+                }
+                s.hashes = hashes;
             }
             s.in_flight += 1;
-            s.hashes = hashes;
             if let Some(g) = gap {
                 i.turn_gap.observe(GAP, g);
             }
@@ -280,9 +288,9 @@ impl Tracker {
         Self { m, id, trace, session, start: now, first: None, last: now, prompt: prompt.len(), cached: 0, out: 0, gap, kept, done: false }
     }
 
-    /// `n` new tokens arrived, `cached` prompt tokens reported with them.
+    /// `n` new tokens arrived, `cached` prompt tokens reported with them (by each choice once).
     pub fn tokens(&mut self, n: usize, cached: usize) {
-        self.cached += cached;
+        self.cached = self.cached.max(cached);
         if n == 0 {
             return;
         }
@@ -311,7 +319,10 @@ impl Tracker {
         {
             let mut m = self.m.0.lock().expect("metrics lock");
             m.e2e.observe(LATENCY, e2e);
-            m.uncached.observe(TOKENS, self.prompt.saturating_sub(self.cached) as f64);
+            // Cached tokens come with the first token; without one the split is unknown.
+            if self.first.is_some() {
+                m.uncached.observe(TOKENS, self.prompt.saturating_sub(self.cached) as f64);
+            }
             if let Some(s) = self.session.as_ref().and_then(|n| m.sessions.get_mut(n)) {
                 s.in_flight -= 1;
                 s.last_end = Some(Instant::now());
@@ -357,20 +368,49 @@ mod tests {
         let second: Vec<u32> = (0..800).collect();
         drop(turn(&second, 512));
         drop(turn(&[7; 600], 0));
+        // Not observed: a subagent request beside one in flight, and a request with no token.
+        let main = turn(&[7; 600], 0);
+        drop(turn(&[9; 600], 0));
+        drop(main);
+        drop(Tracker::new(m.clone(), "r".into(), None, None, &[1; 900]));
+        // Two choices each report the same cached prefix.
+        let mut two = Tracker::new(m.clone(), "r".into(), None, None, &[1; 900]);
+        two.tokens(1, 800);
+        two.tokens(1, 800);
+        drop(two);
         let text = m.render(&Value::Null, None);
         for want in [
             "insystem_sessions_active 0",
             "insystem_sessions_parked 1",
-            "insystem_session_turn_gap_seconds_count 2",
+            "insystem_session_turn_gap_seconds_count 3",
             "insystem_session_prefix_kept_ratio_bucket{le=\"0.1\"} 1",
             "insystem_session_prefix_kept_ratio_bucket{le=\"0.99\"} 1",
-            "insystem_session_prefix_kept_ratio_count 2",
-            "insystem_prompt_uncached_tokens_bucket{le=\"256\"} 0",
-            "insystem_prompt_uncached_tokens_bucket{le=\"1024\"} 3",
-            "insystem_prompt_uncached_tokens_sum 1400",
+            "insystem_session_prefix_kept_ratio_bucket{le=\"1\"} 3",
+            "insystem_session_prefix_kept_ratio_count 3",
+            "insystem_prompt_uncached_tokens_bucket{le=\"64\"} 0",
+            "insystem_prompt_uncached_tokens_bucket{le=\"256\"} 1",
+            "insystem_prompt_uncached_tokens_bucket{le=\"1024\"} 6",
+            "insystem_prompt_uncached_tokens_sum 2700",
+            "insystem_prompt_uncached_tokens_count 6",
         ] {
             assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
         }
+    }
+
+    /// Past the cap, the oldest idle sessions go, down to three quarters of it.
+    #[test]
+    fn sessions_past_the_cap_drop_the_oldest_idle() {
+        let m = Arc::new(Metrics::default());
+        let live = Tracker::new(m.clone(), "r".into(), None, Some("live".into()), &[1; 300]);
+        for k in 0..MAX_SESSIONS {
+            drop(Tracker::new(m.clone(), "r".into(), None, Some(k.to_string()), &[1; 300]));
+        }
+        {
+            let held = &m.0.lock().unwrap().sessions;
+            assert_eq!(held.len(), MAX_SESSIONS * 3 / 4 + 1);
+            assert!(held.contains_key("live") && held.contains_key(&(MAX_SESSIONS - 1).to_string()) && !held.contains_key("0"));
+        }
+        drop(live);
     }
 
     #[test]
