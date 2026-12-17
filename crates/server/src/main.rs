@@ -96,6 +96,10 @@ pub struct EngineArgs {
     pub lora: Option<PathBuf>,
     #[arg(long, default_value_t = 64)]
     pub max_num_seqs: usize,
+    /// Batch sizes decode steps run at, each padded up to the next one (`16,64,256`); empty: 1,
+    /// 2, 4, 8, then every 16. `max_num_seqs` is always one.
+    #[arg(long, value_delimiter = ',')]
+    pub decode_menu: Vec<usize>,
     /// Requests the server holds beyond `max_num_seqs` (serve only); more are answered 429.
     #[arg(long, default_value_t = 1024)]
     pub max_queued_requests: usize,
@@ -108,6 +112,9 @@ pub struct EngineArgs {
     pub stall_timeout_s: u64,
     #[arg(long, default_value_t = 512)]
     pub max_num_batched_tokens: usize,
+    /// Write one line per step to FILE: `decode,prefill_seqs,prefill_tokens,drafts,seconds`.
+    #[arg(long)]
+    pub step_log: Option<PathBuf>,
     /// Longest sequence, prompt and output; defaults to the model's own limit, which it may not exceed.
     #[arg(long)]
     pub max_model_len: Option<usize>,
@@ -224,6 +231,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                     gpu_memory_utilization: a.gpu_memory_utilization,
                     cuda_graphs: !a.no_cuda_graphs,
                     kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
+                    decode_menu: a.decode_menu.clone(),
                     max_model_len,
                     profile: a.profile,
                     lora: a.lora.clone(),
@@ -256,7 +264,8 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
         _ => max_model_len,
     };
     let eos = exec.spec().eos_token_ids.clone();
-    Engine::new(
+    let step_log = a.step_log.as_ref().map(std::fs::File::create).transpose()?;
+    let mut engine = Engine::new(
         EngineConfig {
             max_num_seqs: a.max_num_seqs,
             max_num_batched_tokens: a.max_num_batched_tokens,
@@ -270,7 +279,9 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
             save_finished: a.role == Role::Prefill,
         },
         exec,
-    )
+    )?;
+    engine.step_log = step_log.map(|f| Box::new(std::io::LineWriter::new(f)) as _);
+    Ok(engine)
 }
 
 /// What an engine computes for the requests it is sent.

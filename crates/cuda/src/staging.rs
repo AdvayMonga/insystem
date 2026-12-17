@@ -55,9 +55,13 @@ fn ms(d: f32) -> Duration {
     Duration::from_secs_f64(f64::from(d.max(0.0)) / 1e3)
 }
 
-/// Batch sizes decode graphs are captured for, up to `max`.
-fn graph_sizes(max: usize) -> Vec<usize> {
-    let mut v: Vec<usize> = [1, 2, 4, 8].into_iter().chain((16..=max).step_by(16)).filter(|&b| b <= max).collect();
+/// Batch sizes decode graphs are captured for, up to `max`: the menu's, or 1, 2, 4, 8, then every
+/// 16 when it is empty; `max` is always one.
+fn graph_sizes(max: usize, menu: &[usize]) -> Vec<usize> {
+    let mut v: Vec<usize> = if menu.is_empty() { [1, 2, 4, 8].into_iter().chain((16..=max).step_by(16)).collect() } else { menu.to_vec() };
+    v.retain(|&b| b > 0 && b <= max);
+    v.sort_unstable();
+    v.dedup();
     if v.last() != Some(&max) && max > 0 {
         v.push(max);
     }
@@ -69,7 +73,7 @@ impl CudaExecutor {
     /// inputs that write no KV.
     pub(crate) fn capture_graphs(&mut self) -> anyhow::Result<()> {
         let max = self.cfg.max_num_seqs.min(self.max_tokens);
-        let sizes = graph_sizes(max);
+        let sizes = graph_sizes(max, &self.cfg.decode_menu);
         self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.io.fill_src)?;
         for g in 0..self.groups.len() {
             self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.io.slots[g])?;
@@ -336,5 +340,17 @@ impl CudaExecutor {
         let mut res = self.rows.finish(&q.plan, &sampled)?;
         res.failed_loads = q.failed_loads;
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::graph_sizes;
+
+    #[test]
+    fn graph_sizes_are_the_menu_and_the_largest_batch() {
+        assert_eq!(graph_sizes(40, &[]), [1, 2, 4, 8, 16, 32, 40]);
+        assert_eq!(graph_sizes(64, &[64, 16, 16, 0, 256]), [16, 64]);
+        assert_eq!(graph_sizes(100, &[16, 64]), [16, 64, 100]);
     }
 }
