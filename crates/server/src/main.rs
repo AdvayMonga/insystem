@@ -126,6 +126,13 @@ pub struct EngineArgs {
     /// Memory for the block store, which keeps KV blocks after the cache reuses them.
     #[arg(long, default_value_t = 0.0)]
     pub kv_store_gb: f64,
+    /// Disk for the block store's disk tier, which keeps the blocks its memory gives up;
+    /// needs `--kv-store-gb` and `--kv-disk-dir`.
+    #[arg(long, default_value_t = 0.0)]
+    pub kv_disk_gb: f64,
+    /// Directory of the disk tier, one per engine: entries already there are deleted at start.
+    #[arg(long)]
+    pub kv_disk_dir: Option<std::path::PathBuf>,
     /// `prefill`: keep each finished request's KV in the block store for decode engines to
     /// fetch (`GET /kv/blocks`); needs `--kv-store-gb`.
     #[arg(long, value_enum, default_value_t = Role::Both)]
@@ -191,6 +198,8 @@ pub enum DeviceKind {
 /// The engine `a` describes; with `publish_kv_events` it records prefix changes for routers.
 pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<engine_thread::ServerEngine> {
     anyhow::ensure!(a.role != Role::Prefill || a.kv_store_gb > 0.0, "--role prefill keeps KV in the block store: set --kv-store-gb");
+    anyhow::ensure!(a.kv_disk_gb <= 0.0 || (a.kv_store_gb > 0.0 && a.kv_disk_dir.is_some()), "--kv-disk-gb needs --kv-store-gb and --kv-disk-dir");
+    let kv_disk_bytes = (a.kv_disk_gb * (1u64 << 30) as f64) as usize;
     if a.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global();
         insystem_kernels::par::set_threads(a.threads);
@@ -205,6 +214,8 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
             let cfg = ExecutorConfig {
                 kv_cache_bytes: kv_cache_bytes.unwrap_or(3 << 30),
                 kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
+                kv_disk_bytes,
+                kv_disk_dir: a.kv_disk_dir.clone(),
                 block_size: a.block_size,
                 max_num_batched_tokens: a.max_num_batched_tokens,
                 max_num_seqs: a.max_num_seqs,
@@ -229,7 +240,10 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                     kv_cache_bytes,
                     gpu_memory_utilization: a.gpu_memory_utilization,
                     cuda_graphs: !a.no_cuda_graphs,
-                    kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
+                    kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
+                    kv_disk_bytes,
+                    kv_disk_dir: a.kv_disk_dir.clone(),
+                    block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
                     max_model_len,
                     profile: a.profile,
                     lora: a.lora.clone(),

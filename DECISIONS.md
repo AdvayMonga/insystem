@@ -700,7 +700,39 @@ session's context, which for agent sessions is the whole prompt again on the nex
 - Every failure (no store, the old engine gone, blocks evicted, a layout mismatch) computes the
   prompt, as before. A pod that died without draining also leaves DNS and is named; the fetch
   costs at most the 2 s connect timeout, once per moved session.
-- Needs `--kv-store-gb` large enough for the cache; a smaller store keeps the most recently
-  used blocks (saved least recent first). Without a store the engine skips the grace period. The
-  grace period is bounded by the pod's termination grace period less the longest request; the
-  chart defaults it to 30 s.
+- Needs `--kv-store-gb` (with a disk tier, D65, plus `--kv-disk-gb`) large enough for the
+  cache; a smaller store keeps the most recently used blocks (saved least recent first).
+  Without a store the engine skips the grace period. The grace period is bounded by the pod's
+  termination grace period less the longest request; the chart defaults it to 30 s.
+
+**D65. The block store has a local-disk tier behind its memory** (`--kv-disk-gb`,
+`--kv-disk-dir`). Agent sessions pause for minutes between turns, longer than host memory can
+keep every session's context; LMCache and SGLang's HiCache put local disk (or NVMe) behind host
+memory for the same reason. The tier extends D31 rather than adding a path beside it:
+- The core's index has two LRU tiers. Memory's least recently used entry moves to disk (the
+  delta's `spills`, applied after `evicts` and before `saves` so the slots are free; an entry
+  spilled in the step that saves it goes from the cache straight to disk, so a prefill engine
+  saving a prompt larger than memory keeps all of it); disk's least recently used entry is
+  dropped. A prefix hit on a disk entry is an ordinary `loads`
+  entry: the executor reads memory, else disk. A save or import to an entry on disk brings the
+  whole entry back to memory, so a window group saved before its full-attention group is kept.
+- One file per entry (block hash, group) with a checksum, written by a background thread, so
+  the step loop never waits for the disk; entries still queued are read from memory, and past
+  1 GiB queued new spills are dropped. A missing or corrupt file reads as absent: the load fails
+  and the sequence recomputes, as any failed load does. The directory's entries are deleted at
+  start: no persistence across restarts, so each engine needs its own directory.
+- Entries on disk cannot be mapped by a peer, so a store-to-store fetch (D53) stops at the first
+  of them, or past what this engine's store memory holds, and takes the rest of the prefix as
+  bytes (`POST /kv/blocks`), which reads disk. A copy first frees the memory it writes to. An
+  import is indexed and written a memory-sized chunk at a time, so a prefix longer than the
+  decode engine's memory spills to its own disk instead of being dropped. A drain (D64) saves
+  through the same index, so a cache larger than memory spills to disk too, up to the 1 GiB
+  queue: the cache is saved in one step, faster than a disk writes.
+- Events carry `medium: disk`; a spill is a `BlockRemoved` from the store and a `BlockStored` on
+  disk. `/metrics` has entries per tier, disk usage, and blocks loaded per tier (successful
+  loads). Disk write failures are not counted yet: they show only as lost hits.
+- On a GPU the store is device memory, so a spill copies to the host and a disk load
+  copies host to device; both synchronize the stream, and are unmeasured on a GPU so far.
+- Replay of 64 synthetic 12-turn sessions (16 at once, 40k-token cache, 20k-token store): hit
+  rate 0.38 without the disk tier, 0.89 with 200k tokens of disk. The simulator charges disk
+  loads as host loads, so its time to first token is optimistic.

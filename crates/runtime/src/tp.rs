@@ -87,7 +87,7 @@ impl TpExecutor {
             cache.push(s.recv().context("rank thread exited")?.with_context(|| format!("rank {r}"))?);
         }
         let first = cache.swap_remove(0);
-        anyhow::ensure!(cache.iter().all(|c| c.groups == first.groups && c.store_blocks == first.store_blocks), "ranks disagree on their KV cache");
+        anyhow::ensure!(cache.iter().all(|c| c.groups == first.groups && c.store_blocks == first.store_blocks && c.disk_blocks == first.disk_blocks), "ranks disagree on their KV cache");
         Ok(Self { spec, ranks, cache: first })
     }
 }

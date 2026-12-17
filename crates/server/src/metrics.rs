@@ -85,6 +85,8 @@ impl Metrics {
         counter("insystem_preemptions_total", "Sequences preempted for KV room.", f("preemptions"));
         counter("insystem_spec_draft_tokens_total", "Draft tokens proposed.", f("spec_proposed"));
         counter("insystem_spec_accepted_tokens_total", "Draft tokens accepted.", f("spec_accepted"));
+        let _ = writeln!(out, "# HELP insystem_kv_store_loaded_blocks_total Block store entries loaded into the KV cache, by tier.\n# TYPE insystem_kv_store_loaded_blocks_total counter");
+        let _ = writeln!(out, "insystem_kv_store_loaded_blocks_total{{medium=\"store\"}} {}\ninsystem_kv_store_loaded_blocks_total{{medium=\"disk\"}} {}", f("kv_store_loads"), f("kv_disk_loads"));
         let _ = writeln!(out, "# HELP insystem_requests_finished_total Requests finished, by reason.\n# TYPE insystem_requests_finished_total counter");
         for (reason, n) in &m.finished {
             let _ = writeln!(out, "insystem_requests_finished_total{{reason=\"{reason}\"}} {n}");
@@ -102,6 +104,9 @@ impl Metrics {
         let sum = |k: &str| stats.get(k).and_then(Value::as_array).map_or(0.0, |a| a.iter().filter_map(Value::as_f64).sum());
         let total = sum("kv_total_blocks");
         gauge("insystem_kv_cache_usage_ratio", "Share of KV cache blocks in use, over all groups.", if total > 0.0 { 1.0 - sum("kv_free_blocks") / total } else { 0.0 });
+        gauge("insystem_kv_store_blocks", "Block store entries in memory.", f("kv_store_entries"));
+        gauge("insystem_kv_disk_blocks", "Block store entries on disk.", f("kv_disk_entries"));
+        gauge("insystem_kv_disk_usage_ratio", "Share of the disk tier's entries in use.", if f("kv_disk_capacity") > 0.0 { f("kv_disk_entries") / f("kv_disk_capacity") } else { 0.0 });
         gauge("insystem_plan_version", "Plans applied since start.", stats.pointer("/plan/version").and_then(Value::as_f64).unwrap_or(0.0));
         gauge("insystem_plan_speculative_tokens", "Draft tokens per step in the current plan.", stats.pointer("/plan/num_speculative_tokens").and_then(Value::as_f64).unwrap_or(0.0));
         m.ttft.render(&mut out, "insystem_time_to_first_token_seconds", "From request arrival to its first token.");

@@ -49,6 +49,9 @@ pub struct ReplayArgs {
     /// Block store capacity in tokens (0: no store).
     #[arg(long, default_value_t = 0)]
     pub store_tokens: usize,
+    /// Capacity in tokens of the store's disk tier, behind its memory (0: none).
+    #[arg(long, default_value_t = 0)]
+    pub disk_tokens: usize,
     #[arg(long, default_value_t = 64)]
     pub max_num_seqs: usize,
     #[arg(long, default_value_t = 8192)]
@@ -266,6 +269,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         block_size,
         groups: vec![GroupSpec { kind: KvKind::Full, num_blocks: a.kv_tokens / block_size }],
         store_blocks: a.store_tokens / block_size,
+        disk_blocks: a.disk_tokens / block_size,
         fingerprint: "replay".into(),
     };
     let cfg = EngineConfig {
@@ -280,12 +284,12 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         decode_reserve_tokens: a.decode_reserve_tokens,
         save_finished: false,
     };
-    let shared = StoreIndex::handle(spec.store_blocks);
+    let shared = StoreIndex::handle(spec.store_blocks, spec.disk_blocks);
     let mut engines = Vec::with_capacity(a.engines);
     for _ in 0..a.engines.max(1) {
         let exec = SimExecutor { rows: Rows::new(block_size, 1), spec: spec.clone(), cost: a.cost.clone(), clock: 0.0, busy: 0.0, results: VecDeque::new() };
         let store = match a.store_scope {
-            StoreScope::Engine => StoreIndex::handle(spec.store_blocks),
+            StoreScope::Engine => StoreIndex::handle(spec.store_blocks, spec.disk_blocks),
             StoreScope::Shared => shared.clone(),
         };
         engines.push(Engine::with_store(cfg.clone(), exec, store)?);
@@ -441,11 +445,14 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             "concurrency": a.concurrency,
             "kv_tokens": a.kv_tokens,
             "store_tokens": a.store_tokens,
+            "disk_tokens": a.disk_tokens,
             "max_gap_s": a.max_gap,
             "decode_reserve_tokens": a.decode_reserve_tokens,
             "prompt_tokens": prompt_tokens,
             "cached_prompt_tokens": cached_tokens,
             "hit_rate": cached_tokens as f64 / prompt_tokens.max(1) as f64,
+            "store_loaded_blocks": engines.iter().map(|e| e.sched.store_loads).sum::<u64>(),
+            "disk_loaded_blocks": engines.iter().map(|e| e.sched.disk_loads).sum::<u64>(),
             "prefill_tokens_computed": engines.iter().map(|e| e.stats.prefill_tokens).sum::<u64>(),
             "output_tokens": output_tokens,
             "preemptions": engines.iter().map(|e| e.sched.num_preemptions).sum::<u64>(),
