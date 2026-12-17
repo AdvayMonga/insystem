@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use insystem_core::engine::{STEP_BOUNDS, WAIT_BOUNDS};
+use insystem_core::kvstats::DISTANCE_BOUNDS;
 use insystem_kvkey::BlockHash;
 
 use serde_json::{json, Value};
@@ -130,7 +132,17 @@ impl Metrics {
         }
         let _ = writeln!(out, "# HELP insystem_kv_store_evicted_blocks_total Block store entries dropped for room, by tier.\n# TYPE insystem_kv_store_evicted_blocks_total counter");
         let _ = writeln!(out, "insystem_kv_store_evicted_blocks_total{{medium=\"store\"}} {}\ninsystem_kv_store_evicted_blocks_total{{medium=\"disk\"}} {}", kv("store_evicted"), kv("disk_evicted"));
-        reuse_distance(&mut out, stats);
+        engine_hist(&mut out, stats, "/kv_stats/reuse_distance", DISTANCE_BOUNDS, "insystem_kv_reuse_distance_evictions", "Blocks the KV cache gave up between giving a block up and a request asking for it again.", "");
+        let _ = writeln!(out, "# HELP insystem_admission_stalls_total Scheduling passes that left requests waiting, by what stopped admission.\n# TYPE insystem_admission_stalls_total counter");
+        for reason in ["kv", "budget", "seqs", "preempted"] {
+            let n = stats.pointer(&format!("/admission_stalls/{reason}")).and_then(Value::as_f64).unwrap_or(0.0);
+            let _ = writeln!(out, "insystem_admission_stalls_total{{reason=\"{reason}\"}} {n}");
+        }
+        engine_hist(&mut out, stats, "/queue_wait", WAIT_BOUNDS, "insystem_queue_wait_seconds", "From request arrival to its admission.", "");
+        let _ = writeln!(out, "# HELP insystem_step_tokens Tokens computed per engine step, by phase (decode: one token per sequence; mixed: any prompt tokens).\n# TYPE insystem_step_tokens histogram");
+        for phase in ["decode", "mixed"] {
+            engine_hist(&mut out, stats, &format!("/step_tokens/{phase}"), STEP_BOUNDS, "insystem_step_tokens", "", &format!("phase=\"{phase}\""));
+        }
         let _ = writeln!(out, "# HELP insystem_requests_finished_total Requests finished, by reason.\n# TYPE insystem_requests_finished_total counter");
         for (reason, n) in &m.finished {
             let _ = writeln!(out, "insystem_requests_finished_total{{reason=\"{reason}\"}} {n}");
@@ -179,20 +191,24 @@ impl Metrics {
     }
 }
 
-/// `insystem_kv_reuse_distance_evictions`: for each block a request asked for after the cache
-/// gave it up, how many blocks the cache gave up in between.
-fn reuse_distance(out: &mut String, stats: &Value) {
-    let name = "insystem_kv_reuse_distance_evictions";
-    let _ = writeln!(out, "# HELP {name} Blocks the KV cache gave up between giving a block up and a request asking for it again.\n# TYPE {name} histogram");
-    let counts: Vec<u64> = stats.pointer("/kv_stats/reuse_distance").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+/// The lines of a histogram the engine keeps at `pointer` in `stats`, under `labels`; with
+/// `help`, its HELP and TYPE lines too.
+fn engine_hist(out: &mut String, stats: &Value, pointer: &str, bounds: &[f64], name: &str, help: &str, labels: &str) {
+    if !help.is_empty() {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+    }
+    let h = stats.pointer(pointer);
+    let counts: Vec<u64> = h.and_then(|h| h.get("counts")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    let sep = if labels.is_empty() { "" } else { "," };
     let mut acc = 0;
-    for (b, n) in counts.iter().enumerate().take(counts.len().saturating_sub(1)) {
-        acc += n;
-        let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {acc}", 1u64 << b);
+    for (i, b) in bounds.iter().enumerate() {
+        acc += counts.get(i).copied().unwrap_or(0);
+        let _ = writeln!(out, "{name}_bucket{{{labels}{sep}le=\"{b}\"}} {acc}");
     }
     let total: u64 = counts.iter().sum();
-    let sum = stats.pointer("/kv_stats/reuse_distance_sum").and_then(Value::as_u64).unwrap_or(0);
-    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {total}\n{name}_sum {sum}\n{name}_count {total}");
+    let sum = h.and_then(|h| h.get("sum")).and_then(Value::as_f64).unwrap_or(0.0);
+    let braces = if labels.is_empty() { String::new() } else { format!("{{{labels}}}") };
+    let _ = writeln!(out, "{name}_bucket{{{labels}{sep}le=\"+Inf\"}} {total}\n{name}_sum{braces} {sum}\n{name}_count{braces} {total}");
 }
 
 /// insystem metrics and the vLLM names that report the same thing (old and new where vLLM
@@ -414,9 +430,33 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_stats_render_stalls_wait_and_step_tokens() {
+        let stats = json!({
+            "admission_stalls": {"kv": 3, "budget": 1, "seqs": 0, "preempted": 2},
+            "queue_wait": {"counts": [0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], "sum": 100.005},
+            "step_tokens": {"decode": {"counts": [0, 0, 0, 4], "sum": 32.0}, "mixed": {"counts": [], "sum": 0.0}},
+        });
+        let text = Metrics::default().render(&stats, None);
+        for want in [
+            "insystem_admission_stalls_total{reason=\"kv\"} 3",
+            "insystem_admission_stalls_total{reason=\"preempted\"} 2",
+            "insystem_queue_wait_seconds_bucket{le=\"0.0025\"} 2",
+            "insystem_queue_wait_seconds_bucket{le=\"80\"} 2",
+            "insystem_queue_wait_seconds_bucket{le=\"+Inf\"} 3",
+            "insystem_queue_wait_seconds_count 3",
+            "insystem_step_tokens_bucket{phase=\"decode\",le=\"8\"} 4",
+            "insystem_step_tokens_count{phase=\"decode\"} 4",
+            "insystem_step_tokens_count{phase=\"mixed\"} 0",
+        ] {
+            assert!(text.lines().any(|l| l == want), "{want} not in:\n{text}");
+        }
+        assert_eq!(text.matches("# TYPE insystem_step_tokens histogram").count(), 1);
+    }
+
+    #[test]
     fn kv_stats_render_by_tier_group_and_distance() {
         let stats = json!({
-            "kv_stats": {"lookup_device": 5, "lookup_miss": 2, "recomputed_tokens": 8, "disk_evicted": 1, "reuse_distance": [2, 1, 0, 3], "reuse_distance_sum": 15},
+            "kv_stats": {"lookup_device": 5, "lookup_miss": 2, "recomputed_tokens": 8, "disk_evicted": 1, "reuse_distance": {"counts": [2, 1, 0, 3], "sum": 15.0}},
             "kv_evicted_blocks": [4, 6], "kv_total_blocks": [10, 10], "kv_free_blocks": [5, 10],
         });
         let text = Metrics::default().render(&stats, None);

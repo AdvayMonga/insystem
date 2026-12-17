@@ -80,6 +80,19 @@ struct Seq {
     constraint: Option<Constraint>,
 }
 
+/// What stopped admission with requests still waiting, counted per scheduling pass.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct Stalls {
+    /// Their uncached prompt and reserve did not fit the KV cache.
+    pub kv: u64,
+    /// The step's token budget was spent.
+    pub budget: u64,
+    /// `max_num_seqs` were running.
+    pub seqs: u64,
+    /// A running sequence was preempted this pass.
+    pub preempted: u64,
+}
+
 impl Seq {
     /// Fewest output tokens once in-flight steps return.
     fn min_generated(&self) -> usize {
@@ -142,6 +155,10 @@ pub struct Scheduler {
     pub store_loads: u64,
     pub disk_loads: u64,
     pub kv_stats: KvStats,
+    /// Requests admitted (or readmitted) since the engine last took them.
+    pub admitted: Vec<RequestId>,
+    /// Scheduling passes that left requests waiting, by what stopped admission.
+    pub stalls: Stalls,
     /// Blocks any group gave up, about twice as many as every tier holds.
     ghost: Ghost,
     /// The workload seen since the profile was last taken.
@@ -176,6 +193,8 @@ impl Scheduler {
             store_loads: 0,
             disk_loads: 0,
             kv_stats: KvStats::default(),
+            admitted: Vec::new(),
+            stalls: Stalls::default(),
             ghost: Ghost::new(2 * held),
             profile: crate::profile::WorkloadProfile::new(),
         }
@@ -569,9 +588,11 @@ impl Scheduler {
         // its whole uncached prompt and its own reserve fit beside that.
         let mut promised: usize = self.running.iter().chain(&self.loading).map(|s| self.promised(s)).sum();
         let mut loading = Vec::new();
+        let mut no_room = false;
         while !preempted && budget > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
             let free: usize = self.kv.num_free().iter().sum();
             if self.blocked.is_some_and(|(id, f)| id == self.waiting[0].id && free <= f) {
+                no_room = true;
                 break;
             }
             let s = self.waiting.front_mut().unwrap();
@@ -593,6 +614,7 @@ impl Scheduler {
             if !alone && !self.kv.can_allocate(promised + footprint) {
                 self.kv.release(&hit.tables);
                 self.blocked = Some((s.id, free));
+                no_room = true;
                 break;
             }
             promised += footprint;
@@ -601,6 +623,7 @@ impl Scheduler {
                 let mut s = self.waiting.pop_front().unwrap();
                 // Counted once the load succeeds; a failed one is admitted, and counted, again.
                 s.lookup = Some(self.tally_lookup(&s.prefix_hashes, hashes.len(), &hit.loads));
+                self.admitted.push(s.id);
                 let mut store = self.store.lock().expect("store index lock");
                 s.loads_by_tier = (0, 0);
                 for c in &hit.loads {
@@ -627,11 +650,13 @@ impl Scheduler {
             if !self.kv.can_allocate(need) {
                 self.kv.release(&hit);
                 self.blocked = Some((s.id, free));
+                no_room = true;
                 break;
             }
             let mut s = self.waiting.pop_front().unwrap();
             let t = self.tally_lookup(&s.prefix_hashes, hashes.len(), &[]);
             self.count_lookup(t);
+            self.admitted.push(s.id);
             if !s.reported_cached {
                 s.num_cached_tokens = cached;
             }
@@ -655,6 +680,16 @@ impl Scheduler {
             budget -= n;
         }
 
+        // Counted for passes that submit compute, so passes that find nothing to run do not.
+        if !self.waiting.is_empty() && (!steps.is_empty() || !self.loads.is_empty()) {
+            let st = &mut self.stalls;
+            match () {
+                _ if no_room => st.kv += 1,
+                _ if preempted => st.preempted += 1,
+                _ if budget == 0 => st.budget += 1,
+                _ => st.seqs += 1,
+            }
+        }
         self.save_evicted();
         let step = self.next_step;
         // Store traffic alone is a step too: a finished sequence's saves must reach the store
@@ -1066,8 +1101,46 @@ mod tests {
             let (stored, missed) = if store > 0 { (3, 12) } else { (0, 15) };
             assert_eq!((k.lookup_device, k.lookup_store, k.lookup_miss, k.lookup_disk), (1, stored, missed, 0), "store {store}");
             assert_eq!(k.recomputed_tokens, if store > 0 { 0 } else { 12 }, "store {store}");
-            assert_eq!((&k.reuse_distance[..2], k.reuse_distance_sum), (&[2, 1][..], 3), "store {store}");
+            assert_eq!((&k.reuse_distance.counts[..2], k.reuse_distance.sum), (&[2, 1][..], 3.0), "store {store}");
         }
+    }
+
+    /// Each pass that leaves a request waiting counts what stopped it: the sequence cap, the
+    /// KV cache, or the token budget.
+    #[test]
+    fn stalls_count_what_stopped_admission() {
+        let two = |mut s: Scheduler| {
+            s.add(req(1, 20, 1)).unwrap();
+            s.add(req(2, 20, 1)).unwrap();
+            s.schedule();
+            assert_eq!(s.admitted, vec![1]);
+            s.stalls
+        };
+        let mut capped = sched(64, 64, 0);
+        capped.cfg.max_num_seqs = 1;
+        let st = two(capped);
+        assert_eq!((st.seqs, st.kv, st.budget, st.preempted), (1, 0, 0, 0));
+        let st = two(sched(8, 64, 0));
+        assert_eq!((st.seqs, st.kv, st.budget, st.preempted), (0, 1, 0, 0));
+        let st = two(sched(64, 8, 0));
+        assert_eq!((st.seqs, st.kv, st.budget, st.preempted), (0, 0, 1, 0));
+        // Two running sequences outgrow 6 blocks: the newer is preempted while a third waits.
+        let mut s = sched(6, 64, 0);
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        for id in 1..=2 {
+            s.add(req(id, 8, 12)).unwrap();
+        }
+        let d = s.schedule();
+        x.submit(&d);
+        s.update(&x.wait()).unwrap();
+        s.add(req(3, 8, 1)).unwrap();
+        let before = s.stalls.preempted;
+        while s.num_preemptions == 0 {
+            let d = s.schedule();
+            x.submit(&d);
+            s.update(&x.wait()).unwrap();
+        }
+        assert!(s.stalls.preempted > before);
     }
 
     /// Pipelining and speculation change how work is batched, never the tokens.
