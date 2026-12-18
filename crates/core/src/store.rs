@@ -63,6 +63,10 @@ impl StoreIndex {
         Self { capacity, entries: HashMap::new(), lru: VecDeque::new(), tick: 0, last_use: HashMap::new() }
     }
 
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.capacity > 0
     }

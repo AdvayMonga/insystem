@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use anthropic::types::beta::messages::{BetaFallbacksParam, BetaMessageParam, BetaStopReason, BetaThinkingConfigAdaptive, MessageCreateParams};
 use clap::Args;
-use insystem_core::{Policy, Setup};
+use insystem_core::{Policy, Setup, REQUEST_FACTS, STEP_FACTS};
 use serde_json::{json, Value};
 
 use crate::gate::Gate;
@@ -73,28 +73,37 @@ struct Attempt {
     detail: Value,
 }
 
-const INTERFACE: &str = r#"An inference engine asks its setup, once per step, what the step should do.
+/// What an agent is told of setups: their form, the decision points and every fact a script is given.
+fn interface() -> String {
+    let list = |facts: &[(&str, &str)]| facts.iter().map(|(name, text)| format!("- {name}: {}\n", text.trim())).collect::<String>();
+    format!(
+        r#"An inference engine asks its setup what to do at four decision points.
 
-A setup is JSON: {"name": string, "values": {"admit_every": whole number >= 1, "prompt_tokens": whole number or null, "drafts": whole number, "step_tokens": whole number or null}, "script": string or null}.
+A setup is JSON: {{"name": string, "values": {{"admit_every": whole number >= 1, "prompt_tokens": whole number or null, "drafts": whole number, "step_tokens": whole number or null, "reserve_tokens": whole number or null}}, "script": string or null}}.
 - values.admit_every: while sequences run, waiting requests are admitted on every this-many-th step.
 - values.prompt_tokens: most prompt tokens one step computes; null for all the step holds.
 - values.drafts: most draft tokens per greedy decode row (n-gram drafts checked by the model in the same step).
 - values.step_tokens: most tokens one step holds, decode rows, their drafts and prompt tokens together; null for max_step_tokens.
-- script: source of a Rhai function `fn step(f)` called once per step. It returns a map with any of `admit` (most waiting requests admitted this step), `prompt_tokens` (most prompt tokens the step computes; decode rows do not count against it), `drafts`, `step_tokens`. A key it leaves out is answered by the values.
+- values.reserve_tokens: output tokens each admitted request is promised KV cache room for; a waiting request is admitted beside running ones only while its whole uncached prompt and this reserve fit next to what they were promised. null for the engine's own.
+- script: Rhai source defining any of these functions. A function it leaves out is answered as described.
+  - `fn step(f)`, called once per step: returns a map with any of `admit` (most waiting requests admitted this step), `prompt_tokens` (most prompt tokens the step computes; decode rows do not count against it), `drafts`, `step_tokens`, `reserve_tokens`. A key it leaves out is answered by the values.
+  - `fn rank(f, r)`, called when request `r` arrives, and for every waiting request when a setup is loaded: returns a whole number. Waiting requests are admitted lowest first, in arrival order among equals. Left out: arrival order.
+  - `fn victim(f, r)`, called for each running request `r` that has no work in the step being planned, when the KV cache has no room for a running request to grow: returns a whole number. The highest is sent back to wait (the later admitted among equals); it loses its place in the cache except for full blocks, which stay cached while free, and is recomputed when admitted again. Left out: the last admitted.
+  - `fn keep(f, r)`, called when request `r` finishes: returns a map with any of `keep_tokens` and `save`. The request's blocks stay in the KV cache as a cached prefix until their room is taken. Blocks beyond the first `keep_tokens` tokens are taken before any other free block, those within it after every uncached free block, oldest freed first. `save` above 0 copies the request's full blocks to the block store now, when the engine has one. Left out: all of it is kept and nothing saved.
 
-Fields of `f`, all whole numbers:
-- decode_rows: sequences that have a token to decode this step.
-- prompts_under_way, prompt_tokens_left: running sequences still computing their prompt, and the prompt tokens they have left.
-- waiting, waiting_tokens: requests not admitted yet, and their prompt tokens.
-- waited_steps: steps the first waiting request has waited.
-- steps_since_admission: steps since one admitted a request.
-- running, max_seqs: sequences running, and the most the engine runs.
-- max_step_tokens: most tokens the engine takes in one step.
-- free_kv_permille: share of the KV cache's blocks that are free, in thousandths.
-
-The script language: whole numbers only (no floating point), no state between calls, no files or clock, at most 20,000 operations per call. A script that does not compile, has no `step(f)`, or fails on an idle engine's facts is refused. After 8 failed calls in a row the values answer alone.
-The engine overrides any answer in these cases: with nothing running, or once the first waiting request has waited 256 steps, at least one request is admitted and its prompt gets tokens; prompts under way get at least a sixteenth of max_step_tokens; drafts are at most 8; a step holds at most max_step_tokens and at least its decode rows and a sixteenth of max_step_tokens. Draft tokens count against a step's tokens. A setup changes when requests are admitted and what a step holds, never what a request is answered.
-The simulator replays the traffic through the engine's real scheduler with the measured step times below. A step's decode tokens are its decode rows and their drafts. Drafts are drawn from draft_shapes, measured on the traffic: entry [l * 9 + r] counts drafts of l tokens (of 8 asked for) whose first r were right; when it is empty the simulator gives rows no drafts."#;
+Fields of `f`, all whole numbers, as of the last step planned:
+{}
+Fields of `r`, all whole numbers:
+{}
+The script language: whole numbers only (no floating point), no state between calls, no files or clock, at most 20,000 operations per call. A script that does not compile, defines none of the four functions, or fails on an idle engine's facts is refused. After {} failed calls in a row the values answer alone.
+The engine overrides any answer in these cases: with nothing running, or once the first waiting request has been first for {waited} steps, at least one request is admitted and its prompt gets tokens; a waiting request that {waited} later arrivals were admitted ahead of goes to the front; a request sent back to wait goes to the front; prompts under way get at least a sixteenth of max_step_tokens; drafts are at most 8; a step holds at most max_step_tokens and at least its decode rows and a sixteenth of max_step_tokens; a request already given work in the step being planned is not sent back to wait in it. Draft tokens count against a step's tokens. A setup changes when requests are served and what the cache holds, never what a request is answered.
+The simulator replays the traffic through the engine's real scheduler and KV cache with the measured step times below. A step's decode tokens are its decode rows and their drafts. Drafts are drawn from draft_shapes, measured on the traffic: entry [l * 9 + r] counts drafts of l tokens (of 8 asked for) whose first r were right; when it is empty the simulator gives rows no drafts."#,
+        list(STEP_FACTS),
+        list(REQUEST_FACTS),
+        8,
+        waited = insystem_core::setup::MAX_WAITED_STEPS,
+    )
+}
 
 fn brief(target: &Target, meta: &Meta, traffic: &Value, tried: &[Attempt], agent: usize, agents: usize) -> String {
     let rows: Vec<Value> = tried.iter().map(|a| json!({"setup": a.setup, "simulated": a.detail})).collect();
@@ -120,7 +129,7 @@ fn parse(text: &str) -> anyhow::Result<Setup> {
 }
 
 async fn propose(client: &anthropic::Client, model: &str, prompt: String) -> anyhow::Result<Setup> {
-    let mut params = MessageCreateParams::new(model, [BetaMessageParam::user(prompt)], 16000).system(INTERFACE).thinking(BetaThinkingConfigAdaptive::new());
+    let mut params = MessageCreateParams::new(model, [BetaMessageParam::user(prompt)], 16000).system(interface()).thinking(BetaThinkingConfigAdaptive::new());
     if ["claude-opus-5", "claude-fable-5", "claude-sonnet-5-5"].iter().any(|p| model.starts_with(p)) {
         params = params.add_beta("server-side-fallback-2026-07-01").fallbacks(BetaFallbacksParam::Default);
     }
@@ -141,7 +150,12 @@ fn simulate(sessions: &[Session], block: usize, meta: &Meta, concurrency: usize,
             let score = target.score(&r.measured());
             let mut ttft = r.ttft.clone();
             ttft.sort_by(f64::total_cmp);
-            let detail = json!({"score": score, "first_token_ms_p50": ttft[ttft.len() / 2] * 1e3, "seconds": r.seconds, "busy_seconds": r.busy.iter().sum::<f64>(), "steps": r.steps, "prompt_tokens_computed": r.prefill_tokens, "preemptions": r.preemptions, "script_errors": r.script_errors});
+            let mid = |v: &[f64]| {
+                let mut v = v.to_vec();
+                v.sort_by(f64::total_cmp);
+                v.get(v.len() / 2).map(|s| s * 1e3)
+            };
+            let detail = json!({"score": score, "first_token_ms_p50": ttft[ttft.len() / 2] * 1e3, "token_gap_ms_p50": mid(&r.gaps), "request_ms_p50": mid(&r.e2e), "seconds": r.seconds, "busy_seconds": r.busy.iter().sum::<f64>(), "steps": r.steps, "prompt_tokens": r.prompt_tokens, "prompt_tokens_cached": r.cached_tokens, "prompt_tokens_computed": r.prefill_tokens, "preemptions": r.preemptions, "script_errors": r.script_errors, "last_script_error": r.last_script_error});
             (Some(score), detail)
         }
         Ok(_) => (None, json!({"failed": "no request finished"})),
@@ -292,5 +306,16 @@ mod tests {
         let s = parse("Gather.\n```json\n{\"name\": \"g\", \"values\": {\"admit_every\": 4}, \"script\": null}\n```\n").unwrap();
         assert_eq!((s.name.as_str(), s.values.admit_every), ("g", 4));
         assert!(parse("{\"name\": \"x\", \"knob\": 1}").is_err());
+    }
+
+    #[test]
+    fn the_interface_names_every_fact_and_function() {
+        let text = interface();
+        for (name, _) in STEP_FACTS.iter().chain(REQUEST_FACTS) {
+            assert!(text.contains(&format!("- {name}: ")), "{name}");
+        }
+        for f in ["fn step(f)", "fn rank(f, r)", "fn victim(f, r)", "fn keep(f, r)", "reserve_tokens"] {
+            assert!(text.contains(f), "{f}");
+        }
     }
 }

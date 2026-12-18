@@ -133,6 +133,11 @@ pub trait Executor {
     fn step_seconds(&self) -> Option<f64> {
         None
     }
+
+    /// Seconds on the executor's clock, when it models time instead of spending it.
+    fn now(&self) -> Option<f64> {
+        None
+    }
 }
 
 impl<E: Executor + ?Sized> Executor for Box<E> {
@@ -148,6 +153,9 @@ impl<E: Executor + ?Sized> Executor for Box<E> {
         (**self).wait()
     }
 
+    fn now(&self) -> Option<f64> {
+        (**self).now()
+    }
     fn step_seconds(&self) -> Option<f64> {
         (**self).step_seconds()
     }

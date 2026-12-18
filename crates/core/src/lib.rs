@@ -24,7 +24,7 @@ pub use engine::{Engine, EngineConfig, EngineStats, ExportedBlock};
 pub use kvcache::{GroupSpec, KvCache, KvKind, Tables, NULL_BLOCK};
 pub use optimes::{ab_summary, AbStep, OpTimes};
 pub use profile::WorkloadProfile;
-pub use setup::{Policy, Setup, StepChoice, StepFacts, Values};
+pub use setup::{Keep, Policy, RequestFacts, Setup, StepChoice, StepFacts, Values, REQUEST_FACTS, STEP_FACTS};
 pub use plan::{BatchPlan, Fill, Sampled, SamplerSpec, SeqSlice};
 pub use request::{Constraint, FinishReason, Grammar, Request, RequestId, RequestOutput, SamplingParams};
 pub use blockstore::{BlockStore, Located, SharedStore, SlotPool, StoreKind};

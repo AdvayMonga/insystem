@@ -292,7 +292,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
     if let Some(f) = &a.setup {
         let setup: insystem_core::Setup = serde_json::from_str(&std::fs::read_to_string(f)?)?;
         log::info("setup", serde_json::json!({"setup": setup}));
-        engine.sched.policy = insystem_core::Policy::new(setup).map_err(anyhow::Error::msg)?;
+        engine.sched.set_policy(insystem_core::Policy::new(setup).map_err(anyhow::Error::msg)?);
     }
     engine.step_log = step_log.map(|f| Box::new(std::io::LineWriter::new(f)) as _);
     Ok(engine)

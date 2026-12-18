@@ -252,6 +252,9 @@ impl Executor for SimExecutor {
         Ok(result)
     }
 
+    fn now(&self) -> Option<f64> {
+        Some(self.clock)
+    }
     fn step_seconds(&self) -> Option<f64> {
         Some(self.last)
     }
@@ -457,8 +460,9 @@ pub struct SimReport {
     /// Output tokens in each simulated second, and each first token's time and wait.
     pub per_second: Vec<u64>,
     pub ttft_at: Vec<(f64, f64)>,
-    /// Calls the setup's script failed.
+    /// Calls the setup's script failed, and the last failure.
     pub script_errors: u64,
+    pub last_script_error: Option<String>,
 }
 
 impl SimReport {
@@ -577,9 +581,9 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
             StoreScope::Shared => shared.clone(),
         };
         let mut engine = Engine::with_store(cfg.clone(), exec, store)?;
-        engine.sched.policy = Policy::new(setup.clone()).map_err(anyhow::Error::msg)?;
+        engine.sched.set_policy(Policy::new(setup.clone()).map_err(anyhow::Error::msg)?);
         if a.cost.draft_shapes.iter().all(|&n| n == 0) {
-            engine.sched.policy.max_drafts = 0;
+            engine.sched.policy_mut().max_drafts = 0;
         }
         engines.push(engine);
     }
@@ -769,7 +773,8 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
         e2e,
         per_second,
         ttft_at,
-        script_errors: engines.iter().map(|e| e.sched.policy.errors).sum(),
+        script_errors: engines.iter().map(|e| e.sched.policy().errors).sum(),
+        last_script_error: engines.iter().find_map(|e| e.sched.policy().last_error.clone()),
     })
 }
 

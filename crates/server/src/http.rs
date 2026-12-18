@@ -174,7 +174,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let mut engine = engine;
     if let Some(setup) = library.as_ref().filter(|_| args.setup.is_none()).and_then(saved) {
         log::info("setup", json!({"setup": setup}));
-        engine.sched.policy = Policy::new(setup).map_err(anyhow::Error::msg)?;
+        engine.sched.set_policy(Policy::new(setup).map_err(anyhow::Error::msg)?);
     }
     let adapt = library.as_ref().filter(|_| opts.adapt_every_s > 0).map(|library| crate::adapt::AdaptConfig {
         every: std::time::Duration::from_secs(opts.adapt_every_s),

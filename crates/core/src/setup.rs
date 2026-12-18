@@ -1,39 +1,147 @@
 //! A setup: what an engine chooses at each of its decision points, as plain values or as a
-//! script that answers from the facts of the step.
+//! script that answers from the facts of the engine.
 //!
-//! The scheduler asks its policy once per step. A script is the function `step(f)`, where `f`
-//! holds the fields of [`StepFacts`]; it returns a map with any of `admit`, `prompt_tokens`,
-//! `step_tokens` and `drafts`, and what it leaves out comes from the setup's values. Scripts run in a box: no
-//! files, no clock, no state between calls, and a bound on the work of one call. The scheduler
-//! holds every answer to what the engine can do, so a policy changes how fast requests are
-//! served and never what they are answered.
+//! The scheduler asks its policy at four points. A script answers any of them with a function:
+//! - `step(f)`, once per step: a map with any of `admit`, `prompt_tokens`, `step_tokens`,
+//!   `drafts` and `reserve_tokens`; what it leaves out comes from the setup's values.
+//! - `rank(f, r)`, when a request arrives: a whole number; waiting requests are admitted lowest
+//!   first, in arrival order among equals.
+//! - `victim(f, r)`, for each running request when the cache has no room: a whole number; the
+//!   highest is sent back to wait.
+//! - `keep(f, r)`, when a request finishes: a map with any of `keep_tokens` (how much of its
+//!   cached prefix outlives uncached blocks' reuse) and `save` (copy it to the block store now).
+//!
+//! `f` holds the fields of [`StepFacts`] as of the last step planned and `r` those of
+//! [`RequestFacts`]. Scripts run in a box: no files, no clock, no state between calls, and a
+//! bound on the work of one call. The scheduler holds every answer to what the engine can do,
+//! so a policy changes how fast requests are served and never what they are answered.
 
 use rhai::{Dynamic, Engine, Map, Scope, AST};
 use serde::{Deserialize, Serialize};
 
 use crate::profile::MAX_DRAFTS;
 
-/// What the scheduler knows as it plans a step.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-pub struct StepFacts {
-    /// Sequences that have a token to decode this step.
-    pub decode_rows: usize,
-    /// Running sequences still computing their prompt, and the prompt tokens they have left.
-    pub prompts_under_way: usize,
-    pub prompt_tokens_left: usize,
-    /// Requests not admitted yet, their prompt tokens, and the steps the first has waited.
-    pub waiting: usize,
-    pub waiting_tokens: usize,
-    pub waited_steps: usize,
-    /// Steps since one admitted a request.
-    pub steps_since_admission: usize,
-    /// Sequences running, and the most the engine runs.
-    pub running: usize,
-    pub max_seqs: usize,
-    /// Most tokens the engine takes in one step.
-    pub max_step_tokens: usize,
-    /// Share of the KV cache's blocks that are free, in thousandths.
-    pub free_kv_permille: usize,
+/// Declares a facts struct of whole numbers with each field's description, the text a script's
+/// author reads.
+macro_rules! facts {
+    ($(#[$meta:meta])* $name:ident, $table:ident { $($(#[doc = $doc:literal])+ $field:ident,)+ }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+        pub struct $name {
+            $($(#[doc = $doc])+ pub $field: usize,)+
+        }
+
+        /// Each field's name and description.
+        pub const $table: &[(&str, &str)] = &[$((stringify!($field), concat!($($doc),+)),)+];
+
+        impl $name {
+            fn map(&self) -> Map {
+                let mut m = Map::new();
+                $(m.insert(stringify!($field).into(), Dynamic::from(self.$field as i64));)+
+                m
+            }
+        }
+    };
+}
+
+facts! {
+    /// What the scheduler knows as it plans a step.
+    StepFacts, STEP_FACTS {
+        /// Sequences that have a token to decode this step.
+        decode_rows,
+        /// Running sequences still computing their prompt.
+        prompts_under_way,
+        /// Prompt tokens those sequences have left to compute.
+        prompt_tokens_left,
+        /// Requests not admitted yet.
+        waiting,
+        /// Prompt tokens of the waiting requests.
+        waiting_tokens,
+        /// Prompt tokens of the waiting requests that were in the cache when each arrived.
+        waiting_cached_tokens,
+        /// Prompt tokens of the shortest and of the longest waiting request.
+        waiting_shortest,
+        /// (see waiting_shortest)
+        waiting_longest,
+        /// Steps the first waiting request has waited.
+        waited_steps,
+        /// Milliseconds the request waiting longest has waited.
+        oldest_wait_ms,
+        /// Steps since one admitted a request.
+        steps_since_admission,
+        /// Sequences running.
+        running,
+        /// Tokens the running sequences hold in the cache.
+        running_tokens,
+        /// Output tokens the running sequences may still produce.
+        output_tokens_left,
+        /// Most sequences the engine runs.
+        max_seqs,
+        /// Most tokens the engine takes in one step.
+        max_step_tokens,
+        /// Most tokens a sequence may hold.
+        max_model_len,
+        /// Steps submitted whose results have not returned.
+        inflight_steps,
+        /// Steps planned so far.
+        step,
+        /// Milliseconds since the engine started.
+        time_ms,
+        /// Microseconds the last finished step took.
+        last_step_us,
+        /// Output tokens per second over recent steps.
+        tokens_per_s,
+        /// Requests that arrived, and that finished, since the previous step.
+        arrived,
+        /// (see arrived)
+        finished,
+        /// Requests arriving per minute over recent steps.
+        arrivals_per_min,
+        /// Tokens in one KV cache block, and the blocks the cache has.
+        block_size,
+        /// (see block_size)
+        kv_blocks,
+        /// Share of the cache's blocks that are free (cached prefixes included), in thousandths.
+        free_kv_permille,
+        /// Share of the cache's blocks holding a cached prefix, in use or free, in thousandths.
+        cached_kv_permille,
+        /// Share of recent requests' prompt tokens found in the cache, in thousandths.
+        cache_hit_permille,
+        /// Share of the block store in use, in thousandths; 0 with no store.
+        store_used_permille,
+        /// Share of recent draft tokens that were right, in thousandths.
+        draft_accept_permille,
+        /// Times a running sequence was sent back to wait for lack of cache room, so far.
+        preemptions,
+        /// Output tokens each admitted request is promised cache room for.
+        reserve_tokens,
+    }
+}
+
+facts! {
+    /// What the scheduler knows of one request.
+    RequestFacts, REQUEST_FACTS {
+        /// Its prompt tokens.
+        prompt_tokens,
+        /// Prompt tokens found in the cache: when it arrived while it waits, when it was admitted once it runs.
+        cached_tokens,
+        /// Most output tokens it asked for.
+        max_tokens,
+        /// Output tokens it has so far.
+        output_tokens,
+        /// Tokens it holds in the cache.
+        kv_tokens,
+        /// Steps and milliseconds since it arrived.
+        age_steps,
+        /// (see age_steps)
+        age_ms,
+        /// Times it was sent back to wait.
+        preemptions,
+        /// 1 when sampled greedily with no grammar (it may take drafts), else 0.
+        greedy,
+        /// 1 when a grammar constrains its output, else 0.
+        constrained,
+    }
 }
 
 /// A policy's answer for one step.
@@ -47,6 +155,17 @@ pub struct StepChoice {
     pub drafts: usize,
     /// Most tokens the step holds: decode rows, their drafts and prompt tokens together.
     pub step_tokens: usize,
+    /// Output tokens an admitted request is promised cache room for; none for the engine's own.
+    pub reserve_tokens: Option<usize>,
+}
+
+/// A policy's answer for a finished request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Keep {
+    /// Its cached blocks up to this many tokens are reused last; the rest, first.
+    pub tokens: usize,
+    /// Its blocks are copied to the block store now.
+    pub save: bool,
 }
 
 /// The values a setup answers with where it has no script, or its script says nothing.
@@ -65,6 +184,9 @@ pub struct Values {
     /// Most tokens one step holds; none for the most the engine takes.
     #[serde(default)]
     pub step_tokens: Option<usize>,
+    /// Output tokens an admitted request is promised cache room for; none for the engine's own.
+    #[serde(default)]
+    pub reserve_tokens: Option<usize>,
 }
 
 fn one() -> usize {
@@ -73,14 +195,20 @@ fn one() -> usize {
 
 impl Default for Values {
     fn default() -> Self {
-        Self { admit_every: 1, prompt_tokens: None, drafts: 0, step_tokens: None }
+        Self { admit_every: 1, prompt_tokens: None, drafts: 0, step_tokens: None, reserve_tokens: None }
     }
 }
 
 impl Values {
     fn choose(&self, f: &StepFacts) -> StepChoice {
         let due = f.running == 0 || f.steps_since_admission + 1 >= self.admit_every;
-        StepChoice { admit: if due { usize::MAX } else { 0 }, prompt_tokens: self.prompt_tokens.unwrap_or(usize::MAX), drafts: self.drafts, step_tokens: self.step_tokens.unwrap_or(usize::MAX) }
+        StepChoice {
+            admit: if due { usize::MAX } else { 0 },
+            prompt_tokens: self.prompt_tokens.unwrap_or(usize::MAX),
+            drafts: self.drafts,
+            step_tokens: self.step_tokens.unwrap_or(usize::MAX),
+            reserve_tokens: self.reserve_tokens,
+        }
     }
 }
 
@@ -104,11 +232,20 @@ const MAX_FAILURES: u32 = 8;
 pub const MAX_WAITED_STEPS: usize = 256;
 /// Prompts under way are given at least this share of a step's tokens: one in this many.
 pub const MIN_PROMPT_SHARE: usize = 16;
+/// The functions a script may define, with the number of arguments each takes.
+const FUNCTIONS: [(&str, usize); 4] = [("step", 1), ("rank", 2), ("victim", 2), ("keep", 2)];
+
+struct Script {
+    engine: Engine,
+    ast: AST,
+    /// Which of `FUNCTIONS` the script defines.
+    has: [bool; 4],
+}
 
 /// A setup ready to answer: its script compiled.
 pub struct Policy {
     setup: Setup,
-    script: Option<(Engine, AST)>,
+    script: Option<Script>,
     failures: u32,
     /// Most draft tokens per row this engine takes from any answer.
     pub max_drafts: usize,
@@ -128,8 +265,8 @@ impl Policy {
         Self { setup: Setup { name: String::new(), values, script: None }, script: None, failures: 0, max_drafts: MAX_DRAFTS, errors: 0, last_error: None }
     }
 
-    /// Compiles `setup`'s script; fails when it does not compile or has no `step` function of
-    /// one argument.
+    /// Compiles `setup`'s script; fails when it does not compile, defines none of the functions
+    /// a script answers with, or fails on the facts of an idle engine.
     pub fn new(setup: Setup) -> Result<Self, String> {
         let script = match &setup.script {
             None => None,
@@ -143,15 +280,20 @@ impl Policy {
                 engine.set_max_array_size(1024);
                 engine.set_max_map_size(64);
                 let ast = engine.compile(src).map_err(|e| format!("script: {e}"))?;
-                if !ast.iter_functions().any(|f| f.name == "step" && f.params.len() == 1) {
-                    return Err("script: no function step(f)".into());
+                let has = FUNCTIONS.map(|(name, args)| ast.iter_functions().any(|f| f.name == name && f.params.len() == args));
+                if !has.contains(&true) {
+                    return Err("script: none of step(f), rank(f, r), victim(f, r), keep(f, r)".into());
                 }
-                Some((engine, ast))
+                Some(Script { engine, ast, has })
             }
         };
         let mut p = Self { setup, script, failures: 0, max_drafts: MAX_DRAFTS, errors: 0, last_error: None };
-        // A script that fails on the facts of an idle engine is refused.
-        p.choose(&StepFacts { max_seqs: 1, max_step_tokens: 1, free_kv_permille: 1000, ..Default::default() });
+        let (f, r) = (StepFacts { max_seqs: 1, max_step_tokens: 1, free_kv_permille: 1000, ..Default::default() }, RequestFacts { prompt_tokens: 1, max_tokens: 1, ..Default::default() });
+        p.choose(&f);
+        p.rank(&f, &r);
+        p.victim(&f, &r);
+        p.keep(&f, &r);
+        p.failures = 0;
         match p.last_error.take() {
             Some(e) => Err(format!("script: {e}")),
             None => Ok(p),
@@ -162,6 +304,50 @@ impl Policy {
         &self.setup
     }
 
+    /// Whether the script orders waiting requests.
+    pub fn ranks(&self) -> bool {
+        self.defines(1)
+    }
+
+    fn defines(&self, function: usize) -> bool {
+        self.failures < MAX_FAILURES && self.script.as_ref().is_some_and(|s| s.has[function])
+    }
+
+    /// Calls the script's `function` if it defines it; a failure is counted and answers nothing.
+    fn call<T: Clone + Send + Sync + 'static>(&mut self, function: usize, args: impl rhai::FuncArgs) -> Option<T> {
+        if !self.defines(function) {
+            return None;
+        }
+        let s = self.script.as_ref()?;
+        match s.engine.call_fn::<T>(&mut Scope::new(), &s.ast, FUNCTIONS[function].0, args) {
+            Ok(v) => {
+                self.failures = 0;
+                Some(v)
+            }
+            Err(e) => {
+                self.fail(e.to_string());
+                None
+            }
+        }
+    }
+
+    fn fail(&mut self, error: String) {
+        self.failures += 1;
+        self.errors += 1;
+        self.last_error = Some(error);
+    }
+
+    /// The whole number `map` holds at `key`, if any; a value of another kind is a failure.
+    fn number(&mut self, map: &Map, key: &str) -> Option<usize> {
+        match map.get(key)?.as_int() {
+            Ok(n) => Some(n.max(0) as usize),
+            Err(kind) => {
+                self.fail(format!("{key} is {kind}, not a whole number"));
+                None
+            }
+        }
+    }
+
     /// The choice for a step with facts `f`, held to what the engine allows. With nothing
     /// running, or once a request has waited `MAX_WAITED_STEPS` or no request was admitted for
     /// that long, at least one is admitted and its prompt gets a `MIN_PROMPT_SHARE`th of a step's
@@ -169,23 +355,12 @@ impl Policy {
     /// A step holds at most the engine's tokens and at least its decode rows and that share.
     pub fn choose(&mut self, f: &StepFacts) -> StepChoice {
         let mut c = self.setup.values.choose(f);
-        if self.failures < MAX_FAILURES {
-            if let Some((engine, ast)) = &self.script {
-                match call(engine, ast, f) {
-                    Ok(said) => {
-                        self.failures = 0;
-                        c.admit = said.0.unwrap_or(c.admit);
-                        c.prompt_tokens = said.1.unwrap_or(c.prompt_tokens);
-                        c.drafts = said.2.unwrap_or(c.drafts);
-                        c.step_tokens = said.3.unwrap_or(c.step_tokens);
-                    }
-                    Err(e) => {
-                        self.failures += 1;
-                        self.errors += 1;
-                        self.last_error = Some(e);
-                    }
-                }
-            }
+        if let Some(said) = self.call::<Map>(0, (f.map(),)) {
+            c.admit = self.number(&said, "admit").unwrap_or(c.admit);
+            c.prompt_tokens = self.number(&said, "prompt_tokens").unwrap_or(c.prompt_tokens);
+            c.drafts = self.number(&said, "drafts").unwrap_or(c.drafts);
+            c.step_tokens = self.number(&said, "step_tokens").unwrap_or(c.step_tokens);
+            c.reserve_tokens = self.number(&said, "reserve_tokens").or(c.reserve_tokens);
         }
         c.drafts = c.drafts.min(self.max_drafts);
         let share = (f.max_step_tokens / MIN_PROMPT_SHARE).max(1);
@@ -199,34 +374,28 @@ impl Policy {
         }
         c
     }
-}
 
-type Said = (Option<usize>, Option<usize>, Option<usize>, Option<usize>);
+    /// Where an arriving request stands among the waiting: lowest first. Zero with no `rank`.
+    pub fn rank(&mut self, f: &StepFacts, r: &RequestFacts) -> i64 {
+        self.call::<i64>(1, (f.map(), r.map())).unwrap_or(0)
+    }
 
-fn call(engine: &Engine, ast: &AST, f: &StepFacts) -> Result<Said, String> {
-    let mut facts = Map::new();
-    let mut put = |k: &str, v: usize| {
-        facts.insert(k.into(), Dynamic::from(v as i64));
-    };
-    put("decode_rows", f.decode_rows);
-    put("prompts_under_way", f.prompts_under_way);
-    put("prompt_tokens_left", f.prompt_tokens_left);
-    put("waiting", f.waiting);
-    put("waiting_tokens", f.waiting_tokens);
-    put("waited_steps", f.waited_steps);
-    put("steps_since_admission", f.steps_since_admission);
-    put("running", f.running);
-    put("max_seqs", f.max_seqs);
-    put("max_step_tokens", f.max_step_tokens);
-    put("free_kv_permille", f.free_kv_permille);
-    let out: Map = engine.call_fn(&mut Scope::new(), ast, "step", (facts,)).map_err(|e| e.to_string())?;
-    let get = |k: &str| -> Result<Option<usize>, String> {
-        match out.get(k) {
-            None => Ok(None),
-            Some(v) => v.as_int().map(|n| Some(n.max(0) as usize)).map_err(|t| format!("{k} is {t}, not a whole number")),
+    /// How readily a running request is sent back to wait: the highest goes. None with no
+    /// `victim`.
+    pub fn victim(&mut self, f: &StepFacts, r: &RequestFacts) -> Option<i64> {
+        self.call::<i64>(2, (f.map(), r.map()))
+    }
+
+    /// What becomes of a finished request's cached blocks. With no `keep`, all are reused last
+    /// and none is saved.
+    pub fn keep(&mut self, f: &StepFacts, r: &RequestFacts) -> Keep {
+        let mut k = Keep { tokens: usize::MAX, save: false };
+        if let Some(said) = self.call::<Map>(3, (f.map(), r.map())) {
+            k.tokens = self.number(&said, "keep_tokens").unwrap_or(k.tokens);
+            k.save = self.number(&said, "save").is_some_and(|n| n > 0);
         }
-    };
-    Ok((get("admit")?, get("prompt_tokens")?, get("drafts")?, get("step_tokens")?))
+        k
+    }
 }
 
 #[cfg(test)]
@@ -239,8 +408,8 @@ mod tests {
 
     #[test]
     fn values_admit_on_every_nth_step_and_when_idle() {
-        let mut p = Policy::values(Values { admit_every: 4, prompt_tokens: Some(256), drafts: 2, step_tokens: None });
-        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: 256, drafts: 2, step_tokens: 2048 });
+        let mut p = Policy::values(Values { admit_every: 4, prompt_tokens: Some(256), drafts: 2, step_tokens: None, reserve_tokens: None });
+        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: 256, drafts: 2, step_tokens: 2048, reserve_tokens: None });
         assert_eq!(p.choose(&StepFacts { steps_since_admission: 3, ..facts() }).admit, usize::MAX);
         assert_eq!(p.choose(&StepFacts { running: 0, decode_rows: 0, ..facts() }).admit, usize::MAX);
     }
@@ -260,15 +429,15 @@ mod tests {
     fn a_script_answers_from_the_facts_and_values_fill_what_it_leaves_out() {
         let script = "fn step(f) { if f.decode_rows >= 64 && f.steps_since_admission < 3 { #{admit: 0} } else { #{admit: f.waiting, prompt_tokens: 512} } }";
         let mut p = Policy::new(Setup { name: "gather".into(), values: Values { drafts: 1, ..Default::default() }, script: Some(script.into()) }).unwrap();
-        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: usize::MAX, drafts: 1, step_tokens: 2048 });
-        assert_eq!(p.choose(&StepFacts { steps_since_admission: 3, ..facts() }), StepChoice { admit: 3, prompt_tokens: 512, drafts: 1, step_tokens: 2048 });
+        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: usize::MAX, drafts: 1, step_tokens: 2048, reserve_tokens: None });
+        assert_eq!(p.choose(&StepFacts { steps_since_admission: 3, ..facts() }), StepChoice { admit: 3, prompt_tokens: 512, drafts: 1, step_tokens: 2048, reserve_tokens: None });
         assert_eq!(p.errors, 0);
     }
 
     #[test]
     fn a_waiting_request_is_admitted_whatever_the_policy_says() {
         let mut p = Policy::new(Setup { script: Some("fn step(f) { #{admit: 0, prompt_tokens: 0, drafts: 99} }".into()), ..Default::default() }).unwrap();
-        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: 0, drafts: MAX_DRAFTS, step_tokens: 2048 });
+        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: 0, drafts: MAX_DRAFTS, step_tokens: 2048, reserve_tokens: None });
         let starved = p.choose(&StepFacts { waited_steps: MAX_WAITED_STEPS, ..facts() });
         assert_eq!((starved.admit, starved.prompt_tokens), (1, 128));
         let unadmitted = p.choose(&StepFacts { steps_since_admission: MAX_WAITED_STEPS, ..facts() });
@@ -277,6 +446,30 @@ mod tests {
         assert_eq!((idle.admit, idle.prompt_tokens), (1, 128));
         // A prompt under way keeps a share of each step.
         assert_eq!(p.choose(&StepFacts { prompts_under_way: 1, ..facts() }).prompt_tokens, 2048 / MIN_PROMPT_SHARE);
+    }
+
+    #[test]
+    fn a_script_orders_the_waiting_picks_who_waits_again_and_says_what_is_kept() {
+        let script = "fn rank(f, r) { r.prompt_tokens - r.cached_tokens } fn victim(f, r) { r.kv_tokens } fn keep(f, r) { #{keep_tokens: r.prompt_tokens, save: 1} }";
+        let mut p = Policy::new(Setup { script: Some(script.into()), ..Default::default() }).unwrap();
+        let r = RequestFacts { prompt_tokens: 900, cached_tokens: 640, kv_tokens: 1200, ..Default::default() };
+        assert!(p.ranks());
+        assert_eq!(p.rank(&facts(), &r), 260);
+        assert_eq!(p.victim(&facts(), &r), Some(1200));
+        assert_eq!(p.keep(&facts(), &r), Keep { tokens: 900, save: true });
+        // The step is still answered by the values.
+        assert_eq!(p.choose(&facts()).admit, usize::MAX);
+        // A setup with no script orders by arrival, sends the newest back and keeps everything.
+        let mut p = Policy::default();
+        assert!(!p.ranks());
+        assert_eq!((p.rank(&facts(), &r), p.victim(&facts(), &r), p.keep(&facts(), &r)), (0, None, Keep { tokens: usize::MAX, save: false }));
+        assert!(Policy::new(Setup { script: Some("fn rank(f, r) { \"first\" }".into()), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn every_fact_is_described() {
+        assert!(STEP_FACTS.iter().chain(REQUEST_FACTS).all(|(name, text)| !name.is_empty() && text.trim().len() > 8));
+        assert_eq!(StepFacts::default().map().len(), STEP_FACTS.len());
     }
 
     #[test]
@@ -298,7 +491,7 @@ mod tests {
     #[test]
     fn a_setup_reads_from_its_stored_form() {
         let s: Setup = serde_json::from_str(r#"{"name": "a", "values": {"admit_every": 4}}"#).unwrap();
-        assert_eq!(s.values, Values { admit_every: 4, prompt_tokens: None, drafts: 0, step_tokens: None });
+        assert_eq!(s.values, Values { admit_every: 4, ..Default::default() });
         assert!(serde_json::from_str::<Setup>(r#"{"valuez": {}}"#).is_err());
     }
 }

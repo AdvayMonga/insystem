@@ -74,6 +74,7 @@ impl StepShape {
 }
 
 pub struct Engine<E: Executor> {
+    started: Instant,
     pub sched: Scheduler,
     pub exec: E,
     pub stats: EngineStats,
@@ -121,7 +122,7 @@ impl<E: Executor> Engine<E> {
             kv,
             store,
         );
-        Ok(Self { sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth, inflight: Default::default(), step_log: None, last_result: None })
+        Ok(Self { started: Instant::now(), sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth, inflight: Default::default(), step_log: None, last_result: None })
     }
 
     /// The store's entries for the prefix `hashes`, up to its first hash the store lacks.
@@ -217,7 +218,12 @@ impl<E: Executor> Engine<E> {
         self.exec.submit(delta)
     }
 
+    fn tell_time(&mut self) {
+        self.sched.now_s = self.exec.now().unwrap_or_else(|| self.started.elapsed().as_secs_f64());
+    }
+
     pub fn add_request(&mut self, req: Request) -> anyhow::Result<()> {
+        self.tell_time();
         self.stats.prompt_tokens += req.prompt.len() as u64;
         self.sched.add(req)
     }
@@ -244,6 +250,7 @@ impl<E: Executor> Engine<E> {
     /// what it produced.
     pub fn step(&mut self) -> anyhow::Result<Vec<RequestOutput>> {
         let t0 = Instant::now();
+        self.tell_time();
         while self.sched.num_inflight() < self.depth {
             let delta = self.sched.schedule();
             if delta.seqs.is_empty() && delta.loads.is_empty() && delta.saves.is_empty() && delta.evicts.is_empty() {
@@ -270,6 +277,7 @@ impl<E: Executor> Engine<E> {
             writeln!(log, "{},{},{},{drafts},{seconds:.6}", shape.decode, shape.prefill_seqs, shape.prefill_tokens)?;
         }
         self.last_result = Some(t2);
+        self.sched.step_took(seconds);
         let results = self.sched.update(&res)?;
         self.stats.sampled_tokens += results.iter().map(|r| r.new_tokens.len() as u64).sum::<u64>();
         self.stats.cached_prompt_tokens += results.iter().map(|r| r.num_cached_tokens as u64).sum::<u64>();

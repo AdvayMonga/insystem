@@ -246,9 +246,15 @@ impl KvCache {
     }
 
     pub fn release(&mut self, tables: &Tables) {
+        self.release_keeping(tables, usize::MAX);
+    }
+
+    /// As `release`, but the cached blocks of entries from `keep` on are reused first.
+    pub fn release_keeping(&mut self, tables: &Tables, keep: usize) {
         for (p, t) in self.pools.iter_mut().zip(tables) {
+            let kept = t.iter().take(keep).filter(|&&b| b != NULL_BLOCK).count();
             let live: Vec<u32> = t.iter().copied().filter(|&b| b != NULL_BLOCK).collect();
-            p.release(&live);
+            p.release_keeping(&live, kept);
         }
     }
 

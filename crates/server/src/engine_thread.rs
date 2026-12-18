@@ -426,14 +426,14 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                     let _ = reply.send(r);
                 }
                 Cmd::GetSetup(reply) => {
-                    let p = &engine.sched.policy;
+                    let p = engine.sched.policy();
                     let _ = reply.send(serde_json::json!({"setup": p.setup(), "version": version, "script_errors": p.errors, "last_error": p.last_error, "facts": facts(&engine), "profile": engine.sched.profile}));
                 }
                 Cmd::SetSetup { setup, reply } => {
                     let applied = Policy::new(setup).map(|p| {
-                        engine.sched.policy = p;
+                        engine.sched.set_policy(p);
                         version += 1;
-                        crate::log::info("setup", serde_json::json!({"version": version, "setup": engine.sched.policy.setup()}));
+                        crate::log::info("setup", serde_json::json!({"version": version, "setup": engine.sched.policy().setup()}));
                         version
                     });
                     let _ = reply.send(applied);
@@ -446,7 +446,7 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                     measured.busy_seconds = profile.step_seconds.iter().sum();
                     live.since = now;
                     live.ids = 0;
-                    let _ = reply.send(Window { measured, requests: std::mem::take(&mut live.done), profile, facts: facts(&engine), setup: engine.sched.policy.setup().clone(), version });
+                    let _ = reply.send(Window { measured, requests: std::mem::take(&mut live.done), profile, facts: facts(&engine), setup: engine.sched.policy().setup().clone(), version });
                 }
                 Cmd::KvEvents { after, reply } => {
                     log.push(engine.take_events());
@@ -483,7 +483,7 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                         "kv_total_blocks": engine.exec.cache_spec().groups.iter().map(|g| g.num_blocks).collect::<Vec<_>>(),
                         "spec_proposed": engine.sched.spec_proposed,
                         "spec_accepted": engine.sched.spec_accepted,
-                        "setup": {"version": version, "name": engine.sched.policy.setup().name, "values": engine.sched.policy.setup().values, "script": engine.sched.policy.setup().script.is_some(), "script_errors": engine.sched.policy.errors},
+                        "setup": {"version": version, "name": engine.sched.policy().setup().name, "values": engine.sched.policy().setup().values, "script": engine.sched.policy().setup().script.is_some(), "script_errors": engine.sched.policy().errors},
                         "kv_cached_blocks": engine.sched.kv.num_cached(),
                         "kv_store_entries": engine.sched.store.lock().map(|s| s.len()).unwrap_or(0),
                         "inflight_steps": engine.sched.num_inflight(),

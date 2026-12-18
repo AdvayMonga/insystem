@@ -148,12 +148,19 @@ impl BlockPool {
     /// Drops one reference on each block. Blocks are released in reverse so a sequence's tail
     /// blocks are evicted before its shared head blocks.
     pub fn release(&mut self, blocks: &[u32]) {
-        for &b in blocks.iter().rev() {
+        self.release_keeping(blocks, usize::MAX);
+    }
+
+    /// As `release`, but cached blocks from index `keep` on are reused first, the last of them
+    /// before the others.
+    pub fn release_keeping(&mut self, blocks: &[u32], keep: usize) {
+        let keep = keep.min(blocks.len());
+        for (i, &b) in blocks[..keep].iter().enumerate().rev().chain(blocks.iter().enumerate().skip(keep)) {
             let blk = &mut self.blocks[b as usize];
             debug_assert!(blk.ref_cnt > 0);
             blk.ref_cnt -= 1;
             if blk.ref_cnt == 0 {
-                if blk.hash.is_none() {
+                if blk.hash.is_none() || i >= keep {
                     // Uncached blocks go to the head: they are reused first.
                     self.push_head(b);
                 } else {

@@ -666,14 +666,22 @@ by search; no rule in the engine picks them.** What serves one kind of traffic b
 requests are gathered before admission, how many prompt tokens ride beside decode rows, draft
 depth) changes with the traffic, and a formula written for it is right for the cases its author
 measured.
-- **Decision points.** The scheduler asks a policy once per step (`core/setup.rs`): how many
-  waiting requests to admit, how many prompt tokens the step computes, how many tokens the
-  step holds (up to `--max-num-batched-tokens`), how many drafts per row.
-  A setup answers with values, or with a script `step(f)` over the facts of the step, run in a
-  box (no files, clock or state; a bound on work). The scheduler keeps every guarantee itself:
-  a waiting request is admitted within 256 steps, a prompt under way always advances, and a
-  failing script falls back to the values. A setup changes when things run, never an answer.
-  New decision points are added the same way: a fact in, a choice out, a bound in the engine.
+- **Decision points.** The scheduler asks a policy at four points (`core/setup.rs`). Each
+  step: how many waiting requests to admit, how many prompt tokens the step computes, how many
+  tokens it holds (up to `--max-num-batched-tokens`), how many drafts per row, and how much
+  cache room an admitted request is promised. When a request arrives: where it stands among
+  the waiting. When the cache has no room: which running request goes back to wait. When a
+  request finishes: how much of its cached prefix outlives other free blocks, and whether it
+  is saved to the block store. A setup answers with values, or with a script (`step`, `rank`,
+  `victim`, `keep`) over the facts of the engine and of the request, run in a box (no files,
+  clock or state; a bound on work). The facts are one table per kind (`STEP_FACTS`,
+  `REQUEST_FACTS`): a field added there reaches scripts and the agents' brief together.
+  The scheduler keeps every guarantee itself: a waiting request is admitted within 256 steps
+  at the front or 256 requests admitted past it, a prompt under way always advances, a
+  request with work in the step being planned is not preempted in it, and a failing script
+  falls back to the values. A setup changes when things run and what stays cached, never an
+  answer. New decision points are added the same way: facts in, a choice out, a bound in the
+  engine.
 - **Target.** A TOML file names the metric to maximize and the limits (`server/target.rs`).
   A stretch of serving is scored: limits kept first, then the metric. `tokens_per_dollar`
   counts GPU time spent running steps, so setups differ under traffic that leaves the GPU idle.
