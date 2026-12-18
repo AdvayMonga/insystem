@@ -206,6 +206,7 @@ struct Track {
     tokens: u32,
     hash_ids: Vec<u64>,
     tail: usize,
+    greedy: bool,
 }
 
 /// The requests in flight and the window being measured.
@@ -245,7 +246,7 @@ impl Live {
         self.measured.requests += 1;
         if self.done.len() < WINDOW_REQUESTS && self.ids + t.hash_ids.len() <= WINDOW_IDS {
             self.ids += t.hash_ids.len();
-            self.done.push(Recorded { t: (t.arrived - self.start).as_secs_f64(), out: t.tokens, hash_ids: t.hash_ids, tail: t.tail });
+            self.done.push(Recorded { t: (t.arrived - self.start).as_secs_f64(), out: t.tokens, hash_ids: t.hash_ids, tail: t.tail, greedy: t.greedy });
         }
     }
 }
@@ -385,7 +386,7 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                     let track = live.on.then(|| {
                         let hashes = engine.sched.prompt_hashes(&req.prompt, req.cache_salt.as_deref());
                         let tail = req.prompt.len() - hashes.len() * engine.sched.kv.block_size;
-                        Track { arrived: Instant::now(), first: None, tokens: 0, hash_ids: hashes.iter().map(|h| h.0 as u64).collect(), tail }
+                        Track { arrived: Instant::now(), first: None, tokens: 0, hash_ids: hashes.iter().map(|h| h.0 as u64).collect(), tail, greedy: req.params.temperature <= 0.0 && req.constraint.is_none() }
                     });
                     match engine.add_request(req) {
                         Ok(()) => {

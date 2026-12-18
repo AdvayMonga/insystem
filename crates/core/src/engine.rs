@@ -265,7 +265,7 @@ impl<E: Executor> Engine<E> {
         let drafts = res.seqs.iter().map(|s| s.num_drafts as usize).sum::<usize>();
         let seconds = self.exec.step_seconds().unwrap_or((t2 - self.last_result.map_or(submitted, |r| r.max(submitted))).as_secs_f64());
         self.sched.profile.record_step((shape.decode + shape.prefill_tokens) as usize + drafts, seconds);
-        self.sched.profile.record_shape(shape.decode as usize, shape.prefill_tokens as usize, seconds);
+        self.sched.profile.record_shape(shape.decode as usize + drafts, shape.prefill_tokens as usize, seconds);
         if let Some(log) = &mut self.step_log {
             writeln!(log, "{},{},{},{drafts},{seconds:.6}", shape.decode, shape.prefill_seqs, shape.prefill_tokens)?;
         }

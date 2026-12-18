@@ -25,7 +25,11 @@ pub struct WorkloadProfile {
     pub decode_seqs: u64,
     /// `draft_runs[r]`: shadow drafts whose first `r` tokens were right and no more.
     pub draft_runs: Vec<u64>,
-    /// Per bucket of decode rows: steps that only decoded, and steps that also computed prompt
+    /// `draft_shapes[l * (MAX_DRAFTS + 1) + r]`: shadow drafts of `l` tokens whose first `r`
+    /// were right and no more.
+    #[serde(default)]
+    pub draft_shapes: Vec<u64>,
+    /// Per bucket of decode tokens: steps that only decoded, and steps that also computed prompt
     /// tokens, with their total times.
     #[serde(default)]
     pub pure_count: Vec<u64>,
@@ -76,6 +80,7 @@ impl WorkloadProfile {
             decode_steps: 0,
             decode_seqs: 0,
             draft_runs: vec![0; MAX_DRAFTS + 1],
+            draft_shapes: vec![0; (MAX_DRAFTS + 1) * (MAX_DRAFTS + 1)],
             pure_count: vec![0; BUCKETS],
             pure_seconds: vec![0.0; BUCKETS],
             mixed_count: vec![0; BUCKETS],
@@ -99,7 +104,8 @@ impl WorkloadProfile {
         self.step_seconds[b] += seconds;
     }
 
-    /// A step of `decode` one-token rows and `prefill_tokens` prompt tokens that took `seconds`.
+    /// A step of `decode` decode tokens (one per row, and its drafts) and `prefill_tokens` prompt
+    /// tokens that took `seconds`.
     pub fn record_shape(&mut self, decode: usize, prefill_tokens: usize, seconds: f64) {
         if decode == 0 {
             if prefill_tokens > 0 {
@@ -142,8 +148,13 @@ impl WorkloadProfile {
             return;
         }
         let (before, after) = tokens.split_at(n - MAX_DRAFTS);
-        let run = propose(before, MAX_DRAFTS).iter().zip(after).take_while(|(a, b)| a == b).count();
+        let draft = propose(before, MAX_DRAFTS);
+        let run = draft.iter().zip(after).take_while(|(a, b)| a == b).count();
         self.draft_runs[run] += 1;
+        if self.draft_shapes.len() < (MAX_DRAFTS + 1) * (MAX_DRAFTS + 1) {
+            self.draft_shapes.resize((MAX_DRAFTS + 1) * (MAX_DRAFTS + 1), 0);
+        }
+        self.draft_shapes[draft.len() * (MAX_DRAFTS + 1) + run] += 1;
     }
 
     /// Adds what `other` counted.
@@ -156,6 +167,10 @@ impl WorkloadProfile {
         each(&mut self.step_count, &other.step_count);
         each(&mut self.step_seconds, &other.step_seconds);
         each(&mut self.draft_runs, &other.draft_runs);
+        if self.draft_shapes.len() < other.draft_shapes.len() {
+            self.draft_shapes.resize(other.draft_shapes.len(), 0);
+        }
+        each(&mut self.draft_shapes, &other.draft_shapes);
         each(&mut self.pure_count, &other.pure_count);
         each(&mut self.pure_seconds, &other.pure_seconds);
         each(&mut self.mixed_count, &other.mixed_count);

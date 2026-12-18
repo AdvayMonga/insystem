@@ -32,6 +32,9 @@ pub struct Cost {
     pub mixed_step: Vec<(usize, f64)>,
     /// Seconds one prompt token adds to a step.
     pub prefill_token_s: Option<f64>,
+    /// The drafts measured, as the workload profile counts them.
+    #[serde(default)]
+    pub draft_shapes: Vec<u64>,
 }
 
 impl Cost {
@@ -55,7 +58,8 @@ impl Cost {
         };
         let prefill_token_s = token(window).or_else(|| token(lifetime));
         let buckets = window.pure_count.len().max(lifetime.pure_count.len());
-        let mut cost = Cost { prefill_token_s, ..Default::default() };
+        let draft_shapes = [window, lifetime].into_iter().map(|p| &p.draft_shapes).find(|s| s.iter().any(|&n| n > 0)).cloned().unwrap_or_default();
+        let mut cost = Cost { prefill_token_s, draft_shapes, ..Default::default() };
         for b in 0..buckets {
             if let Some(t) = pure(b) {
                 cost.decode_step.push((bucket_rows(b), t));
@@ -84,6 +88,7 @@ pub fn sim_args(facts: &EngineFacts, cost: &Cost) -> ReplayArgs {
     a.cost.decode_step = cost.decode_step.clone();
     a.cost.mixed_step = cost.mixed_step.clone();
     a.cost.prefill_token_s = cost.prefill_token_s;
+    a.cost.draft_shapes = cost.draft_shapes.clone();
     a
 }
 
@@ -218,12 +223,12 @@ mod tests {
     use insystem_core::Values;
 
     fn recording(n: usize, every: f64) -> Vec<Recorded> {
-        (0..n).map(|i| Recorded { t: i as f64 * every, out: 64, hash_ids: vec![i as u64; 4], tail: 3 }).collect()
+        (0..n).map(|i| Recorded { t: i as f64 * every, out: 64, hash_ids: vec![i as u64; 4], tail: 3, greedy: true }).collect()
     }
 
     fn entry(name: &str, admit_every: usize) -> Entry {
         let facts = EngineFacts { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, decode_reserve_tokens: 64, kv_tokens: 200_000, store_tokens: 0, block_size: 16, vocab_size: 1000, pipeline_depth: 1 };
-        let cost = Cost { decode_step: vec![(1, 0.002), (64, 0.008)], mixed_step: vec![(64, 0.02)], prefill_token_s: Some(0.0001) };
+        let cost = Cost { decode_step: vec![(1, 0.002), (64, 0.008)], mixed_step: vec![(64, 0.02)], prefill_token_s: Some(0.0001), draft_shapes: vec![] };
         Entry { setup: Setup { name: name.into(), values: Values { admit_every, ..Default::default() }, script: None }, score: None, facts, cost }
     }
 

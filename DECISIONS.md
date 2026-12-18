@@ -667,7 +667,8 @@ requests are gathered before admission, how many prompt tokens ride beside decod
 depth) changes with the traffic, and a formula written for it is right for the cases its author
 measured.
 - **Decision points.** The scheduler asks a policy once per step (`core/setup.rs`): how many
-  waiting requests to admit, how many prompt tokens the step computes, how many drafts per row.
+  waiting requests to admit, how many prompt tokens the step computes, how many tokens the
+  step holds (up to `--max-num-batched-tokens`), how many drafts per row.
   A setup answers with values, or with a script `step(f)` over the facts of the step, run in a
   box (no files, clock or state; a bound on work). The scheduler keeps every guarantee itself:
   a waiting request is admitted within 256 steps, a prompt under way always advances, and a

@@ -436,7 +436,6 @@ impl Scheduler {
 
     /// Picks the next step's work. A delta without `seqs` means nothing can run now.
     pub fn schedule(&mut self) -> StepDelta {
-        let mut budget = self.cfg.max_num_batched_tokens;
         let mut steps: Vec<SeqStep> = Vec::new();
         let mut new_seqs: Vec<NewSeq> = Vec::new();
         let mut record: Vec<Scheduled> = Vec::new();
@@ -445,6 +444,7 @@ impl Scheduler {
 
         let facts = self.facts();
         let choice = self.policy.choose(&facts);
+        let mut budget = choice.step_tokens;
         // Decoding sequences first, then the ones still prefilling, which share `prefill`.
         let mut prefill = choice.prompt_tokens;
         let (mut decoding, mut continuing) = (0usize, false);

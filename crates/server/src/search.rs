@@ -75,11 +75,12 @@ struct Attempt {
 
 const INTERFACE: &str = r#"An inference engine asks its setup, once per step, what the step should do.
 
-A setup is JSON: {"name": string, "values": {"admit_every": whole number >= 1, "prompt_tokens": whole number or null, "drafts": whole number}, "script": string or null}.
+A setup is JSON: {"name": string, "values": {"admit_every": whole number >= 1, "prompt_tokens": whole number or null, "drafts": whole number, "step_tokens": whole number or null}, "script": string or null}.
 - values.admit_every: while sequences run, waiting requests are admitted on every this-many-th step.
 - values.prompt_tokens: most prompt tokens one step computes; null for all the step holds.
 - values.drafts: most draft tokens per greedy decode row (n-gram drafts checked by the model in the same step).
-- script: source of a Rhai function `fn step(f)` called once per step. It returns a map with any of `admit` (most waiting requests admitted this step), `prompt_tokens` (most prompt tokens the step computes; decode rows do not count against it), `drafts`. A key it leaves out is answered by the values.
+- values.step_tokens: most tokens one step holds, decode rows, their drafts and prompt tokens together; null for max_step_tokens.
+- script: source of a Rhai function `fn step(f)` called once per step. It returns a map with any of `admit` (most waiting requests admitted this step), `prompt_tokens` (most prompt tokens the step computes; decode rows do not count against it), `drafts`, `step_tokens`. A key it leaves out is answered by the values.
 
 Fields of `f`, all whole numbers:
 - decode_rows: sequences that have a token to decode this step.
@@ -88,17 +89,17 @@ Fields of `f`, all whole numbers:
 - waited_steps: steps the first waiting request has waited.
 - steps_since_admission: steps since one admitted a request.
 - running, max_seqs: sequences running, and the most the engine runs.
-- max_step_tokens: tokens one step may hold.
+- max_step_tokens: most tokens the engine takes in one step.
 - free_kv_permille: share of the KV cache's blocks that are free, in thousandths.
 
 The script language: whole numbers only (no floating point), no state between calls, no files or clock, at most 20,000 operations per call. A script that does not compile, has no `step(f)`, or fails on an idle engine's facts is refused. After 8 failed calls in a row the values answer alone.
-The engine overrides any answer in these cases: with nothing running, or once the first waiting request has waited 256 steps, at least one request is admitted and its prompt gets tokens; a prompt under way with no decode rows gets at least one token; drafts are at most 8. Each step runs every decode row; a setup changes when requests are admitted and how many prompt tokens a step computes, never what a request is answered.
-The simulator replays the traffic through the engine's real scheduler with the measured step times below. It does not model drafts; drafts are measured only on the real engine."#;
+The engine overrides any answer in these cases: with nothing running, or once the first waiting request has waited 256 steps, at least one request is admitted and its prompt gets tokens; prompts under way get at least a sixteenth of max_step_tokens; drafts are at most 8; a step holds at most max_step_tokens and at least its decode rows and a sixteenth of max_step_tokens. Draft tokens count against a step's tokens. A setup changes when requests are admitted and what a step holds, never what a request is answered.
+The simulator replays the traffic through the engine's real scheduler with the measured step times below. A step's decode tokens are its decode rows and their drafts. Drafts are drawn from draft_shapes, measured on the traffic: entry [l * 9 + r] counts drafts of l tokens (of 8 asked for) whose first r were right; when it is empty the simulator gives rows no drafts."#;
 
 fn brief(target: &Target, meta: &Meta, traffic: &Value, tried: &[Attempt], agent: usize, agents: usize) -> String {
     let rows: Vec<Value> = tried.iter().map(|a| json!({"setup": a.setup, "simulated": a.detail})).collect();
     format!(
-        "Target (a setup that keeps every limit is better than one that does not; then the higher value of the maximized metric; among setups that break limits, the smaller excess):\n{}\n\nEngine sizes:\n{}\n\nMeasured step times (seconds; decode_step and mixed_step are [rows, seconds] by decode rows, mixed_step for steps that also compute prompt tokens, before those tokens' own time):\n{}\n\nTraffic:\n{}\n\nSetups tried so far and what the simulator measured for each:\n{}\n\nYou are agent {} of {} proposing at the same time from this same record. Propose one setup that has not been tried. Reply with the setup as one JSON object in a ```json block.",
+        "Target (a setup that keeps every limit is better than one that does not; then the higher value of the maximized metric; among setups that break limits, the smaller excess):\n{}\n\nEngine sizes:\n{}\n\nMeasured step times (seconds; decode_step and mixed_step are [tokens, seconds] by decode tokens, mixed_step for steps that also compute prompt tokens, before those tokens' own time):\n{}\n\nTraffic:\n{}\n\nSetups tried so far and what the simulator measured for each:\n{}\n\nYou are agent {} of {} proposing at the same time from this same record. Propose one setup that has not been tried. Reply with the setup as one JSON object in a ```json block.",
         serde_json::to_string_pretty(target).unwrap_or_default(),
         serde_json::to_string_pretty(&meta.facts).unwrap_or_default(),
         serde_json::to_string(&meta.cost).unwrap_or_default(),
@@ -222,7 +223,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
     });
     let table: Vec<Value> = tried.iter().map(|t| json!({"setup": t.setup, "by": t.by, "simulated": t.detail})).collect();
     let Some(gate) = gate else {
-        println!("{}", serde_json::to_string_pretty(&json!({"tried": table, "simulated_best": ranked.first().map(|t| &t.setup), "saved": Value::Null, "note": "no --gate: nothing was measured on hardware, nothing saved"}))?);
+        println!("{}", serde_json::to_string_pretty(&json!({"engine": meta, "tried": table, "simulated_best": ranked.first().map(|t| &t.setup), "saved": Value::Null, "note": "no --gate: nothing was measured on hardware, nothing saved"}))?);
         return Ok(());
     };
     let candidates: Vec<&Attempt> = ranked.iter().take(a.gate_top).copied().collect();
@@ -278,7 +279,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
     };
     gate.run_setup(&setup).await?;
     let saved = json!({"setup": setup, "score": score, "replaced": replaced});
-    println!("{}", serde_json::to_string_pretty(&json!({"tried": table, "measured": measured, "saved": saved}))?);
+    println!("{}", serde_json::to_string_pretty(&json!({"engine": meta, "tried": table, "measured": measured, "saved": saved}))?);
     Ok(())
 }
 

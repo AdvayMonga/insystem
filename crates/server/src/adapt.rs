@@ -65,6 +65,8 @@ struct State {
     /// The score the current setup had when it was accepted.
     reference: Option<Score>,
     low: u32,
+    /// The arrival time the run of low windows starts at.
+    low_since: f64,
     searched: Option<Instant>,
     /// Set when the loop itself applied a setup in the last step.
     applied: bool,
@@ -179,9 +181,14 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
             }
             _ => {
                 let reference = *st.reference.get_or_insert(live);
-                st.low = if reference.beats(&live, cfg.search_drop) { st.low + 1 } else { 0 };
+                let is_low = reference.beats(&live, cfg.search_drop);
+                if is_low && st.low == 0 {
+                    st.low_since = w.requests.iter().map(|r| r.t).fold(f64::INFINITY, f64::min);
+                }
+                st.low = if is_low { st.low + 1 } else { 0 };
                 if st.low >= cfg.search_after && st.searched.is_none_or(|t| t.elapsed() >= cfg.search_min_gap) {
-                    let recent: Vec<Recorded> = st.recent.iter().cloned().collect();
+                    // The traffic of the low windows alone.
+                    let recent: Vec<Recorded> = st.recent.iter().filter(|r| r.t >= st.low_since).cloned().collect();
                     let (library, facts, kept, note) = (cfg.library.clone(), w.facts, cost.clone(), json!({"setup": w.setup, "score": live, "reference": reference, "target": cfg.target}));
                     let path = tokio::task::spawn_blocking(move || library.want_search(&recent, &facts, &kept, note)).await??;
                     crate::log::info("search wanted", json!({"recording": path, "score": live, "reference": reference}));

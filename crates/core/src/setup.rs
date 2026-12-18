@@ -2,8 +2,8 @@
 //! script that answers from the facts of the step.
 //!
 //! The scheduler asks its policy once per step. A script is the function `step(f)`, where `f`
-//! holds the fields of [`StepFacts`]; it returns a map with any of `admit`, `prompt_tokens` and
-//! `drafts`, and what it leaves out comes from the setup's values. Scripts run in a box: no
+//! holds the fields of [`StepFacts`]; it returns a map with any of `admit`, `prompt_tokens`,
+//! `step_tokens` and `drafts`, and what it leaves out comes from the setup's values. Scripts run in a box: no
 //! files, no clock, no state between calls, and a bound on the work of one call. The scheduler
 //! holds every answer to what the engine can do, so a policy changes how fast requests are
 //! served and never what they are answered.
@@ -30,7 +30,7 @@ pub struct StepFacts {
     /// Sequences running, and the most the engine runs.
     pub running: usize,
     pub max_seqs: usize,
-    /// Tokens one step may hold.
+    /// Most tokens the engine takes in one step.
     pub max_step_tokens: usize,
     /// Share of the KV cache's blocks that are free, in thousandths.
     pub free_kv_permille: usize,
@@ -45,6 +45,8 @@ pub struct StepChoice {
     pub prompt_tokens: usize,
     /// Most draft tokens per greedy decode row.
     pub drafts: usize,
+    /// Most tokens the step holds: decode rows, their drafts and prompt tokens together.
+    pub step_tokens: usize,
 }
 
 /// The values a setup answers with where it has no script, or its script says nothing.
@@ -60,6 +62,9 @@ pub struct Values {
     /// Most draft tokens per greedy decode row.
     #[serde(default)]
     pub drafts: usize,
+    /// Most tokens one step holds; none for the most the engine takes.
+    #[serde(default)]
+    pub step_tokens: Option<usize>,
 }
 
 fn one() -> usize {
@@ -68,14 +73,14 @@ fn one() -> usize {
 
 impl Default for Values {
     fn default() -> Self {
-        Self { admit_every: 1, prompt_tokens: None, drafts: 0 }
+        Self { admit_every: 1, prompt_tokens: None, drafts: 0, step_tokens: None }
     }
 }
 
 impl Values {
     fn choose(&self, f: &StepFacts) -> StepChoice {
         let due = f.running == 0 || f.steps_since_admission + 1 >= self.admit_every;
-        StepChoice { admit: if due { usize::MAX } else { 0 }, prompt_tokens: self.prompt_tokens.unwrap_or(usize::MAX), drafts: self.drafts }
+        StepChoice { admit: if due { usize::MAX } else { 0 }, prompt_tokens: self.prompt_tokens.unwrap_or(usize::MAX), drafts: self.drafts, step_tokens: self.step_tokens.unwrap_or(usize::MAX) }
     }
 }
 
@@ -161,6 +166,7 @@ impl Policy {
     /// running, or once a request has waited `MAX_WAITED_STEPS` or no request was admitted for
     /// that long, at least one is admitted and its prompt gets a `MIN_PROMPT_SHARE`th of a step's
     /// tokens beyond what prompts under way have left. Prompts under way always get that share.
+    /// A step holds at most the engine's tokens and at least its decode rows and that share.
     pub fn choose(&mut self, f: &StepFacts) -> StepChoice {
         let mut c = self.setup.values.choose(f);
         if self.failures < MAX_FAILURES {
@@ -171,6 +177,7 @@ impl Policy {
                         c.admit = said.0.unwrap_or(c.admit);
                         c.prompt_tokens = said.1.unwrap_or(c.prompt_tokens);
                         c.drafts = said.2.unwrap_or(c.drafts);
+                        c.step_tokens = said.3.unwrap_or(c.step_tokens);
                     }
                     Err(e) => {
                         self.failures += 1;
@@ -181,8 +188,9 @@ impl Policy {
             }
         }
         c.drafts = c.drafts.min(self.max_drafts);
-        let overdue = f.waiting > 0 && (f.waited_steps >= MAX_WAITED_STEPS || f.steps_since_admission >= MAX_WAITED_STEPS);
         let share = (f.max_step_tokens / MIN_PROMPT_SHARE).max(1);
+        c.step_tokens = c.step_tokens.clamp((f.decode_rows + share).min(f.max_step_tokens), f.max_step_tokens.max(1));
+        let overdue = f.waiting > 0 && (f.waited_steps >= MAX_WAITED_STEPS || f.steps_since_admission >= MAX_WAITED_STEPS);
         if f.running == 0 || overdue {
             c.admit = c.admit.max(1);
             c.prompt_tokens = c.prompt_tokens.max(f.prompt_tokens_left.saturating_add(share));
@@ -193,7 +201,7 @@ impl Policy {
     }
 }
 
-type Said = (Option<usize>, Option<usize>, Option<usize>);
+type Said = (Option<usize>, Option<usize>, Option<usize>, Option<usize>);
 
 fn call(engine: &Engine, ast: &AST, f: &StepFacts) -> Result<Said, String> {
     let mut facts = Map::new();
@@ -218,7 +226,7 @@ fn call(engine: &Engine, ast: &AST, f: &StepFacts) -> Result<Said, String> {
             Some(v) => v.as_int().map(|n| Some(n.max(0) as usize)).map_err(|t| format!("{k} is {t}, not a whole number")),
         }
     };
-    Ok((get("admit")?, get("prompt_tokens")?, get("drafts")?))
+    Ok((get("admit")?, get("prompt_tokens")?, get("drafts")?, get("step_tokens")?))
 }
 
 #[cfg(test)]
@@ -231,25 +239,36 @@ mod tests {
 
     #[test]
     fn values_admit_on_every_nth_step_and_when_idle() {
-        let mut p = Policy::values(Values { admit_every: 4, prompt_tokens: Some(256), drafts: 2 });
-        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: 256, drafts: 2 });
+        let mut p = Policy::values(Values { admit_every: 4, prompt_tokens: Some(256), drafts: 2, step_tokens: None });
+        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: 256, drafts: 2, step_tokens: 2048 });
         assert_eq!(p.choose(&StepFacts { steps_since_admission: 3, ..facts() }).admit, usize::MAX);
         assert_eq!(p.choose(&StepFacts { running: 0, decode_rows: 0, ..facts() }).admit, usize::MAX);
+    }
+
+    #[test]
+    fn a_step_holds_what_the_setup_says_within_the_engines_bounds() {
+        let mut p = Policy::values(Values { step_tokens: Some(1024), ..Default::default() });
+        assert_eq!(p.choose(&facts()).step_tokens, 1024);
+        // Never fewer than the decode rows and a prompt's share, never more than the engine takes.
+        let mut p = Policy::new(Setup { script: Some("fn step(f) { #{step_tokens: 50} }".into()), ..Default::default() }).unwrap();
+        assert_eq!(p.choose(&facts()).step_tokens, 100 + 128);
+        let mut p = Policy::values(Values { step_tokens: Some(1 << 20), ..Default::default() });
+        assert_eq!(p.choose(&facts()).step_tokens, 2048);
     }
 
     #[test]
     fn a_script_answers_from_the_facts_and_values_fill_what_it_leaves_out() {
         let script = "fn step(f) { if f.decode_rows >= 64 && f.steps_since_admission < 3 { #{admit: 0} } else { #{admit: f.waiting, prompt_tokens: 512} } }";
         let mut p = Policy::new(Setup { name: "gather".into(), values: Values { drafts: 1, ..Default::default() }, script: Some(script.into()) }).unwrap();
-        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: usize::MAX, drafts: 1 });
-        assert_eq!(p.choose(&StepFacts { steps_since_admission: 3, ..facts() }), StepChoice { admit: 3, prompt_tokens: 512, drafts: 1 });
+        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: usize::MAX, drafts: 1, step_tokens: 2048 });
+        assert_eq!(p.choose(&StepFacts { steps_since_admission: 3, ..facts() }), StepChoice { admit: 3, prompt_tokens: 512, drafts: 1, step_tokens: 2048 });
         assert_eq!(p.errors, 0);
     }
 
     #[test]
     fn a_waiting_request_is_admitted_whatever_the_policy_says() {
         let mut p = Policy::new(Setup { script: Some("fn step(f) { #{admit: 0, prompt_tokens: 0, drafts: 99} }".into()), ..Default::default() }).unwrap();
-        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: 0, drafts: MAX_DRAFTS });
+        assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: 0, drafts: MAX_DRAFTS, step_tokens: 2048 });
         let starved = p.choose(&StepFacts { waited_steps: MAX_WAITED_STEPS, ..facts() });
         assert_eq!((starved.admit, starved.prompt_tokens), (1, 128));
         let unadmitted = p.choose(&StepFacts { steps_since_admission: MAX_WAITED_STEPS, ..facts() });
@@ -279,7 +298,7 @@ mod tests {
     #[test]
     fn a_setup_reads_from_its_stored_form() {
         let s: Setup = serde_json::from_str(r#"{"name": "a", "values": {"admit_every": 4}}"#).unwrap();
-        assert_eq!(s.values, Values { admit_every: 4, prompt_tokens: None, drafts: 0 });
+        assert_eq!(s.values, Values { admit_every: 4, prompt_tokens: None, drafts: 0, step_tokens: None });
         assert!(serde_json::from_str::<Setup>(r#"{"valuez": {}}"#).is_err());
     }
 }

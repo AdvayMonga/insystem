@@ -94,7 +94,7 @@ impl Gate {
                         tokio::time::sleep(Duration::from_secs_f64(r.gap)).await;
                         let vocab = facts.vocab_size.max(2) as u32;
                         let prompt: Vec<u32> = replay::prompt_of(sessions, si, ri, trace_block).into_iter().map(|t| 1 + t % (vocab - 1)).collect();
-                        let body = json!({"model": model, "prompt": prompt, "max_tokens": r.out, "ignore_eos": true, "temperature": 0, "cache_salt": salt});
+                        let body = json!({"model": model, "prompt": prompt, "max_tokens": r.out, "ignore_eos": true, "temperature": if r.greedy { 0 } else { 1 }, "cache_salt": salt});
                         let sent = gate.call(reqwest::Method::POST, "/v1/completions", Some(&body)).await;
                         done[ri].add_permits(Semaphore::MAX_PERMITS / 2);
                         sent.map(|_| ())
@@ -117,7 +117,7 @@ impl Gate {
         let w = self.call(reqwest::Method::POST, "/admin/window", Some(&json!({"requests": true, "target": target}))).await?;
         let requests = w["recording"].as_array().into_iter().flatten().map(|l| {
             let r = &l["requests"][0];
-            Recorded { t: l["start"].as_f64().unwrap_or(0.0), out: r["out"].as_u64().unwrap_or(1) as u32, hash_ids: r["hash_ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect(), tail: r["tail"].as_u64().unwrap_or(0) as usize }
+            Recorded { t: l["start"].as_f64().unwrap_or(0.0), out: r["out"].as_u64().unwrap_or(1) as u32, hash_ids: r["hash_ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect(), tail: r["tail"].as_u64().unwrap_or(0) as usize, greedy: r["greedy"].as_bool().unwrap_or(true) }
         });
         Ok(Run { score: serde_json::from_value(w["score"].clone())?, facts, cost: serde_json::from_value(w["cost"].clone())?, requests: requests.collect() })
     }

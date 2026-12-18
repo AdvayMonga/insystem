@@ -155,6 +155,10 @@ pub struct CostModel {
     /// their modelled time.
     #[arg(long)]
     pub prefill_token_s: Option<f64>,
+    /// Measured drafts, as the workload profile counts them: `[l * 9 + r]` drafts of `l` tokens
+    /// whose first `r` were right. Empty: rows take no drafts.
+    #[arg(skip)]
+    pub draft_shapes: Vec<u64>,
 }
 
 fn parse_shift(s: &str) -> Result<(f64, usize), String> {
@@ -172,8 +176,11 @@ impl CostModel {
         let mut flops = 0.0;
         let mut kv_read = 0.0;
         let measured = !self.decode_step.is_empty();
-        let decoding = plan.seqs.iter().filter(|s| measured && s.q_len == 1).count();
-        for s in plan.seqs.iter().filter(|s| !(measured && s.q_len == 1)) {
+        // A sequence given one token is a decode row; its drafts are decode tokens beside it.
+        let decodes = |i: usize| measured && d.seqs[i].num_tokens == 1;
+        let decoding = plan.seqs.iter().enumerate().filter(|(i, _)| decodes(*i)).map(|(_, s)| s.q_len as usize).sum::<usize>();
+        let rows = (0..plan.seqs.len()).filter(|&i| decodes(i)).count();
+        for (_, s) in plan.seqs.iter().enumerate().filter(|(i, _)| !decodes(*i)) {
             let (q, ctx) = (s.q_len as f64, s.ctx_len as f64);
             let start = ctx - q;
             // Each new token attends to everything before it and to itself.
@@ -182,11 +189,11 @@ impl CostModel {
         }
         let moved = (d.loads.len() + d.saves.len()) as f64 * block_size as f64 * self.kv_bytes_per_token;
         let modelled = match self.prefill_token_s {
-            Some(t) => plan.seqs.iter().filter(|s| !(measured && s.q_len == 1)).map(|s| s.q_len as f64 * t).sum(),
-            None if decoding == plan.seqs.len() => 0.0,
+            Some(t) => plan.seqs.iter().enumerate().filter(|(i, _)| !decodes(*i)).map(|(_, s)| s.q_len as f64 * t).sum(),
+            None if rows == plan.seqs.len() => 0.0,
             None => (if decoding > 0 { 0.0 } else { self.step_s }) + flops / self.flops_per_s + kv_read / self.hbm_bytes_per_s,
         };
-        let mixed = decoding > 0 && decoding < plan.seqs.len() && !self.mixed_step.is_empty();
+        let mixed = rows > 0 && rows < plan.seqs.len() && !self.mixed_step.is_empty();
         modelled + Self::lookup(if mixed { &self.mixed_step } else { &self.decode_step }, decoding) + moved / self.link_bytes_per_s
     }
 
@@ -213,7 +220,10 @@ struct SimExecutor {
     /// Modelled time spent running steps.
     busy: f64,
     last: f64,
-    results: VecDeque<StepResult>,
+    /// Steps submitted and not yet waited for, each with the clock at its end.
+    results: VecDeque<(StepResult, f64)>,
+    /// The clock at the end of the last step waited for.
+    finished_at: f64,
 }
 
 impl Executor for SimExecutor {
@@ -228,12 +238,14 @@ impl Executor for SimExecutor {
         self.busy += t;
         self.last = t;
         let sampled = vec![Sampled { token: 0, logprob: 0.0, top: vec![] }; plan.num_sampled()];
-        self.results.push_back(self.rows.finish(&plan, &sampled)?);
+        self.results.push_back((self.rows.finish(&plan, &sampled)?, self.clock));
         Ok(())
     }
 
     fn wait(&mut self) -> anyhow::Result<StepResult> {
-        self.results.pop_front().ok_or_else(|| anyhow::anyhow!("wait with no step submitted"))
+        let (result, at) = self.results.pop_front().ok_or_else(|| anyhow::anyhow!("wait with no step submitted"))?;
+        self.finished_at = at;
+        Ok(result)
     }
 
     fn step_seconds(&self) -> Option<f64> {
@@ -262,8 +274,15 @@ struct TraceReq {
     tail: usize,
     #[serde(default)]
     api_time: f64,
+    /// Sampled greedily with no grammar.
+    #[serde(default = "yes")]
+    greedy: bool,
     #[serde(default)]
     requests: Vec<TraceReq>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -288,6 +307,7 @@ pub(crate) struct SimReq {
     pub(crate) hash_ids: Vec<u64>,
     pub(crate) tail: usize,
     pub(crate) out: u32,
+    pub(crate) greedy: bool,
     /// Index of the request it follows and the gap after it, or the offset from session start.
     pub(crate) after: Option<usize>,
     pub(crate) gap: f64,
@@ -316,7 +336,7 @@ fn load_session(line: &str, max_gap: f64) -> anyhow::Result<(usize, Session)> {
                 Some(j) => r.t - (flat[j].t + flat[j].api_time),
                 None => r.t - t0,
             };
-            SimReq { hash_ids: r.hash_ids.clone(), tail: r.tail, out: r.out.max(1), after: dep, gap: gap.clamp(0.0, max_gap) }
+            SimReq { hash_ids: r.hash_ids.clone(), tail: r.tail, out: r.out.max(1), greedy: r.greedy, after: dep, gap: gap.clamp(0.0, max_gap) }
         })
         .collect();
     Ok((tr.block_size, Session { start: tr.start, reqs }))
@@ -369,7 +389,7 @@ pub fn traffic(sessions: &[Session], trace_block: usize) -> serde_json::Value {
 /// Recorded requests as sessions, their times counted from the first.
 pub fn recorded(reqs: &[crate::record::Recorded]) -> Vec<Session> {
     let t0 = reqs.iter().map(|r| r.t).fold(f64::INFINITY, f64::min);
-    reqs.iter().map(|r| Session { start: Some(r.t - t0), reqs: vec![SimReq { hash_ids: r.hash_ids.clone(), tail: r.tail, out: r.out.max(1), after: None, gap: 0.0 }] }).collect()
+    reqs.iter().map(|r| Session { start: Some(r.t - t0), reqs: vec![SimReq { hash_ids: r.hash_ids.clone(), tail: r.tail, out: r.out.max(1), greedy: r.greedy, after: None, gap: 0.0 }] }).collect()
 }
 
 /// Deterministic tokens for one hash block of one session.
@@ -502,6 +522,25 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Drafts drawn from the measured `shapes`: token 0 where the draft is right, as the simulated
+/// model samples, and 1 from its first wrong token.
+fn drafter(shapes: &[u64]) -> Box<dyn FnMut(usize) -> Vec<u32> + Send> {
+    let side = insystem_core::profile::MAX_DRAFTS + 1;
+    let shapes = shapes.to_vec();
+    let total: u64 = shapes.iter().sum();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    Box::new(move |k| {
+        if total == 0 {
+            return Vec::new();
+        }
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut at = (state >> 33) % total;
+        let cell = shapes.iter().position(|&n| if at < n { true } else { at -= n; false }).unwrap_or(0);
+        let (len, right) = (cell / side, cell % side);
+        (0..len.min(k)).map(|i| (i >= right) as u32).collect()
+    })
+}
+
 /// Replays `sessions` through the scheduler running `setup`, with `a`'s engines and step times.
 pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup: &Setup) -> anyhow::Result<SimReport> {
     let block_size = 16;
@@ -526,14 +565,18 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
     let shared = StoreIndex::handle(spec.store_blocks);
     let mut engines = Vec::with_capacity(a.engines);
     for _ in 0..a.engines.max(1) {
-        let exec = SimExecutor { rows: Rows::new(block_size, 1), spec: spec.clone(), cost: a.cost.clone(), clock: 0.0, busy: 0.0, last: 0.0, results: VecDeque::new() };
+        let mut rows = Rows::new(block_size, 1);
+        rows.drafter = Some(drafter(&a.cost.draft_shapes));
+        let exec = SimExecutor { rows, spec: spec.clone(), cost: a.cost.clone(), clock: 0.0, busy: 0.0, last: 0.0, results: VecDeque::new(), finished_at: 0.0 };
         let store = match a.store_scope {
             StoreScope::Engine => StoreIndex::handle(spec.store_blocks),
             StoreScope::Shared => shared.clone(),
         };
         let mut engine = Engine::with_store(cfg.clone(), exec, store)?;
         engine.sched.policy = Policy::new(setup.clone()).map_err(anyhow::Error::msg)?;
-        engine.sched.policy.max_drafts = 0;
+        if a.cost.draft_shapes.iter().all(|&n| n == 0) {
+            engine.sched.policy.max_drafts = 0;
+        }
         engines.push(engine);
     }
     let root = engines[0].sched.cfg.kv_root;
@@ -651,7 +694,7 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
             let id = next_id;
             next_id += 1;
             let n = prompt.len();
-            let req = Request { id, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: r.out, ignore_eos: true, ..Default::default() } };
+            let req = Request { id, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: r.out, ignore_eos: true, temperature: if r.greedy { 0.0 } else { 1.0 }, ..Default::default() } };
             match eng.add_request(req) {
                 Ok(()) => {
                     prompt_tokens += n as u64;
@@ -677,7 +720,9 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
         } else {
             stalled = 0;
         }
-        let now = eng.exec.clock;
+        // Tokens come out when their own step ends, which is before the clock when a later step
+        // is already submitted.
+        let now = eng.exec.finished_at;
         for o in outs {
             let Some(entry) = inflight.get_mut(&o.id) else { continue };
             if entry.3.is_none() && !o.new_tokens.is_empty() {
@@ -773,5 +818,28 @@ mod tests {
         assert_eq!(CostModel::lookup(&cost.decode_step, 9), 0.005);
         assert_eq!(CostModel::lookup(&cost.decode_step, 17), 0.02);
         assert_eq!(CostModel::lookup(&cost.decode_step, 128), 0.04);
+    }
+
+    #[test]
+    fn rows_take_drafts_as_often_as_was_measured() {
+        let line = r#"{"block_size": 16, "requests": [{"t": 0, "out": 64, "hash_ids": [1, 2], "api_time": 1}]}"#;
+        let sessions: Vec<Session> = (0..8).map(|_| load_session(line, 600.0).unwrap().1).collect();
+        let mut a = ReplayArgs::defaults();
+        a.concurrency = 4;
+        a.cost.decode_step = vec![(4, 0.004), (64, 0.004)];
+        let setup = Setup { values: insystem_core::Values { drafts: 4, ..Default::default() }, ..Default::default() };
+        let none = simulate(&sessions, 16, &a, &setup).unwrap();
+        // Every draft is 8 tokens long and wholly right: each step gives a row its token and 4 drafts.
+        let side = insystem_core::profile::MAX_DRAFTS + 1;
+        a.cost.draft_shapes = vec![0; side * side];
+        a.cost.draft_shapes[side * side - 1] = 1;
+        let all = simulate(&sessions, 16, &a, &setup).unwrap();
+        assert_eq!((none.output_tokens, all.output_tokens), (512, 512));
+        assert!(all.steps * 3 < none.steps, "{} steps with drafts, {} without", all.steps, none.steps);
+        // No draft is ever right: the steps are as many, and each costs its draft tokens.
+        a.cost.draft_shapes = vec![0; side * side];
+        a.cost.draft_shapes[side * (side - 1)] = 1;
+        let wrong = simulate(&sessions, 16, &a, &setup).unwrap();
+        assert_eq!(wrong.steps, none.steps);
     }
 }
