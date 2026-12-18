@@ -276,10 +276,15 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
     let mut planned = Instant::now();
     // Fixed at start: a drain also saves finished requests, without becoming a prefill engine.
     let role = if engine.sched.cfg.save_finished { KvRole::Prefill } else { KvRole::PrefillAndDecode };
+    // A mixture of experts reads fewer new experts per extra row as rows grow (D69).
+    let experts = engine.exec.spec().layers.iter().find_map(|l| match l.ffn {
+        insystem_model::FfnSpec::Moe { n_experts, top_k, .. } => Some((n_experts, top_k)),
+        _ => None,
+    });
     loop {
         if adapt.is_some_and(|d| planned.elapsed() >= d) {
             planned = Instant::now();
-            let next = insystem_core::profile::plan(&engine.sched.profile, plan.num_speculative_tokens);
+            let next = insystem_core::profile::plan(&engine.sched.profile, plan.num_speculative_tokens, experts);
             engine.sched.profile = WorkloadProfile::new();
             if next.num_speculative_tokens != plan.num_speculative_tokens {
                 let _ = apply(&mut engine, &mut plan, next);

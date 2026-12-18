@@ -736,3 +736,23 @@ memory for the same reason. The tier extends D31 rather than adding a path besid
 - Replay of 64 synthetic 12-turn sessions (16 at once, 40k-token cache, 20k-token store): hit
   rate 0.38 without the disk tier, 0.89 with 200k tokens of disk. The simulator charges disk
   loads as host loads, so its time to first token is optimistic.
+
+**D69. On a mixture of experts the plan fits step time to the experts a step reads** (extends
+D44). A decode step of a MoE model mostly reads expert weights (84% on gpt-oss, D60), and the
+experts B rows touch grow concavely: a fraction φ(B) = 1 − (1 − k/E)^B for top-k of E
+experts. A line fitted over 8 to 64 rows overcharges extra rows where φ saturates and
+undercharges them where it does not, so it picks the wrong depth.
+- For a model whose spec has MoE layers, step time is `a + b·rows + c·φ(rows)` (Evolving
+  Infra, arXiv 2611.12304), least squares with `b, c ≥ 0` (else the better one-slope fit) over
+  three or more buckets; with two, the line. Dense models fit the line as before.
+- A bucket's point is its mean rows (the profile now sums rows per bucket), not the geometric
+  midpoint: decode at 8 sequences is 8 rows, the midpoint of its bucket 6.3, and φ is steep
+  there (0.57 against 0.66 for E=32). Dense fits move too, toward the true slope.
+- Synthetic gpt-oss costs (20b: 1 ms + 5 ms·φ + 10 µs/row, E=32; 120b: 1.5 ms + 18 ms·φ +
+  20 µs/row, E=128; steps at 1x to 8x the sequences, drafts right with fixed probability):
+  over 1 to 64 sequences and 30 to 90% acceptance, the line's depth was off in 11 (20b) and 13
+  (120b) of 24 cases, losing up to 7% and 14% of the best rate; the MoE fit picked the
+  best depth in every case but where the 5% threshold kept the current one. Not yet measured
+  on a GPU.
+- Replay's cost model charges a fixed per-step time for weights (all experts read); with φ it
+  would charge small batches less, which matters only once replay simulates speculation.
