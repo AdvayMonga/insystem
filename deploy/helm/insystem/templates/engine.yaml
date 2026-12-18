@@ -8,6 +8,10 @@ data:
     {{- range $k, $v := .Values.engine.config }}
     {{ $k }} = {{ toJson $v }}
     {{- end }}
+  {{- with .Values.target }}
+  target.toml: |
+    {{- . | nindent 4 }}
+  {{- end }}
 ---
 # Engines as a StatefulSet behind a headless service: each has a stable name the router addresses.
 apiVersion: v1
@@ -59,6 +63,12 @@ spec:
             - --addr=0.0.0.0:8000
             - --log-json
             - --model=/model
+            {{- if .Values.target }}
+            - --target=/etc/insystem/target.toml
+            {{- end }}
+            {{- if .Values.library.pvc }}
+            - --library=/library
+            {{- end }}
             {{- if eq .Values.device "cuda" }}
             - --device=cuda
             - --kernels=/opt/insystem/kernels
@@ -93,6 +103,10 @@ spec:
               {{- end }}
             - name: config
               mountPath: /etc/insystem
+            {{- if .Values.library.pvc }}
+            - name: library
+              mountPath: /library
+            {{- end }}
             - name: shm
               mountPath: /dev/shm
       volumes:
@@ -114,6 +128,11 @@ spec:
         - name: shm
           emptyDir:
             medium: Memory
+        {{- if .Values.library.pvc }}
+        - name: library
+          persistentVolumeClaim:
+            claimName: {{ .Values.library.pvc }}
+        {{- end }}
       {{- with .Values.engine.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
       {{- end }}

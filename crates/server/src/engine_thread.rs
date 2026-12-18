@@ -190,6 +190,8 @@ pub struct Window {
 
 /// Most finished requests one window keeps.
 const WINDOW_REQUESTS: usize = 100_000;
+/// Most block hashes those requests hold together.
+const WINDOW_IDS: usize = 4_000_000;
 
 struct Track {
     arrived: Instant,
@@ -207,15 +209,21 @@ struct Live {
     tracks: HashMap<RequestId, Track>,
     measured: Measured,
     done: Vec<Recorded>,
+    /// Block hashes held by `done`.
+    ids: usize,
 }
 
 impl Live {
     fn output(&mut self, o: &RequestOutput) {
         let Some(t) = self.tracks.get_mut(&o.id) else { return };
         let now = Instant::now();
+        // A window nobody takes stops growing at `WINDOW_REQUESTS`.
+        let room = self.measured.ttft.len() < WINDOW_REQUESTS;
         if t.first.is_none() && !o.new_tokens.is_empty() {
             t.first = Some(now);
-            self.measured.ttft.push((now - t.arrived).as_secs_f64());
+            if room {
+                self.measured.ttft.push((now - t.arrived).as_secs_f64());
+            }
         }
         t.tokens += o.new_tokens.len() as u32;
         self.measured.output_tokens += o.new_tokens.len() as u64;
@@ -224,11 +232,12 @@ impl Live {
         }
         let t = self.tracks.remove(&o.id).expect("tracked");
         let Some(first) = t.first else { return };
-        if t.tokens > 1 {
+        if t.tokens > 1 && self.measured.gaps.len() < WINDOW_REQUESTS {
             self.measured.gaps.push((now - first).as_secs_f64() / (t.tokens - 1) as f64);
         }
         self.measured.requests += 1;
-        if self.done.len() < WINDOW_REQUESTS {
+        if self.done.len() < WINDOW_REQUESTS && self.ids + t.hash_ids.len() <= WINDOW_IDS {
+            self.ids += t.hash_ids.len();
             self.done.push(Recorded { t: (t.arrived - self.start).as_secs_f64(), out: t.tokens, hash_ids: t.hash_ids, tail: t.tail });
         }
     }
@@ -347,7 +356,7 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
     let mut log = EventLog { events: VecDeque::new(), next: 0 };
     let mut version = 0u64;
     let now = Instant::now();
-    let mut live = Live { on: record, start: now, since: now, tracks: HashMap::new(), measured: Measured::default(), done: Vec::new() };
+    let mut live = Live { on: record, start: now, since: now, tracks: HashMap::new(), measured: Measured::default(), done: Vec::new(), ids: 0 };
     loop {
         let mut cmds = Vec::new();
         if !engine.has_work() {
@@ -427,6 +436,7 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                     measured.seconds = (now - live.since).as_secs_f64();
                     measured.busy_seconds = profile.step_seconds.iter().sum();
                     live.since = now;
+                    live.ids = 0;
                     let _ = reply.send(Window { measured, requests: std::mem::take(&mut live.done), profile, facts: facts(&engine), setup: engine.sched.policy.setup().clone(), version });
                 }
                 Cmd::KvEvents { after, reply } => {

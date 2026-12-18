@@ -12,6 +12,20 @@ model:
   hostPath: ""
   subPath: ""
 
+# What the deployment is for, as the target file's TOML text, e.g.
+#   target: |
+#     maximize = "tokens_per_dollar"
+#     price_per_gpu_hour = 3.5
+#     [limits]
+#     first_token_ms_p90 = 500
+target: ""
+
+# The setup library: a PVC every engine mounts at /library (ReadWriteMany for more than one
+# replica). With it each engine scores its serving against the target and switches among the
+# saved setups.
+library:
+  pvc: ""
+
 engine:
   replicas: 1
   # Engine settings, written to the engine's config file: flag names as keys, e.g.
