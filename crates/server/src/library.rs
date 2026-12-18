@@ -26,7 +26,7 @@ use crate::target::{Score, Target};
 /// Step times measured on an engine, as `replay` takes them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cost {
-    /// Seconds of a step that only decodes, by the most rows of its size.
+    /// Seconds of a step that only decodes, by its decode tokens: the mean of each size measured.
     pub decode_step: Vec<(usize, f64)>,
     /// Seconds a step that also computes prompt tokens takes before those tokens' own time.
     pub mixed_step: Vec<(usize, f64)>,
@@ -60,15 +60,21 @@ impl Cost {
         let buckets = window.pure_count.len().max(lifetime.pure_count.len());
         let draft_shapes = [window, lifetime].into_iter().map(|p| &p.draft_shapes).find(|s| s.iter().any(|&n| n > 0)).cloned().unwrap_or_default();
         let mut cost = Cost { prefill_token_s, draft_shapes, ..Default::default() };
+        // The mean decode tokens of the steps counted in a bucket, or the most it holds.
+        let rows = |sum: &[u64], count: &[u64], b: usize| match sum.get(b) {
+            Some(&s) if s > 0 => (s as f64 / count[b] as f64).round().max(1.0) as usize,
+            _ => bucket_rows(b),
+        };
         for b in 0..buckets {
             if let Some(t) = pure(b) {
-                cost.decode_step.push((bucket_rows(b), t));
+                let p = if window.pure_count.get(b).copied().unwrap_or(0) > 0 { window } else { lifetime };
+                cost.decode_step.push((rows(&p.pure_rows, &p.pure_count, b), t));
             }
             let mixed = [window, lifetime].into_iter().find(|p| p.mixed_count.get(b).copied().unwrap_or(0) > 0);
             if let Some(p) = mixed {
                 let n = p.mixed_count[b] as f64;
                 let base = p.mixed_seconds[b] / n - prefill_token_s.unwrap_or(0.0) * p.mixed_tokens[b] / n;
-                cost.mixed_step.push((bucket_rows(b), base.max(pure(b).unwrap_or(0.0))));
+                cost.mixed_step.push((rows(&p.mixed_rows, &p.mixed_count, b), base.max(pure(b).unwrap_or(0.0))));
             }
         }
         cost
@@ -241,10 +247,10 @@ mod tests {
         l.record_shape(3, 0, 0.004);
         l.record_shape(0, 1000, 0.1);
         let c = Cost::learned(&w, &l);
-        assert_eq!(c.decode_step, vec![(4, 0.004), (64, 0.010)]);
+        assert_eq!(c.decode_step, vec![(3, 0.004), (60, 0.010)]);
         // With no step of prompt tokens alone, their time is what they added to mixed steps.
         assert!((c.prefill_token_s.unwrap() - 0.0002).abs() < 1e-12);
-        assert!((c.mixed_step[0].1 - 0.010).abs() < 1e-12 && c.mixed_step[0].0 == 64);
+        assert!((c.mixed_step[0].1 - 0.010).abs() < 1e-12 && c.mixed_step[0].0 == 60);
         assert_eq!(Cost::learned(&l, &l).prefill_token_s, Some(0.0001));
     }
 

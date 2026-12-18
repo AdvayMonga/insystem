@@ -142,9 +142,9 @@ pub struct CostModel {
     /// Host link bandwidth for store loads and saves.
     #[arg(long, default_value_t = 25e9)]
     pub link_bytes_per_s: f64,
-    /// Measured decode step times, `rows:seconds` each (`16:0.0055,64:0.0217`): a step's
-    /// one-token sequences cost the time of the smallest listed size that holds them, in place
-    /// of their modelled time.
+    /// Measured decode step times, `tokens:seconds` each (`16:0.0055,64:0.0217`): a step's
+    /// decode tokens cost the time on the line through the listed sizes around them, in place of
+    /// their modelled time.
     #[arg(long, value_delimiter = ',', value_parser = parse_step)]
     pub decode_step: Vec<(usize, f64)>,
     /// Measured times of steps that decode and prefill together, by one-token sequences, as
@@ -197,15 +197,19 @@ impl CostModel {
         modelled + Self::lookup(if mixed { &self.mixed_step } else { &self.decode_step }, decoding) + moved / self.link_bytes_per_s
     }
 
-    /// The time `table` gives a step of `rows` one-token sequences: that of the smallest listed
-    /// size that holds them, or the largest size's time in proportion past it.
+    /// The time `table` gives a step of `rows` decode tokens: on the line between the listed
+    /// sizes around it; the smallest size's time below it; past the largest, in proportion.
     fn lookup(table: &[(usize, f64)], rows: usize) -> f64 {
         if rows == 0 {
             return 0.0;
         }
-        match table.iter().filter(|(n, _)| *n >= rows).min_by_key(|(n, _)| *n) {
-            Some(&(_, t)) => t,
-            None => table.iter().max_by_key(|(n, _)| *n).map_or(0.0, |&(n, t)| t * rows as f64 / n as f64),
+        let below = table.iter().filter(|(n, _)| *n <= rows).max_by_key(|(n, _)| *n);
+        let above = table.iter().filter(|(n, _)| *n >= rows).min_by_key(|(n, _)| *n);
+        match (below, above) {
+            (Some(&(a, ta)), Some(&(b, tb))) if b > a => ta + (tb - ta) * (rows - a) as f64 / (b - a) as f64,
+            (_, Some(&(_, t))) => t,
+            (Some(&(n, t)), None) => t * rows as f64 / n as f64,
+            (None, None) => 0.0,
         }
     }
 }
@@ -812,11 +816,11 @@ mod tests {
     }
 
     #[test]
-    fn a_decode_step_costs_the_smallest_measured_size_that_holds_it() {
+    fn a_decode_step_costs_the_time_between_the_measured_sizes_around_it() {
         let cost = Cli::parse_from(["x", "--decode-step", "16:0.005,64:0.02"]).cost;
         assert_eq!(CostModel::lookup(&cost.decode_step, 0), 0.0);
         assert_eq!(CostModel::lookup(&cost.decode_step, 9), 0.005);
-        assert_eq!(CostModel::lookup(&cost.decode_step, 17), 0.02);
+        assert!((CostModel::lookup(&cost.decode_step, 40) - 0.0125).abs() < 1e-12);
         assert_eq!(CostModel::lookup(&cost.decode_step, 128), 0.04);
     }
 

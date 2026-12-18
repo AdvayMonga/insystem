@@ -42,6 +42,11 @@ pub struct WorkloadProfile {
     /// Per bucket, the prompt tokens of the steps that also computed some.
     #[serde(default)]
     pub mixed_tokens: Vec<f64>,
+    /// Per bucket, the decode tokens of the steps that only decoded, and of the others.
+    #[serde(default)]
+    pub pure_rows: Vec<u64>,
+    #[serde(default)]
+    pub mixed_rows: Vec<u64>,
     /// Steps that computed prompt tokens and decoded nothing: their count, time and tokens.
     #[serde(default)]
     pub prefill_count: u64,
@@ -86,6 +91,8 @@ impl WorkloadProfile {
             mixed_count: vec![0; BUCKETS],
             mixed_seconds: vec![0.0; BUCKETS],
             mixed_tokens: vec![0.0; BUCKETS],
+            pure_rows: vec![0; BUCKETS],
+            mixed_rows: vec![0; BUCKETS],
             prefill_count: 0,
             prefill_seconds: 0.0,
             prefill_tokens: 0,
@@ -116,9 +123,13 @@ impl WorkloadProfile {
             return;
         }
         let b = bucket(decode).min(BUCKETS - 1);
-        let (count, time) = if prefill_tokens == 0 { (&mut self.pure_count, &mut self.pure_seconds) } else { (&mut self.mixed_count, &mut self.mixed_seconds) };
+        let (count, time, rows) = if prefill_tokens == 0 { (&mut self.pure_count, &mut self.pure_seconds, &mut self.pure_rows) } else { (&mut self.mixed_count, &mut self.mixed_seconds, &mut self.mixed_rows) };
         count[b] += 1;
         time[b] += seconds;
+        if rows.len() < BUCKETS {
+            rows.resize(BUCKETS, 0);
+        }
+        rows[b] += decode as u64;
         if prefill_tokens > 0 {
             self.mixed_tokens[b] += prefill_tokens as f64;
         }
@@ -176,6 +187,12 @@ impl WorkloadProfile {
         each(&mut self.mixed_count, &other.mixed_count);
         each(&mut self.mixed_seconds, &other.mixed_seconds);
         each(&mut self.mixed_tokens, &other.mixed_tokens);
+        for (mine, theirs) in [(&mut self.pure_rows, &other.pure_rows), (&mut self.mixed_rows, &other.mixed_rows)] {
+            if mine.len() < theirs.len() {
+                mine.resize(theirs.len(), 0);
+            }
+            each(mine, theirs);
+        }
         self.decode_steps += other.decode_steps;
         self.decode_seqs += other.decode_seqs;
         self.prefill_count += other.prefill_count;

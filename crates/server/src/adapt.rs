@@ -41,6 +41,8 @@ pub struct AdaptConfig {
     pub keep: Duration,
 }
 
+/// Windows of recent requests a replay runs, so that few of them are cut off at its ends.
+const REPLAY_WINDOWS: f64 = 3.0;
 /// Most recent requests kept for a search.
 const KEEP_REQUESTS: usize = 50_000;
 /// Most block hashes those requests hold together.
@@ -159,7 +161,9 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
         did = "accepted";
     } else {
         let saved: Vec<Setup> = cfg.library.entries()?.into_iter().map(|e| e.setup).filter(|s| *s != w.setup && !st.rejected.iter().any(|(r, _)| r == s)).collect();
-        let (requests, facts, current, target) = (w.requests.clone(), w.facts, w.setup.clone(), cfg.target);
+        let newest = st.recent.back().map_or(0.0, |r| r.t);
+        let requests: Vec<Recorded> = st.recent.iter().filter(|r| r.t >= newest - REPLAY_WINDOWS * cfg.every.as_secs_f64()).cloned().collect();
+        let (facts, current, target) = (w.facts, w.setup.clone(), cfg.target);
         let sim_cost = cost.clone();
         // The replays run off the serving threads.
         let scores = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(Setup, Option<Score>)>> {
