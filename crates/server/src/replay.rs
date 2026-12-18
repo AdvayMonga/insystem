@@ -73,6 +73,9 @@ pub struct ReplayArgs {
     /// requests are sent again through the router.
     #[arg(long)]
     pub fail_at: Option<f64>,
+    /// Steps each engine keeps in flight.
+    #[arg(long, default_value_t = 1)]
+    pub pipeline_depth: usize,
     /// The setup the scheduler runs (JSON: `values`, `script`); none for the default values.
     #[arg(long)]
     pub setup: Option<PathBuf>,
@@ -515,7 +518,7 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
         enable_prefix_caching: true,
         eos_token_ids: vec![],
         num_speculative_tokens: 0,
-        pipeline_depth: 1,
+        pipeline_depth: a.pipeline_depth.max(1),
         publish_kv_events: false,
         decode_reserve_tokens: a.decode_reserve_tokens,
         save_finished: false,
@@ -589,6 +592,9 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
     let mut shifts: VecDeque<(f64, usize)> = a.concurrency_at.iter().copied().collect();
     let (mut cap, mut surplus) = (a.concurrency, 0usize);
     let total: usize = sessions.iter().map(|s| s.reqs.len()).sum();
+    // Every step computes a token, so a replay that outlasts its tokens several times over is stuck.
+    let step_limit = 10_000 + 8 * sessions.iter().flat_map(|s| &s.reqs).map(|r| (r.hash_ids.len() * trace_block + r.tail + r.out as usize) as u64).sum::<u64>();
+    let mut steps = 0u64;
     let load = |e: &Engine<SimExecutor>| e.sched.num_running() + e.sched.num_waiting();
     let mut alive = vec![true; engines.len()];
     while done + skipped < total {
@@ -663,6 +669,8 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
         let eng = &mut engines[e];
         let before = eng.stats.steps;
         let outs = eng.step()?;
+        steps += 1;
+        anyhow::ensure!(steps <= step_limit, "the replay did not finish in {step_limit} steps");
         if eng.stats.steps == before {
             stalled += 1;
             anyhow::ensure!(stalled < 1000, "engine {e} stalled: {} running, {} waiting, free blocks {:?}, clock {:.1}s", eng.sched.num_running(), eng.sched.num_waiting(), eng.sched.kv.num_free(), eng.exec.clock);

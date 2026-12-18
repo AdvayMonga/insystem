@@ -108,6 +108,10 @@ pub struct EngineArgs {
     /// 2, 4, 8, then every 16. `max_num_seqs` is always one.
     #[arg(long, value_delimiter = ',')]
     pub decode_menu: Vec<usize>,
+    /// The setup the engine starts with (JSON: `name`, `values`, `script`); without it `serve`
+    /// takes the library's current setup, and otherwise the default values answer.
+    #[arg(long)]
+    pub setup: Option<PathBuf>,
     /// Requests the server holds beyond `max_num_seqs` (serve only); more are answered 429.
     #[arg(long, default_value_t = 1024)]
     pub max_queued_requests: usize,
@@ -166,7 +170,8 @@ pub struct EngineArgs {
     /// Time every op of the forward pass.
     #[arg(long)]
     pub profile: bool,
-    /// Draft tokens per greedy sequence per step, proposed by n-gram lookup (0 = off).
+    /// Draft tokens per greedy sequence per step, proposed by n-gram lookup (0 = off). A setup's
+    /// own `drafts` takes its place.
     #[arg(long, default_value_t = 0)]
     pub num_speculative_tokens: usize,
     /// Steps in flight: 2 schedules the next step while one runs. Defaults to 2 on CUDA and 1 on
@@ -284,6 +289,11 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
         },
         exec,
     )?;
+    if let Some(f) = &a.setup {
+        let setup: insystem_core::Setup = serde_json::from_str(&std::fs::read_to_string(f)?)?;
+        log::info("setup", serde_json::json!({"setup": setup}));
+        engine.sched.policy = insystem_core::Policy::new(setup).map_err(anyhow::Error::msg)?;
+    }
     engine.step_log = step_log.map(|f| Box::new(std::io::LineWriter::new(f)) as _);
     Ok(engine)
 }

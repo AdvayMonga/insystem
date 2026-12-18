@@ -6,7 +6,8 @@
 //! change of setup, its own or one posted to `/admin/setup`, is compared with the window before
 //! it, and the change is undone when the score fell. Rarely: when the score has stayed below
 //! the score the setup had when it was accepted, it keeps the recent traffic in the library and
-//! writes the flag that asks for a search, at most once per `search_min_gap`.
+//! writes the flag that asks for a search, at most once per `search_min_gap`. A setup that was
+//! undone is not switched to again for that long.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -42,6 +43,8 @@ pub struct AdaptConfig {
 
 /// Most recent requests kept for a search.
 const KEEP_REQUESTS: usize = 50_000;
+/// Most block hashes those requests hold together.
+const KEEP_IDS: usize = 4_000_000;
 
 /// A change of setup waiting for its first whole window.
 struct Trial {
@@ -57,10 +60,14 @@ struct State {
     /// The setup and score of the last window that had requests.
     last: Option<(Setup, Score)>,
     trial: Option<Trial>,
+    /// Setups undone, and when.
+    rejected: Vec<(Setup, Instant)>,
     /// The score the current setup had when it was accepted.
     reference: Option<Score>,
     low: u32,
     searched: Option<Instant>,
+    /// Set when the loop itself applied a setup in the last step.
+    applied: bool,
     counts: Counts,
 }
 
@@ -79,13 +86,23 @@ pub type Status = Arc<Mutex<Value>>;
 pub async fn run(engine: EngineHandle, cfg: AdaptConfig, status: Status) {
     let mut st = State::default();
     let mut tick = tokio::time::interval(cfg.every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
     loop {
         tick.tick().await;
         let Ok(w) = engine.window().await else { return };
+        let version = st.seen_version;
         match step(&engine, &cfg, &mut st, w).await {
             Ok(report) => *status.lock().expect("status lock") = report,
             Err(e) => crate::log::warn("adapt", json!({"error": format!("{e:#}")})),
+        }
+        if st.seen_version != version && st.applied {
+            // The loop changed the setup: the next window starts now, whole under the new one.
+            st.applied = false;
+            if engine.window().await.is_err() {
+                return;
+            }
+            tick.reset();
         }
     }
 }
@@ -93,6 +110,7 @@ pub async fn run(engine: EngineHandle, cfg: AdaptConfig, status: Status) {
 async fn apply(engine: &EngineHandle, st: &mut State, setup: Setup) -> anyhow::Result<()> {
     let version = engine.set_setup(setup).await.map_err(|_| anyhow::anyhow!("engine stopped"))?.map_err(anyhow::Error::msg)?;
     st.seen_version = version;
+    st.applied = true;
     Ok(())
 }
 
@@ -103,14 +121,16 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
     let cost = Cost::learned(&w.profile, lifetime);
     let horizon = w.requests.iter().map(|r| r.t).fold(0.0, f64::max) - cfg.keep.as_secs_f64();
     st.recent.extend(w.requests.iter().cloned());
-    while st.recent.len() > KEEP_REQUESTS || st.recent.front().is_some_and(|r| r.t < horizon) {
-        st.recent.pop_front();
+    let mut ids: usize = st.recent.iter().map(|r| r.hash_ids.len()).sum();
+    while st.recent.len() > KEEP_REQUESTS || ids > KEEP_IDS || st.recent.front().is_some_and(|r| r.t < horizon) {
+        ids -= st.recent.pop_front().map_or(0, |r| r.hash_ids.len());
     }
-    let changed = w.version != st.seen_version;
-    st.seen_version = w.version;
     if w.measured.requests == 0 {
         return Ok(json!({"counts": st.counts, "setup": w.setup, "idle": true}));
     }
+    let changed = w.version != st.seen_version;
+    st.seen_version = w.version;
+    st.rejected.retain(|(_, at)| at.elapsed() < cfg.search_min_gap);
     let live = cfg.target.score(&w.measured);
     let mut did = "kept";
     let mut replayed = Vec::new();
@@ -124,18 +144,19 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
         if t.before.beats(&live, 0.0) {
             crate::log::info("setup undone", json!({"setup": w.setup.name, "before": t.before, "after": live, "back_to": t.prev.name}));
             apply(engine, st, t.prev.clone()).await?;
+            st.rejected.push((w.setup.clone(), Instant::now()));
             st.counts.undone += 1;
             st.last = Some((t.prev, t.before));
             return Ok(json!({"counts": st.counts, "setup": st.last.as_ref().map(|l| &l.0), "live": live, "did": "undone"}));
         }
-        if !w.setup.name.is_empty() && cfg.library.entries()?.iter().any(|e| e.setup.name == w.setup.name) {
+        if !w.setup.name.is_empty() && cfg.library.entries().unwrap_or_default().iter().any(|e| e.setup.name == w.setup.name) {
             cfg.library.set_current(&w.setup.name)?;
         }
         st.reference = Some(live);
         st.low = 0;
         did = "accepted";
     } else {
-        let saved: Vec<Setup> = cfg.library.entries()?.into_iter().map(|e| e.setup).filter(|s| *s != w.setup).collect();
+        let saved: Vec<Setup> = cfg.library.entries()?.into_iter().map(|e| e.setup).filter(|s| *s != w.setup && !st.rejected.iter().any(|(r, _)| r == s)).collect();
         let (requests, facts, current, target) = (w.requests.clone(), w.facts, w.setup.clone(), cfg.target);
         let sim_cost = cost.clone();
         // The replays run off the serving threads.
@@ -161,11 +182,11 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
                 st.low = if reference.beats(&live, cfg.search_drop) { st.low + 1 } else { 0 };
                 if st.low >= cfg.search_after && st.searched.is_none_or(|t| t.elapsed() >= cfg.search_min_gap) {
                     let recent: Vec<Recorded> = st.recent.iter().cloned().collect();
-                    let path = cfg.library.want_search(&recent, &w.facts, &cost, json!({"setup": w.setup, "score": live, "reference": reference, "target": cfg.target}))?;
+                    let (library, facts, kept, note) = (cfg.library.clone(), w.facts, cost.clone(), json!({"setup": w.setup, "score": live, "reference": reference, "target": cfg.target}));
+                    let path = tokio::task::spawn_blocking(move || library.want_search(&recent, &facts, &kept, note)).await??;
                     crate::log::info("search wanted", json!({"recording": path, "score": live, "reference": reference}));
                     launch(cfg, &path);
                     st.searched = Some(Instant::now());
-                    st.reference = Some(live);
                     st.low = 0;
                     st.counts.searches += 1;
                     did = "search wanted";

@@ -97,6 +97,8 @@ const MAX_OPERATIONS: u64 = 20_000;
 const MAX_FAILURES: u32 = 8;
 /// Steps a request waits, with room to run it, before it is admitted whatever the policy says.
 pub const MAX_WAITED_STEPS: usize = 256;
+/// Prompts under way are given at least this share of a step's tokens: one in this many.
+pub const MIN_PROMPT_SHARE: usize = 16;
 
 /// A setup ready to answer: its script compiled.
 pub struct Policy {
@@ -155,8 +157,10 @@ impl Policy {
         &self.setup
     }
 
-    /// The choice for a step with facts `f`, held to what the engine allows: a request that has
-    /// waited `MAX_WAITED_STEPS` is admitted, and its prompt gets tokens.
+    /// The choice for a step with facts `f`, held to what the engine allows. With nothing
+    /// running, or once a request has waited `MAX_WAITED_STEPS` or no request was admitted for
+    /// that long, at least one is admitted and its prompt gets a `MIN_PROMPT_SHARE`th of a step's
+    /// tokens beyond what prompts under way have left. Prompts under way always get that share.
     pub fn choose(&mut self, f: &StepFacts) -> StepChoice {
         let mut c = self.setup.values.choose(f);
         if self.failures < MAX_FAILURES {
@@ -177,12 +181,13 @@ impl Policy {
             }
         }
         c.drafts = c.drafts.min(self.max_drafts);
-        if f.running == 0 || f.waited_steps >= MAX_WAITED_STEPS {
+        let overdue = f.waiting > 0 && (f.waited_steps >= MAX_WAITED_STEPS || f.steps_since_admission >= MAX_WAITED_STEPS);
+        let share = (f.max_step_tokens / MIN_PROMPT_SHARE).max(1);
+        if f.running == 0 || overdue {
             c.admit = c.admit.max(1);
-            c.prompt_tokens = c.prompt_tokens.max(1);
-        }
-        if f.prompts_under_way > 0 && f.decode_rows == 0 {
-            c.prompt_tokens = c.prompt_tokens.max(1);
+            c.prompt_tokens = c.prompt_tokens.max(f.prompt_tokens_left.saturating_add(share));
+        } else if f.prompts_under_way > 0 {
+            c.prompt_tokens = c.prompt_tokens.max(share);
         }
         c
     }
@@ -246,11 +251,13 @@ mod tests {
         let mut p = Policy::new(Setup { script: Some("fn step(f) { #{admit: 0, prompt_tokens: 0, drafts: 99} }".into()), ..Default::default() }).unwrap();
         assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: 0, drafts: MAX_DRAFTS });
         let starved = p.choose(&StepFacts { waited_steps: MAX_WAITED_STEPS, ..facts() });
-        assert_eq!((starved.admit, starved.prompt_tokens), (1, 1));
+        assert_eq!((starved.admit, starved.prompt_tokens), (1, 128));
+        let unadmitted = p.choose(&StepFacts { steps_since_admission: MAX_WAITED_STEPS, ..facts() });
+        assert_eq!((unadmitted.admit, unadmitted.prompt_tokens), (1, 128));
         let idle = p.choose(&StepFacts { running: 0, decode_rows: 0, ..facts() });
-        assert_eq!((idle.admit, idle.prompt_tokens), (1, 1));
-        // A prompt under way with nothing decoding is not left without tokens.
-        assert_eq!(p.choose(&StepFacts { decode_rows: 0, prompts_under_way: 1, ..facts() }).prompt_tokens, 1);
+        assert_eq!((idle.admit, idle.prompt_tokens), (1, 128));
+        // A prompt under way keeps a share of each step.
+        assert_eq!(p.choose(&StepFacts { prompts_under_way: 1, ..facts() }).prompt_tokens, 2048 / MIN_PROMPT_SHARE);
     }
 
     #[test]

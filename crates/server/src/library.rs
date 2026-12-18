@@ -9,8 +9,8 @@
 //! search-wanted.json   written when the score fell and stayed down
 //! ```
 //!
-//! A setup added to the library replaces every saved setup it is no worse than on that setup's
-//! own recording, so the library holds one setup per kind of traffic and nothing else.
+//! A setup added to the library replaces every saved setup it beats on that setup's own
+//! recording, so the library holds one setup per kind of traffic and nothing else.
 
 use std::path::{Path, PathBuf};
 
@@ -80,6 +80,7 @@ pub fn sim_args(facts: &EngineFacts, cost: &Cost) -> ReplayArgs {
     a.decode_reserve_tokens = facts.decode_reserve_tokens;
     a.kv_tokens = facts.kv_tokens;
     a.store_tokens = facts.store_tokens;
+    a.pipeline_depth = facts.pipeline_depth;
     a.cost.decode_step = cost.decode_step.clone();
     a.cost.mixed_step = cost.mixed_step.clone();
     a.cost.prefill_token_s = cost.prefill_token_s;
@@ -134,8 +135,9 @@ impl Library {
         replay::load(&self.dir.join("setups").join(format!("{}.jsonl", file_name(name))), 0, f64::INFINITY)
     }
 
-    /// Saves `entry` with its `recording`, removing every saved setup it is no worse than on
-    /// that setup's own recording. Returns the names removed.
+    /// Saves `entry` with its `recording`, removing every saved setup it beats in a replay of
+    /// that setup's own recording; when one of those was the current setup, `entry` becomes it.
+    /// Returns the names removed.
     pub fn add(&self, entry: &Entry, recording: &[Recorded], target: &Target) -> anyhow::Result<Vec<String>> {
         anyhow::ensure!(!entry.setup.name.is_empty(), "a saved setup needs a name");
         let mut removed = Vec::new();
@@ -147,7 +149,7 @@ impl Library {
             let args = sim_args(&old.facts, &old.cost);
             let (new, kept) = (sim_score(&sessions, block, &args, &entry.setup, target)?, sim_score(&sessions, block, &args, &old.setup, target)?);
             if let (Some(new), Some(kept)) = (new, kept) {
-                if !kept.beats(&new, 0.0) {
+                if new.beats(&kept, 0.0) {
                     self.remove(&old.setup.name)?;
                     removed.push(old.setup.name);
                 }
@@ -155,7 +157,13 @@ impl Library {
         }
         let stem = self.dir.join("setups").join(file_name(&entry.setup.name));
         crate::record::write(&stem.with_extension("jsonl"), recording, entry.facts.block_size)?;
-        std::fs::write(stem.with_extension("json"), serde_json::to_string_pretty(entry)?)?;
+        // The entry appears whole: written beside its name, then renamed.
+        let tmp = stem.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(entry)?)?;
+        std::fs::rename(&tmp, stem.with_extension("json"))?;
+        if self.current().is_some_and(|c| removed.contains(&c)) {
+            self.set_current(&entry.setup.name)?;
+        }
         Ok(removed)
     }
 
@@ -179,6 +187,13 @@ impl Library {
     /// it, and writes the flag that asks for one. Returns the recording's path.
     pub fn want_search(&self, recording: &[Recorded], facts: &EngineFacts, cost: &Cost, note: serde_json::Value) -> anyhow::Result<PathBuf> {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        // Only the newest recordings are kept.
+        let mut old: Vec<PathBuf> = std::fs::read_dir(self.dir.join("recordings"))?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
+        old.sort();
+        for p in old.iter().rev().skip(KEPT_RECORDINGS - 1) {
+            let _ = std::fs::remove_file(p);
+            let _ = std::fs::remove_file(p.with_extension("json"));
+        }
         let path = self.dir.join("recordings").join(format!("{t}.jsonl"));
         crate::record::write(&path, recording, facts.block_size)?;
         std::fs::write(path.with_extension("json"), serde_json::to_string_pretty(&Meta { facts: *facts, cost: cost.clone() })?)?;
@@ -186,6 +201,9 @@ impl Library {
         Ok(path)
     }
 }
+
+/// Recordings kept for searches.
+const KEPT_RECORDINGS: usize = 4;
 
 /// What a recording was measured on: the file beside it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -204,7 +222,7 @@ mod tests {
     }
 
     fn entry(name: &str, admit_every: usize) -> Entry {
-        let facts = EngineFacts { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, decode_reserve_tokens: 64, kv_tokens: 200_000, store_tokens: 0, block_size: 16, vocab_size: 1000 };
+        let facts = EngineFacts { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, decode_reserve_tokens: 64, kv_tokens: 200_000, store_tokens: 0, block_size: 16, vocab_size: 1000, pipeline_depth: 1 };
         let cost = Cost { decode_step: vec![(1, 0.002), (64, 0.008)], mixed_step: vec![(64, 0.02)], prefill_token_s: Some(0.0001) };
         Entry { setup: Setup { name: name.into(), values: Values { admit_every, ..Default::default() }, script: None }, score: None, facts, cost }
     }
@@ -226,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn a_setup_replaces_the_ones_it_is_no_worse_than() {
+    fn a_setup_replaces_the_ones_it_beats() {
         let dir = std::env::temp_dir().join(format!("insystem-library-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::open(&dir).unwrap();
@@ -234,7 +252,9 @@ mod tests {
         // On this recording, admitting on every step scores higher than on every eighth.
         let steady = recording(600, 0.004);
         assert!(lib.add(&entry("gather", 8), &steady, &target).unwrap().is_empty());
+        lib.set_current("gather").unwrap();
         assert_eq!(lib.add(&entry("plain", 1), &steady, &target).unwrap(), vec!["gather".to_string()]);
+        assert_eq!(lib.current().as_deref(), Some("plain"));
         assert_eq!(lib.add(&entry("gather", 8), &steady, &target).unwrap(), Vec::<String>::new());
         let names: Vec<String> = lib.entries().unwrap().into_iter().map(|e| e.setup.name).collect();
         assert_eq!(names, ["gather", "plain"]);

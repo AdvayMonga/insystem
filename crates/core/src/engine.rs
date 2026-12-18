@@ -231,6 +231,11 @@ impl<E: Executor> Engine<E> {
         self.sched.take_events()
     }
 
+    /// Steps kept in flight.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
     pub fn has_work(&self) -> bool {
         self.sched.has_work() || !self.sched.aborted.is_empty()
     }

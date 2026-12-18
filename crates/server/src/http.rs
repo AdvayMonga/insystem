@@ -95,10 +95,6 @@ pub struct ServeArgs {
     ssl_keyfile: Option<std::path::PathBuf>,
     #[arg(long, requires = "ssl_keyfile")]
     ssl_certfile: Option<std::path::PathBuf>,
-    /// The setup the engine starts with (JSON: `name`, `values`, `script`); without it, the
-    /// library's current setup, or the default values.
-    #[arg(long)]
-    setup: Option<std::path::PathBuf>,
     /// What the deployment is for (TOML: `maximize`, `price_per_gpu_hour`, `[limits]`).
     #[arg(long)]
     target: Option<std::path::PathBuf>,
@@ -174,12 +170,9 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let target = opts.target.as_deref().map(crate::target::Target::load).transpose()?.unwrap_or_default();
     let library = opts.library.as_deref().map(crate::library::Library::open).transpose()?;
     let saved = |lib: &crate::library::Library| lib.current().and_then(|name| lib.entries().ok()?.into_iter().find(|e| e.setup.name == name)).map(|e| e.setup);
-    let first: Option<Setup> = match &opts.setup {
-        Some(f) => Some(serde_json::from_str(&std::fs::read_to_string(f)?)?),
-        None => library.as_ref().and_then(saved),
-    };
+    // Without `--setup`, the library's current setup.
     let mut engine = engine;
-    if let Some(setup) = first {
+    if let Some(setup) = library.as_ref().filter(|_| args.setup.is_none()).and_then(saved) {
         log::info("setup", json!({"setup": setup}));
         engine.sched.policy = Policy::new(setup).map_err(anyhow::Error::msg)?;
     }

@@ -175,6 +175,13 @@ pub struct EngineFacts {
     pub store_tokens: usize,
     pub block_size: usize,
     pub vocab_size: usize,
+    /// Steps the engine keeps in flight.
+    #[serde(default = "one")]
+    pub pipeline_depth: usize,
+}
+
+fn one() -> usize {
+    1
 }
 
 /// A stretch of serving: what it measured, the requests that finished in it, the step times
@@ -256,6 +263,7 @@ fn facts(engine: &ServerEngine) -> EngineFacts {
         store_tokens: spec.store_blocks * spec.block_size,
         block_size: spec.block_size,
         vocab_size: engine.exec.spec().vocab_size,
+        pipeline_depth: engine.depth(),
     }
 }
 

@@ -157,11 +157,13 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
     let gate = a.gate.as_deref().map(|url| Gate::new(url, a.api_key.clone()));
     let mut baseline = Setup::default();
     let mut baseline_run = None;
+    // Each search keeps its prompts apart from the cache of the ones before it.
+    let salt = format!("search-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis());
     if let Some(g) = &gate {
         // A tenth of the traffic first, unmeasured, so no measured run is the engine's first.
         baseline = g.current().await?.0;
         let warm = Arc::new(sessions[..sessions.len().div_ceil(10)].to_vec());
-        g.run(&baseline, warm, block, a.concurrency, "search-warm", &target).await?;
+        g.run(&baseline, warm, block, a.concurrency, &format!("{salt}-warm"), &target).await?;
     }
     let beside = a.traces.with_extension("json");
     let meta: Meta = match a.meta.clone().or_else(|| beside.is_file().then_some(beside)) {
@@ -169,7 +171,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
         None => {
             // No step times came with the trace: the gate's setup serves it once to measure them.
             let gate = gate.as_ref().ok_or_else(|| anyhow::anyhow!("no --meta, no file beside the trace, and no --gate to measure step times on"))?;
-            let run = gate.run(&baseline, sessions.clone(), block, a.concurrency, "search-0", &target).await?;
+            let run = gate.run(&baseline, sessions.clone(), block, a.concurrency, &format!("{salt}-0"), &target).await?;
             let meta = Meta { facts: run.facts, cost: run.cost.clone() };
             baseline_run = Some(run);
             meta
@@ -177,7 +179,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
     };
     let traffic = replay::traffic(&sessions, block);
     let mut tried: Vec<Attempt> = Vec::new();
-    let seeds = std::iter::once((baseline.clone(), "current")).chain(std::iter::once((Setup::default(), "default"))).chain(library.entries()?.into_iter().map(|e| (e.setup, "library")));
+    let seeds = std::iter::once((baseline.clone(), "current")).chain(std::iter::once((Setup { name: "default".into(), ..Default::default() }, "default"))).chain(library.entries()?.into_iter().map(|e| (e.setup, "library")));
     let given = a.seed.iter().map(|f| Ok((serde_json::from_str::<Setup>(&std::fs::read_to_string(f)?)?, "seed"))).collect::<anyhow::Result<Vec<_>>>()?;
     for (setup, by) in seeds.chain(given) {
         if tried.iter().any(|t| t.setup.values == setup.values && t.setup.script == setup.script) {
@@ -219,34 +221,54 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&json!({"tried": table, "simulated_best": ranked.first().map(|t| &t.setup), "saved": Value::Null, "note": "no --gate: nothing was measured on hardware, nothing saved"}))?);
         return Ok(());
     };
-    let base = match baseline_run {
-        Some(run) => run,
-        None => gate.run(&baseline, sessions.clone(), block, a.concurrency, "search-0", &target).await?,
-    };
-    let base_score = base.score.ok_or_else(|| anyhow::anyhow!("the gate finished no request"))?;
-    let mut measured = vec![json!({"setup": baseline.name, "by": "current", "score": base_score})];
-    let mut best: Option<(Setup, Score, crate::gate::Run)> = None;
-    for (i, t) in ranked.iter().take(a.gate_top).enumerate() {
-        let run = gate.run(&t.setup, sessions.clone(), block, a.concurrency, &format!("search-{}", i + 1), &target).await?;
-        let Some(score) = run.score else { continue };
-        measured.push(json!({"setup": t.setup.name, "by": t.by, "score": score, "simulated": t.sim}));
-        if best.as_ref().is_none_or(|b| score.beats(&b.1, 0.0)) {
-            best = Some((t.setup.clone(), score, run));
+    let candidates: Vec<&Attempt> = ranked.iter().take(a.gate_top).copied().collect();
+    let at_gate = async {
+        let base = match baseline_run {
+            Some(run) => run,
+            None => gate.run(&baseline, sessions.clone(), block, a.concurrency, &format!("{salt}-0"), &target).await?,
+        };
+        let base_score = base.score.ok_or_else(|| anyhow::anyhow!("the gate finished no request"))?;
+        let mut measured = vec![json!({"setup": baseline.name, "by": "current", "score": base_score})];
+        let mut best: Option<(Setup, Score, crate::gate::Run)> = None;
+        for (i, t) in candidates.iter().enumerate() {
+            let run = gate.run(&t.setup, sessions.clone(), block, a.concurrency, &format!("{salt}-{}", i + 1), &target).await?;
+            let Some(score) = run.score else { continue };
+            measured.push(json!({"setup": t.setup.name, "by": t.by, "score": score, "simulated": t.sim}));
+            if best.as_ref().is_none_or(|b| score.beats(&b.1, 0.0)) {
+                best = Some((t.setup.clone(), score, run));
+            }
         }
-    }
-    // The gate goes back to the setup it ran, unless a measured one beat it.
+        anyhow::Ok((base_score, measured, best))
+    };
+    // Whatever happens at the gate, it goes back to the setup it ran unless a measured one beat it.
+    let (base_score, measured, best) = match at_gate.await {
+        Ok(r) => r,
+        Err(e) => {
+            gate.run_setup(&baseline).await?;
+            return Err(e);
+        }
+    };
     let mut saved = Value::Null;
     match best {
         Some((mut setup, score, run)) if score.beats(&base_score, 0.0) => {
             if let Some(name) = &a.name {
                 setup.name = name.clone();
             }
-            gate.run_setup(&setup).await?;
             let entry = Entry { setup: setup.clone(), score: Some(score), facts: run.facts, cost: run.cost };
-            let replaced = library.add(&entry, &run.requests, &target)?;
-            if library.current().is_none() {
-                library.set_current(&setup.name)?;
-            }
+            let added = library.add(&entry, &run.requests, &target).and_then(|replaced| {
+                if library.current().is_none() {
+                    library.set_current(&setup.name)?;
+                }
+                Ok(replaced)
+            });
+            let replaced = match added {
+                Ok(r) => r,
+                Err(e) => {
+                    gate.run_setup(&baseline).await?;
+                    return Err(e);
+                }
+            };
+            gate.run_setup(&setup).await?;
             saved = json!({"setup": setup, "score": score, "replaced": replaced});
         }
         _ => gate.run_setup(&baseline).await?,

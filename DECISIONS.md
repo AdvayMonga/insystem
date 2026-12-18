@@ -688,7 +688,7 @@ measured.
   step times, the traffic's counts, and every setup tried with its replayed result; nothing
   else. Proposals are compiled and replayed; the best are served on a real engine beside the
   setup it runs, and only a winner there is saved. A saved setup replaces every saved setup it
-  is no worse than on that setup's own recording: one setup per kind of traffic, and nothing
+  beats in a replay of that setup's own recording: one setup per kind of traffic, and nothing
   kept of what lost.
 - **Deployment.** The library is a directory on a volume shared by the replicas; each replica
   runs its own loop. A new binary is the only thing that restarts a container.
