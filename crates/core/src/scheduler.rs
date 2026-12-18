@@ -2,10 +2,10 @@
 //!
 //! Each step every running sequence wants its next input computed: the rest of its known tokens
 //! (a prefill, chunked to the budget), else one decode step on the token its last in-flight step
-//! will sample. Running sequences are served first, in admission order, then waiting sequences
-//! are admitted while the budget and the sequence cap allow. When the cache cannot grow a running
-//! sequence, the most recently admitted one is preempted: the executor drops it and it is
-//! recomputed later from its tokens.
+//! will sample. Running sequences are served first, by priority then admission order, then waiting
+//! sequences are admitted, by priority then arrival, while the budget and the sequence cap allow.
+//! When the cache cannot grow a running sequence, the lowest-priority, most recently admitted one
+//! is preempted: the executor drops it and it is recomputed later from its tokens.
 //!
 //! Steps are pipelined: a step can be scheduled while earlier ones are still running, so a
 //! sequence's tokens are known only up to its last returned step. The scheduler therefore counts
@@ -78,6 +78,8 @@ struct Seq {
     /// Its pending store load's lookup tally, counted when the load succeeds.
     lookup: Option<(KvStats, Vec<BlockHash>)>,
     constraint: Option<Constraint>,
+    priority: i32,
+    osl: Option<u32>,
 }
 
 /// What stopped admission with requests still waiting, counted per scheduling pass.
@@ -101,6 +103,13 @@ impl Seq {
     /// Most tokens once in-flight steps return.
     fn max_len(&self) -> usize {
         self.tokens.len() + self.inflight_samples + self.inflight_drafts
+    }
+    /// Output tokens still promised room for: the rest of its expected output, else `default`.
+    fn reserve(&self, default: usize) -> usize {
+        match self.osl {
+            Some(osl) => (osl.min(self.params.max_tokens) as usize).saturating_sub(self.min_generated()),
+            None => default,
+        }
     }
     /// Positions that may hold KV once in-flight steps return.
     fn max_positions(&self) -> usize {
@@ -211,7 +220,7 @@ impl Scheduler {
         anyhow::ensure!(req.prompt.len() < self.kv.max_tokens(), "prompt does not fit the KV cache");
         let p = &req.params;
         let sampling = Sampling { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, seed: p.seed.unwrap_or(req.id), top_logprobs: p.top_logprobs };
-        self.waiting.push_back(Seq {
+        let s = Seq {
             id: req.id,
             epoch: 0,
             num_prompt: req.prompt.len(),
@@ -235,7 +244,12 @@ impl Scheduler {
             use_store: true,
             loads_by_tier: (0, 0),
             lookup: None,
-        });
+            priority: req.priority,
+            osl: req.osl,
+        };
+        // Behind every waiting request of the same or higher priority.
+        let at = self.waiting.partition_point(|w| w.priority >= s.priority);
+        self.waiting.insert(at, s);
         Ok(())
     }
 
@@ -485,8 +499,22 @@ impl Scheduler {
         let mut s = self.running.pop().expect("preempt with nothing running");
         self.retire(&mut s);
         self.num_preemptions += 1;
-        self.waiting.push_front(s);
+        self.requeue(s);
     }
+
+    /// Puts a sequence back at the front of its priority in the waiting queue.
+    fn requeue(&mut self, s: Seq) {
+        let at = self.waiting.partition_point(|w| w.priority > s.priority);
+        self.waiting.insert(at, s);
+    }
+
+    /// Adds a sequence to `running` after every one of the same or higher priority, so the last
+    /// is the lowest-priority, most recently admitted one.
+    fn push_running(&mut self, s: Seq) {
+        let at = self.running.partition_point(|r| r.priority >= s.priority);
+        self.running.insert(at, s);
+    }
+
 
     /// Registers the full blocks of running sequence `i` below position `upto` in the prefix
     /// cache. Steps run in order, so a block whose positions were scheduled in a submitted step
@@ -504,9 +532,9 @@ impl Scheduler {
     }
 
     /// Blocks a running sequence may still need: the rest of its known tokens, what in-flight
-    /// steps may add, and its decode reserve.
+    /// steps may add, and its reserve.
     fn promised(&self, s: &Seq) -> usize {
-        let reach = s.tokens.len().max(s.max_positions()) + s.inflight_samples + self.cfg.decode_reserve_tokens;
+        let reach = s.tokens.len().max(s.max_positions()) + s.inflight_samples + s.reserve(self.cfg.decode_reserve_tokens);
         self.blocks_for(reach).saturating_sub(s.blocks[0].len())
     }
 
@@ -608,7 +636,7 @@ impl Scheduler {
             drop(store);
             hashes.truncate(hit.num_blocks());
             let cached = hit.num_blocks() * self.kv.block_size;
-            let footprint = (s.tokens.len() + self.cfg.decode_reserve_tokens).div_ceil(self.kv.block_size) - hit.num_blocks();
+            let footprint = (s.tokens.len() + s.reserve(self.cfg.decode_reserve_tokens)).div_ceil(self.kv.block_size) - hit.num_blocks();
             // Alone in the engine a request is admitted as long as its next chunk fits.
             let alone = self.running.is_empty() && self.loading.is_empty();
             if !alone && !self.kv.can_allocate(promised + footprint) {
@@ -676,7 +704,7 @@ impl Scheduler {
             let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
             steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: 0, new_blocks: self.kv.empty_tables(), mask });
             record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts: 0, samples });
-            self.running.push(s);
+            self.push_running(s);
             budget -= n;
         }
 
@@ -750,7 +778,7 @@ impl Scheduler {
                 s.num_scheduled = 0;
                 s.num_cached_tokens = 0;
                 s.use_store = false;
-                self.waiting.push_front(s);
+                self.requeue(s);
                 continue;
             }
             if let Some(t) = s.lookup.take() {
@@ -762,7 +790,7 @@ impl Scheduler {
             for k in 0..s.hashes.len() {
                 self.kv.register(&s.blocks, k, s.hashes[k], k.checked_sub(1).map(|p| s.hashes[p]));
             }
-            self.running.push(s);
+            self.push_running(s);
         }
         let mut results = std::mem::take(&mut self.aborted);
         let mut finished_idx = Vec::new();
@@ -852,7 +880,7 @@ mod tests {
     }
 
     fn req(id: u64, n: usize, max_tokens: u32) -> Request {
-        Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
+        Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
     }
 
     /// An executor whose model's next token is a fixed function of the current one. It keeps
@@ -1092,7 +1120,7 @@ mod tests {
             s.add(req(1, 17, 1)).unwrap();
             run(&mut s, &mut x, 1);
             // Nine blocks: the six uncached free ones, then three of the first prompt's four.
-            s.add(Request { id: 2, prompt: (100..133).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 2, prompt: (100..133).collect(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
             run(&mut s, &mut x, 1);
             assert_eq!(s.kv.evicted_blocks, vec![3]);
             s.add(req(3, 17, 1)).unwrap();
@@ -1280,13 +1308,13 @@ mod tests {
             let turn1 = tokens_of(&run(&mut s, &mut x, depth), 1);
             // Unrelated requests take over the cache.
             for id in 2..6 {
-                s.add(Request { id, prompt: (100..140).map(|t| t + id as u32 * 50).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
+                s.add(Request { id, prompt: (100..140).map(|t| t + id as u32 * 50).collect(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
             }
             run(&mut s, &mut x, depth);
             let mut prompt: Vec<u32> = (1..=40).collect();
             prompt.extend(&turn1);
             prompt.extend(200..210);
-            s.add(Request { id: 9, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 4, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 9, prompt, cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 4, ignore_eos: true, ..Default::default() } }).unwrap();
             let before = s.kv_stats.clone();
             let outs = run(&mut s, &mut x, depth);
             assert_eq!(tokens_of(&outs, 9).len(), 4);
@@ -1320,7 +1348,7 @@ mod tests {
         );
         let mut x = FakeExec::new(&s, &kinds);
         let prompt: Vec<u32> = (1..=40).collect();
-        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
         let d = s.schedule();
         x.submit(&d);
         let outs = s.update(&x.wait()).unwrap();
@@ -1347,7 +1375,7 @@ mod tests {
             StoreIndex::handle(64, 0),
         );
         let mut x = FakeExec::new(&s, &kinds);
-        let req = |id, prompt: &[u32]| Request { id, prompt: prompt.to_vec(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } };
+        let req = |id, prompt: &[u32]| Request { id, prompt: prompt.to_vec(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } };
         let first: Vec<u32> = (1..=40).collect();
         s.add(req(1, &first)).unwrap();
         run(&mut s, &mut x, 1);
@@ -1377,7 +1405,7 @@ mod tests {
         s.kv.publish_events = true;
         let mut x = FakeExec::new(&s, &[KvKind::Full]);
         let prompt: Vec<u32> = (1..=40).collect();
-        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
         run(&mut s, &mut x, 1);
         s.take_events();
         s.save_cached();
@@ -1405,7 +1433,7 @@ mod tests {
         s.kv.publish_events = true;
         let mut x = FakeExec::new(&s, &[KvKind::Full]);
         let prompt: Vec<u32> = (1..=40).collect();
-        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
         run(&mut s, &mut x, 1);
         assert!(s.schedule_store().is_none(), "saves sent");
         let hashes = s.prompt_hashes(&prompt, None);
@@ -1433,7 +1461,7 @@ mod tests {
         };
         let prompt: Vec<u32> = (1..=40).collect();
         let (mut p, mut px) = engine(true);
-        p.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        p.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
         run(&mut p, &mut px, 1);
         let (mut d, mut dx) = engine(false);
         let hashes = d.prompt_hashes(&prompt, None);
@@ -1452,7 +1480,7 @@ mod tests {
         }
         assert_eq!(d.held_prefix_len(&hashes), 9);
         let decode = |s: &mut Scheduler, x: &mut FakeExec| {
-            s.add(Request { id: 2, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 2, prompt: prompt.clone(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
             let outs = run(s, x, 1);
             (tokens_of(&outs, 2), outs.iter().map(|o| o.num_cached_tokens).sum::<usize>())
         };
@@ -1474,7 +1502,7 @@ mod tests {
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             s.add(req(1, 60, 60)).unwrap();
-            s.add(Request { id: 2, prompt: (500..600).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 10, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 2, prompt: (500..600).collect(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 10, ignore_eos: true, ..Default::default() } }).unwrap();
             let outs = run(&mut s, &mut x, depth);
             assert_eq!((tokens_of(&outs, 1).len(), tokens_of(&outs, 2).len()), (60, 10), "depth {depth}");
             assert!(s.kv.all_free());
@@ -1493,11 +1521,66 @@ mod tests {
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             for id in 1..=3 {
-                s.add(Request { id, prompt: (id as u32 * 100..id as u32 * 100 + 60).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 20, ignore_eos: true, ..Default::default() } }).unwrap();
+                s.add(Request { id, prompt: (id as u32 * 100..id as u32 * 100 + 60).collect(), cache_salt: None, constraint: None, priority: 0, osl: None, params: SamplingParams { max_tokens: 20, ignore_eos: true, ..Default::default() } }).unwrap();
             }
             let outs = run(&mut s, &mut x, 1);
             assert!((1..=3).all(|id| tokens_of(&outs, id).len() == 20));
             assert_eq!(s.num_preemptions > 0, preempts, "reserve {reserve}: {} preemptions", s.num_preemptions);
         }
+    }
+
+    fn with_priority(mut r: Request, priority: i32) -> Request {
+        r.priority = priority;
+        r
+    }
+
+    /// Waiting requests are admitted by priority, in arrival order within one priority.
+    #[test]
+    fn admission_follows_priority_then_arrival() {
+        let mut s = sched(64, 64, 0);
+        s.cfg.max_num_seqs = 1;
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        for (id, p) in [(1, 0), (2, 0), (3, 5), (4, -1), (5, 5)] {
+            s.add(with_priority(req(id, 8, 1), p)).unwrap();
+        }
+        run(&mut s, &mut x, 1);
+        assert_eq!(s.admitted, vec![3, 5, 1, 2, 4]);
+    }
+
+    /// Out of room, the lowest-priority running sequence is preempted, though admitted first,
+    /// and goes back ahead of waiting requests of its priority.
+    #[test]
+    fn preemption_takes_the_lowest_priority() {
+        for depth in [1, 2] {
+            let mut s = sched(6, 64, 0);
+            let mut x = FakeExec::new(&s, &[KvKind::Full]);
+            s.add(with_priority(req(1, 9, 10), 0)).unwrap();
+            s.add(with_priority(req(2, 9, 10), 1)).unwrap();
+            let outs = run(&mut s, &mut x, depth);
+            assert_eq!(s.admitted[..2], [2, 1], "depth {depth}");
+            assert!(s.num_preemptions > 0 && s.admitted[2..].iter().all(|&id| id == 1), "depth {depth}: {:?}", s.admitted);
+            assert!([1, 2].iter().all(|&id| tokens_of(&outs, id).len() == 10));
+            assert!(s.kv.all_free());
+        }
+    }
+
+    /// A request's expected output length replaces the decode reserve in its admission footprint.
+    #[test]
+    fn osl_sets_the_admission_reserve() {
+        let blocked = |osl: Option<u32>| {
+            let mut s = sched(10, 64, 0);
+            s.cfg.decode_reserve_tokens = 0;
+            s.add(req(1, 16, 20)).unwrap();
+            let mut r = req(2, 16, 20);
+            r.prompt = (100..116).collect();
+            r.osl = osl;
+            s.add(r).unwrap();
+            s.schedule();
+            s.num_waiting() == 1
+        };
+        // 4 prompt blocks each; an 8-token reserve takes 2 more, 20 tokens (capped by max_tokens) 5.
+        assert!(!blocked(None));
+        assert!(!blocked(Some(8)));
+        assert!(blocked(Some(100)));
     }
 }

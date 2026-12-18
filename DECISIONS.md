@@ -736,3 +736,25 @@ memory for the same reason. The tier extends D31 rather than adding a path besid
 - Replay of 64 synthetic 12-turn sessions (16 at once, 40k-token cache, 20k-token store): hit
   rate 0.38 without the disk tier, 0.89 with 200k tokens of disk. The simulator charges disk
   loads as host loads, so its time to first token is optimistic.
+
+**D68. NVIDIA Dynamo's agent hints are acted on** (`nvext.agent_hints` on chat, completions and
+responses; a missing or invalid value counts as absent, never a 400). An agent framework knows
+what the engine can only guess: which calls block a user, how long a reply runs, and that a tool
+call comes back with the same context.
+- `priority` (default 0) orders the waiting queue, arrival order within a priority; a preempted
+  sequence or a failed store load goes back first within its priority. `running` stays sorted
+  the same way, so the sequence preempted is still the last one, now the lowest-priority, most
+  recently admitted: never one already given work in the step being built.
+- `osl` replaces `decode_reserve_tokens` as the sequence's reserve, at admission and in what
+  running sequences are promised: `min(osl, max_tokens)` less what it has already generated.
+- `speculative_prefill` (chat and responses): once the reply is sent, the engine computes the
+  next turn's prompt as a lowest-priority, one-token request whose output is dropped, with the
+  same `cache_salt`. The prompt is the text the chat template renders the same whatever message
+  follows the reply (a tool result, else a user's): Qwen3 renders an empty `<think>` block for a
+  last assistant message but not for one a tool result follows, so rendering the reply last
+  without the generation prompt would warm the wrong text. gpt-oss renders both the same. In
+  the e2e test (a short tool call after a 442-token prompt) the next turn finds 448 of its 472
+  prompt tokens cached, against 432 without the hint; the rest is the tool result and the
+  partial last block. The gain grows with the reply's length.
+- The hints are taken as given: any client may claim top priority. A router that trusts its
+  callers should set them.

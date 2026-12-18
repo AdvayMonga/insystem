@@ -224,4 +224,31 @@ mod agent_tests {
         assert_eq!(parse(reply), ("It is warm.".into(), "21 degrees.".into(), vec![]));
         assert_eq!(parse(call).2, vec![("get_weather".to_string(), json!({"city": "Lyon"}))]);
     }
+
+    /// With a real model's template (INSYSTEM_CHAT_MODEL): the prefix warmed after a reply, with
+    /// or without reasoning and tool calls, begins the next turn's prompt and holds the reply.
+    #[test]
+    fn next_turn_prefix_begins_the_next_turn() {
+        let Ok(dir) = std::env::var("INSYSTEM_CHAT_MODEL") else { return };
+        let codec = TextCodec::load(Path::new(&dir)).unwrap();
+        let tools = json!([{"type": "function", "function": {"name": "get_weather", "description": "Weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]);
+        let user = json!({"role": "user", "content": "Weather in Paris?"});
+        let call = json!([{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Lyon\"}"}}]);
+        for (reasoning, calls) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut reply = json!({"role": "assistant", "content": if calls { "" } else { "Sunny." }});
+            if reasoning {
+                reply["reasoning_content"] = "Need the tool.".into();
+            }
+            let follow = if calls {
+                reply["tool_calls"] = call.clone();
+                json!({"role": "tool", "tool_call_id": "c1", "content": "{\"temp\": 21}"})
+            } else {
+                json!({"role": "user", "content": "And Rome?"})
+            };
+            let chat = json!({"messages": [user], "tools": tools});
+            let prefix = crate::http::next_turn_prefix(&codec, &chat, &reply).unwrap();
+            let next = crate::http::render_chat(&codec, &json!({"messages": [user, reply, follow], "tools": tools})).unwrap();
+            assert!(next.starts_with(&prefix) && prefix.contains(if calls { "Lyon" } else { "Sunny." }), "reasoning {reasoning} calls {calls}\nprefix:\n{prefix}\nnext:\n{next}");
+        }
+    }
 }

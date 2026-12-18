@@ -514,6 +514,62 @@ pub(crate) async fn recv_until(rx: &mut amp::UnboundedReceiver<RequestOutput>, d
     }
 }
 
+/// NVIDIA Dynamo's `nvext.agent_hints`; missing or invalid values read as absent.
+pub(crate) struct Hints {
+    pub priority: i32,
+    pub osl: Option<u32>,
+    pub speculative_prefill: bool,
+}
+
+pub(crate) fn agent_hints(body: &Value) -> Hints {
+    let get = |k: &str| body.pointer("/nvext/agent_hints").and_then(|h| h.get(k));
+    Hints {
+        priority: get("priority").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok()).unwrap_or(0),
+        osl: get("osl").and_then(Value::as_u64).and_then(|o| u32::try_from(o).ok()),
+        speculative_prefill: get("speculative_prefill").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+/// The start of the prompt text of the turn after `reply`: what the template renders the same
+/// whatever message (a tool result, else a user's) follows the reply.
+pub fn next_turn_prefix(codec: &TextCodec, chat: &Value, reply: &Value) -> Option<String> {
+    let msgs = chat.get("messages")?.as_array()?;
+    let call = reply.pointer("/tool_calls/0/id");
+    let render = |text: &str| {
+        let follow = match call {
+            Some(id) => json!({"role": "tool", "tool_call_id": id, "content": text}),
+            None => json!({"role": "user", "content": text}),
+        };
+        let mut next = chat.clone();
+        next["messages"] = msgs.iter().cloned().chain([reply.clone(), follow]).collect();
+        render_chat(codec, &next).ok()
+    };
+    let (a, b) = (render("a")?, render("b")?);
+    let mut n = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    while !a.is_char_boundary(n) {
+        n -= 1;
+    }
+    Some(a[..n].to_string())
+}
+
+/// Computes the next turn's prompt prefix into the prefix cache while the client runs the reply's
+/// tool calls: a lowest-priority one-token request whose output is dropped.
+pub(crate) fn warm_next_turn(app: &App, chat: &Value, deltas: &[Delta], call_rid: &str, cache_salt: Option<String>) {
+    let Some(codec) = &app.codec else { return };
+    if refuse(app).is_some() {
+        return;
+    }
+    let mut reply = chat_delta(deltas, &mut 0, call_rid);
+    reply["role"] = "assistant".into();
+    let Some(prompt) = next_turn_prefix(codec, chat, &reply).and_then(|t| codec.encode(&t).ok()).filter(|p| !p.is_empty()) else { return };
+    if prompt.len() >= app.max_model_len {
+        return;
+    }
+    let id = app.next_id.fetch_add(1, Ordering::Relaxed);
+    let params = SamplingParams { max_tokens: 1, ..Default::default() };
+    let _ = app.engine.add(Request { id, prompt, params, cache_salt, constraint: None, priority: i32::MIN, osl: Some(0) }, amp::unbounded_channel().0);
+}
+
 /// A chat message (`message` or a stream's `delta`) for some of a reply.
 fn chat_delta(deltas: &[Delta], calls: &mut usize, rid: &str) -> Value {
     let (mut reasoning, mut content, mut tool_calls) = (String::new(), String::new(), Vec::new());
@@ -577,6 +633,8 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let want_logprobs = params.top_logprobs > 0 || body.get("logprobs").is_some_and(|v| v.as_bool() == Some(true) || v.as_u64().is_some());
     let n_prompt = prompt.len();
     let cache_salt = body.get("cache_salt").and_then(Value::as_str).map(String::from);
+    let hints = agent_hints(&body);
+    let warm = is_chat && hints.speculative_prefill;
     app.transfer.fetch_prefix(&app.engine, &headers, &prompt, cache_salt.as_deref()).await;
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
     let mut choices = Vec::with_capacity(n);
@@ -585,7 +643,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
         let mut params = params.clone();
         // Each choice draws its own tokens; with a seed, choice i uses seed + i.
         params.seed = params.seed.map(|s| s.wrapping_add(i as u64));
-        let req = Request { id, prompt: prompt.clone(), params, cache_salt: cache_salt.clone(), constraint: setup.constraint };
+        let req = Request { id, prompt: prompt.clone(), params, cache_salt: cache_salt.clone(), constraint: setup.constraint, priority: hints.priority, osl: hints.osl };
         if app.engine.add(req, tx.clone()).is_err() {
             return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
         }
@@ -633,6 +691,9 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
             .enumerate()
             .map(|(i, ps)| {
                 let p = answer::join(ps, is_chat);
+                if warm && i == 0 && p.finish.is_some_and(|f| f != "abort") {
+                    warm_next_turn(&app, &body, &p.deltas, &call_ids[0], cache_salt.clone());
+                }
                 let mut choice = if is_chat {
                     let mut message = chat_delta(&p.deltas, &mut 0, &call_ids[i]);
                     message["role"] = "assistant".into();
@@ -660,6 +721,8 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
         let decode = |ids: &[u32], keep: bool| app2.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
         let mut numbered = vec![0usize; n];
         let mut first = vec![true; n];
+        // Choice 0's reply, for warming the next turn.
+        let mut reply = Vec::new();
         while choices.iter().any(|c| c.finish.is_none()) {
             let Ok(next) = recv_until(&mut rx, deadline).await else {
                 abort_all(&app2, &choices);
@@ -676,6 +739,9 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
                 app2.engine.abort(c.id);
             }
             let i = c.index;
+            if warm && i == 0 {
+                reply.extend(p.deltas.iter().cloned());
+            }
             let mut choice = if is_chat {
                 let mut delta = chat_delta(&p.deltas, &mut numbered[i], &call_ids[i]);
                 if std::mem::take(&mut first[i]) {
@@ -695,6 +761,9 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
             }
         }
         track.finish(choices.iter().find_map(|c| c.finish).unwrap_or("abort"));
+        if warm && choices[0].finish.is_some_and(|f| f != "abort") {
+            warm_next_turn(&app2, &body, &reply, &call_ids[0], cache_salt);
+        }
         if include_usage {
             let u = json!({"id": rid, "object": chunk_obj, "model": model, "choices": [], "usage": usage(&choices)});
             let _ = etx.send(Event::default().data(u.to_string()));

@@ -63,6 +63,8 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
                 prompt: p.clone(),
                 cache_salt: None,
                 constraint: None,
+                priority: 0,
+                osl: None,
                 params: SamplingParams {
                     max_tokens: o.tokens.len() as u32,
                     ignore_eos: true,

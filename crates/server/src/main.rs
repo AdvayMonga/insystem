@@ -332,7 +332,7 @@ fn main() -> anyhow::Result<()> {
             let prompt_text = if chat { tok.chat_prompt(&[serde_json::json!({"role": "user", "content": prompt})], None, &Default::default())? } else { prompt };
             let ids = tok.encode(&prompt_text)?;
             let params = insystem_core::SamplingParams { temperature, max_tokens, ..Default::default() };
-            eng.add_request(insystem_core::Request { id: 1, prompt: ids, params, cache_salt: None, constraint: None })?;
+            eng.add_request(insystem_core::Request { id: 1, prompt: ids, params, cache_salt: None, constraint: None, priority: 0, osl: None })?;
             let t0 = std::time::Instant::now();
             let mut out = Vec::new();
             while eng.has_work() {

@@ -262,6 +262,22 @@ def run_checks(engine, router):
     ok = kinds[:2] == ["response.created", "response.in_progress"] and kinds[-1] in ("response.completed", "response.incomplete") \
         and [e["sequence_number"] for e in evs] == list(range(len(evs))) and strip(done.get("output", [])) == strip(r["output"])
     check("responses stream", ok, kinds)
+    # Agent hints: speculative_prefill warms the next turn's prompt during the tool call; invalid hints are ignored.
+    hints = {"speculative_prefill": True, "priority": 1, "osl": 64}
+    body = {"messages": [{"role": "user", "content": " ".join(f"step {i}: read the file, run the tests." for i in range(20))}], "tools": TOOLS,
+            "tool_choice": "required", "parallel_tool_calls": False, "max_tokens": 200, "temperature": 0, "cache_salt": "agent-hints",
+            "chat_template_kwargs": {"enable_thinking": False}, "nvext": {"agent_hints": hints}}
+    status, r = call(v1 + "/chat/completions", body)
+    msg = r["choices"][0]["message"] if status == 200 else {}
+    first = r.get("usage", {}).get("prompt_tokens", 0)
+    time.sleep(1.0)
+    results = [{"role": "tool", "tool_call_id": c["id"], "content": "sunny"} for c in msg.get("tool_calls") or []]
+    status, r = call(v1 + "/chat/completions", {**body, "messages": body["messages"] + [msg] + results, "max_tokens": 1, "nvext": {"agent_hints": {"priority": "high", "osl": -1}}})
+    usage = r.get("usage", {}) if status == 200 else {}
+    cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+    # Unwarmed, the cache stops inside turn 1's prompt: its generation prompt is not how the template renders a past reply.
+    check("speculative prefill warms the next turn", bool(results) and cached > first and cached >= usage.get("prompt_tokens", 0) - 48, (first, usage, msg))
+
     status, r = call(v1 + "/responses", {"input": "hi", "previous_response_id": "resp_1"})
     check("400 on previous_response_id", status == 400, r)
 

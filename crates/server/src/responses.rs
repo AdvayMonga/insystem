@@ -19,7 +19,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::answer::Choice;
-use crate::http::{constraint, err, recv_until, refuse, render_chat, sampling_params, Shared};
+use crate::http::{agent_hints, constraint, err, recv_until, refuse, render_chat, sampling_params, warm_next_turn, Shared};
 use crate::metrics::Tracker;
 use crate::reply::{Delta, Parser};
 
@@ -270,7 +270,8 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let n_prompt = prompt.len();
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
-    if app.engine.add(Request { id, prompt: prompt.clone(), params, cache_salt: None, constraint: c }, tx).is_err() {
+    let hints = agent_hints(&body);
+    if app.engine.add(Request { id, prompt: prompt.clone(), params, cache_salt: None, constraint: c, priority: hints.priority, osl: hints.osl }, tx).is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let mut choice = Choice::new(0, id, Some(Parser::new(format, &text, codec.harmony_tokens())), vec![], false);
@@ -293,6 +294,8 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
     };
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let mut items = Items { rid: id.to_string(), ..Default::default() };
+    // The reply, for warming the next turn.
+    let mut reply = Vec::new();
     if !stream {
         let decode = |ids: &[u32], keep: bool| app.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
         while choice.finish.is_none() {
@@ -305,9 +308,13 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
             track.tokens(o.new_tokens.len(), o.num_cached_tokens);
             let p = choice.push(&o, &decode);
             items.push(&p.deltas);
+            reply.extend(p.deltas);
         }
         items.close();
         track.finish(choice.finish.unwrap_or("abort"));
+        if hints.speculative_prefill && choice.finish.is_some_and(|f| f != "abort") {
+            warm_next_turn(&app, &chat, &reply, &rid, None);
+        }
         return Json(finished(&items, &choice)).into_response();
     }
     let (etx, erx) = amp::unbounded_channel::<Event>();
@@ -334,6 +341,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
             track.tokens(o.new_tokens.len(), o.num_cached_tokens);
             let p = choice.push(&o, &decode);
             items.push(&p.deltas);
+            reply.extend(p.deltas);
             if !send(&mut items) {
                 app2.engine.abort(id);
                 return;
@@ -341,6 +349,9 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
         }
         items.close();
         track.finish(choice.finish.unwrap_or("abort"));
+        if hints.speculative_prefill && choice.finish.is_some_and(|f| f != "abort") {
+            warm_next_turn(&app2, &chat, &reply, &rid, None);
+        }
         let done = finished(&items, &choice);
         let kind = if done["status"] == "incomplete" { "response.incomplete" } else { "response.completed" };
         items.event(kind, json!({"response": done}));
