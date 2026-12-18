@@ -388,6 +388,37 @@ landing on a different token in each layout: the largest of one sample is a nois
 so it cannot be a tight gate, while the mean is stable and measures precision. A fixed 0.05
 remains the tolerance for references without a bf16 measurement (the f32 CPU executor).
 
+**D68. Decode rows attend on tensor cores, and a step's decode rows never go through the
+prefill kernel.** Measured on an H200 with gpt-oss-20b against vLLM (AgentX, 32 clients: time
+between tokens 171 ms against 10.6 ms):
+- The split-K decode kernel did scalar multiply-adds, 16 partitions at most: 16 rows at 100K
+  context took 48 ms a step. `attention_decode_tc` gives one warp to each (row, kv head,
+  partition): its 16 mma rows are the kv head's 8 query heads in bf16 and their rounding
+  remainders (the softmax weights likewise), keys come 16 at a time straight from the paged
+  cache, and a row takes one partition per 80 keys up to what the partial buffers hold.
+  `attention_decode_merge` combines the partitions (a merge inside the last warp cost more than
+  the launch). Step times, old to new: 16 rows at 100K 47.7 to 21.1 ms, 16 at 33K 18.8 to 10.2,
+  128 at 1K 14.5 to 12.2, 1 row at 1K to 100K unchanged within 0.2 ms.
+  At 16 rows and 100K it reads the cache at about 2.8 TB/s, so memory now bounds it.
+- A step of 64 tokens or more ran every token through the prefill kernel, which makes one pass
+  over a sequence's keys per distinct sequence in a 16-token tile: a decode row cost a whole
+  tile's pass, and decode-only steps of 64 rows cost more than 48. The executor now lists a
+  step's tokens as those of sequences with under 8 tokens, then the rest (`StepIo::sel`); the
+  decode kernel takes the first list and the prefill kernel tiles the second.
+- The prefill kernel divided by the block size for every 16 bytes it fetched; with a shift for
+  power-of-two block sizes its attention is 13% faster (64K prompt: 15.0K to 16.2K tokens/s).
+  Trying it showed what does not bound that kernel: fetching chunks further ahead, sharing a
+  chunk among more warps, and fewer instructions around the mma each changed nothing.
+- AgentX with this, D67 and D69, total tokens/s before, after and vLLM's: 8 clients 8.2K, 13.2K,
+  13.8K; 16 clients 14.2K, 19.3K, 19.3K; 32 clients 10.9K, 39.2K, 47.7K (first token 7.7 to
+  0.40 s, time between tokens 171 to 23.8 ms; vLLM 0.42 s, 10.6 ms); 64 clients 2.7K, 14.4K,
+  72.3K, where cold prefill of ~80K-token prompts at about 16K tokens/s is what is left.
+- The two decode kernels agree to one bf16 unit of the output (relative RMS 1e-4). The
+  equivalence check passes in every layout, but its largest-difference gate (D40) turns on one
+  token of the reference (prompt 5, token 11) whose log-probability moves by 0.05 to 0.26 with
+  the order of summation in either kernel: partitions of 80 or 96 keys pass, 48, 64 and 128
+  exceed the 0.238 limit by up to 0.02 in one to four layouts, at the same mean (0.012 to 0.016).
+
 ## Serving as a product
 
 **D41. Chat replies are parsed in the model's own format, and structured output is a grammar
