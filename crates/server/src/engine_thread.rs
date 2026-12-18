@@ -162,7 +162,8 @@ enum Cmd {
 }
 
 /// Puts `next` into effect: its kernels, if it names any, only once they pass the probe check.
-fn apply(engine: &mut ServerEngine, current: &mut Plan, mut next: Plan) -> Result<Plan, String> {
+/// The step budget is bounded by `budget_cap`, the launch value the executor's buffers are sized for.
+fn apply(engine: &mut ServerEngine, current: &mut Plan, mut next: Plan, budget_cap: usize) -> Result<Plan, String> {
     if next.matmul.is_some() || next.attention.is_some() {
         let cur = engine.exec.kernels();
         let name = |k: &Option<String>, field: &str| k.clone().or_else(|| cur.get(field).and_then(|v| v.as_str()).map(String::from)).unwrap_or_else(|| "auto".into());
@@ -170,8 +171,11 @@ fn apply(engine: &mut ServerEngine, current: &mut Plan, mut next: Plan) -> Resul
         engine.exec.swap_kernels(ks, 1e-2).map_err(|e| e.to_string())?;
     }
     engine.sched.cfg.num_speculative_tokens = next.num_speculative_tokens;
+    let budget = next.max_num_batched_tokens.unwrap_or(engine.sched.cfg.max_num_batched_tokens).clamp(1, budget_cap);
+    engine.sched.cfg.max_num_batched_tokens = budget;
+    next.max_num_batched_tokens = Some(budget);
     next.version = current.version + 1;
-    crate::log::info("plan", serde_json::json!({"version": next.version, "num_speculative_tokens": next.num_speculative_tokens, "matmul": next.matmul, "attention": next.attention, "expected_decode_tok_s": next.expected.map(|e| e.0), "current_decode_tok_s": next.expected.map(|e| e.1)}));
+    crate::log::info("plan", serde_json::json!({"version": next.version, "num_speculative_tokens": next.num_speculative_tokens, "max_num_batched_tokens": budget, "matmul": next.matmul, "attention": next.attention, "expected_decode_tok_s": next.expected.map(|e| e.0), "current_decode_tok_s": next.expected.map(|e| e.1)}));
     *current = next.clone();
     Ok(next)
 }
@@ -272,7 +276,8 @@ pub fn spawn(engine: ServerEngine, adapt: Option<Duration>, stall_limit: Option<
 fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<Cmd>, hb: &Heartbeat) {
     let mut streams: HashMap<RequestId, amp::UnboundedSender<RequestOutput>> = HashMap::new();
     let mut log = EventLog { events: VecDeque::new(), next: 0 };
-    let mut plan = Plan { version: 0, num_speculative_tokens: engine.sched.cfg.num_speculative_tokens, matmul: None, attention: None, expected: None };
+    let budget_cap = engine.sched.cfg.max_num_batched_tokens;
+    let mut plan = Plan { version: 0, num_speculative_tokens: engine.sched.cfg.num_speculative_tokens, max_num_batched_tokens: Some(budget_cap), matmul: None, attention: None, expected: None };
     let mut planned = Instant::now();
     // Fixed at start: a drain also saves finished requests, without becoming a prefill engine.
     let role = if engine.sched.cfg.save_finished { KvRole::Prefill } else { KvRole::PrefillAndDecode };
@@ -282,7 +287,7 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
             let next = insystem_core::profile::plan(&engine.sched.profile, plan.num_speculative_tokens);
             engine.sched.profile = WorkloadProfile::new();
             if next.num_speculative_tokens != plan.num_speculative_tokens {
-                let _ = apply(&mut engine, &mut plan, next);
+                let _ = apply(&mut engine, &mut plan, next, budget_cap);
             }
         }
         let mut cmds = Vec::new();
@@ -344,7 +349,7 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
                     let _ = reply.send(serde_json::json!({"plan": plan, "profile": engine.sched.profile, "adapt_every_s": adapt.map(|d| d.as_secs())}));
                 }
                 Cmd::SetPlan { plan: next, reply } => {
-                    let _ = reply.send(apply(&mut engine, &mut plan, next));
+                    let _ = reply.send(apply(&mut engine, &mut plan, next, budget_cap));
                 }
                 Cmd::KvEvents { after, reply } => {
                     log.push(engine.take_events());

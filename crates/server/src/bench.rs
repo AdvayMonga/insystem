@@ -124,7 +124,7 @@ pub fn run(mut a: BenchArgs) -> anyhow::Result<()> {
         "model": eng.exec.spec().name,
         "num_prompts": a.num_prompts,
         "input_len": a.input_len, "output_len": a.output_len, "range_ratio": a.range_ratio, "prefix_len": a.prefix_len,
-        "max_num_seqs": a.engine.max_num_seqs, "max_num_batched_tokens": a.engine.max_num_batched_tokens,
+        "max_num_seqs": a.engine.max_num_seqs, "max_num_batched_tokens": eng.sched.cfg.max_num_batched_tokens,
         "threads": insystem_kernels::par::num_threads(),
         "kernels": eng.exec.kernels(),
         "elapsed_s": el,
