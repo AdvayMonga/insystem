@@ -20,6 +20,11 @@
 //! prefix the store extends first loads those blocks, from memory or disk: it waits out one
 //! step in `loading`, then runs from the end of the loaded prefix. If a load fails it is admitted
 //! again without the store.
+//!
+//! A request with a session remembers its full blocks when it finishes. When the session's next
+//! request arrives, the remembered blocks its prompt does not reach (output its chat template
+//! drops, such as reasoning, or an edited history) are dead: chained hashes make them
+//! unreachable, so they are evicted first, from the cache and the store, and never saved.
 
 use std::collections::{HashSet, VecDeque};
 
@@ -78,6 +83,7 @@ struct Seq {
     /// Its pending store load's lookup tally, counted when the load succeeds.
     lookup: Option<(KvStats, Vec<BlockHash>)>,
     constraint: Option<Constraint>,
+    session: Option<String>,
 }
 
 /// What stopped admission with requests still waiting, counted per scheduling pass.
@@ -163,6 +169,10 @@ pub struct Scheduler {
     ghost: Ghost,
     /// The workload seen since the profile was last taken.
     pub profile: crate::profile::WorkloadProfile,
+    /// Each session's last finished request's block hashes, oldest session first.
+    sessions: VecDeque<(String, Vec<BlockHash>)>,
+    /// Hashes in `sessions`, at most the primary group's block count.
+    remembered: usize,
 }
 
 impl Scheduler {
@@ -197,6 +207,8 @@ impl Scheduler {
             stalls: Stalls::default(),
             ghost: Ghost::new(2 * held),
             profile: crate::profile::WorkloadProfile::new(),
+            sessions: VecDeque::new(),
+            remembered: 0,
         }
     }
 
@@ -211,6 +223,19 @@ impl Scheduler {
         anyhow::ensure!(req.prompt.len() < self.kv.max_tokens(), "prompt does not fit the KV cache");
         let p = &req.params;
         let sampling = Sampling { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, seed: p.seed.unwrap_or(req.id), top_logprobs: p.top_logprobs };
+        let hash_start = match &req.cache_salt {
+            Some(salt) => insystem_kvkey::salted(self.cfg.kv_root, salt),
+            None => self.cfg.kv_root,
+        };
+        // Hashed now only for a session, to find what its previous request left dead.
+        let prefix_hashes = match &req.session {
+            Some(key) => {
+                let hashes = insystem_kvkey::block_hashes(hash_start, &req.prompt[..req.prompt.len() - 1], self.kv.block_size);
+                self.demote_dead(key, &hashes);
+                hashes
+            }
+            None => Vec::new(),
+        };
         self.waiting.push_back(Seq {
             id: req.id,
             epoch: 0,
@@ -220,14 +245,12 @@ impl Scheduler {
             inflight_samples: 0,
             inflight_drafts: 0,
             blocks: self.kv.empty_tables(),
-            hash_start: match &req.cache_salt {
-                Some(salt) => insystem_kvkey::salted(self.cfg.kv_root, salt),
-                None => self.cfg.kv_root,
-            },
+            hash_start,
             hashes: Vec::new(),
-            prefix_hashes: Vec::new(),
+            prefix_hashes,
             params: req.params,
             constraint: req.constraint,
+            session: req.session,
             sampling,
             known_to_executor: false,
             num_cached_tokens: 0,
@@ -237,6 +260,32 @@ impl Scheduler {
             lookup: None,
         });
         Ok(())
+    }
+
+    /// Demotes the blocks of `session`'s last request that `prompt` (its next prompt's hashes)
+    /// does not reach, in the cache and the store, and forgets them.
+    fn demote_dead(&mut self, session: &str, prompt: &[BlockHash]) {
+        let Some(i) = self.sessions.iter().position(|(k, _)| k == session) else { return };
+        let (_, old) = self.sessions.remove(i).expect("found");
+        self.remembered -= old.len();
+        let live: HashSet<&BlockHash> = prompt.iter().collect();
+        let dead: Vec<BlockHash> = old.into_iter().filter(|h| !live.contains(h)).collect();
+        self.kv.demote(&dead);
+        let mut store = self.store.lock().expect("store index lock");
+        dead.iter().for_each(|h| store.demote(*h));
+    }
+
+    /// Remembers a finished request's block hashes as its session's latest, forgetting the
+    /// oldest sessions past the primary group's block count.
+    fn remember(&mut self, session: String, hashes: Vec<BlockHash>) {
+        if let Some(i) = self.sessions.iter().position(|(k, _)| *k == session) {
+            self.remembered -= self.sessions.remove(i).expect("found").1.len();
+        }
+        self.remembered += hashes.len();
+        self.sessions.push_back((session, hashes));
+        while self.remembered > self.kv.primary_blocks() {
+            self.remembered -= self.sessions.pop_front().expect("over the cap").1.len();
+        }
     }
 
     pub fn abort(&mut self, id: RequestId) {
@@ -822,6 +871,9 @@ impl Scheduler {
             if self.cfg.save_finished {
                 self.save_sequence(&s);
             }
+            if let Some(key) = s.session.take() {
+                self.remember(key, s.hashes.clone());
+            }
             self.retire(&mut s);
         }
         let (ready, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_free).into_iter().partition(|&(after, _)| after <= step);
@@ -852,7 +904,7 @@ mod tests {
     }
 
     fn req(id: u64, n: usize, max_tokens: u32) -> Request {
-        Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
+        Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
     }
 
     /// An executor whose model's next token is a fixed function of the current one. It keeps
@@ -1092,7 +1144,7 @@ mod tests {
             s.add(req(1, 17, 1)).unwrap();
             run(&mut s, &mut x, 1);
             // Nine blocks: the six uncached free ones, then three of the first prompt's four.
-            s.add(Request { id: 2, prompt: (100..133).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 2, prompt: (100..133).collect(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
             run(&mut s, &mut x, 1);
             assert_eq!(s.kv.evicted_blocks, vec![3]);
             s.add(req(3, 17, 1)).unwrap();
@@ -1280,13 +1332,13 @@ mod tests {
             let turn1 = tokens_of(&run(&mut s, &mut x, depth), 1);
             // Unrelated requests take over the cache.
             for id in 2..6 {
-                s.add(Request { id, prompt: (100..140).map(|t| t + id as u32 * 50).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
+                s.add(Request { id, prompt: (100..140).map(|t| t + id as u32 * 50).collect(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
             }
             run(&mut s, &mut x, depth);
             let mut prompt: Vec<u32> = (1..=40).collect();
             prompt.extend(&turn1);
             prompt.extend(200..210);
-            s.add(Request { id: 9, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 4, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 9, prompt, cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 4, ignore_eos: true, ..Default::default() } }).unwrap();
             let before = s.kv_stats.clone();
             let outs = run(&mut s, &mut x, depth);
             assert_eq!(tokens_of(&outs, 9).len(), 4);
@@ -1320,7 +1372,7 @@ mod tests {
         );
         let mut x = FakeExec::new(&s, &kinds);
         let prompt: Vec<u32> = (1..=40).collect();
-        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
         let d = s.schedule();
         x.submit(&d);
         let outs = s.update(&x.wait()).unwrap();
@@ -1347,7 +1399,7 @@ mod tests {
             StoreIndex::handle(64, 0),
         );
         let mut x = FakeExec::new(&s, &kinds);
-        let req = |id, prompt: &[u32]| Request { id, prompt: prompt.to_vec(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } };
+        let req = |id, prompt: &[u32]| Request { id, prompt: prompt.to_vec(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } };
         let first: Vec<u32> = (1..=40).collect();
         s.add(req(1, &first)).unwrap();
         run(&mut s, &mut x, 1);
@@ -1377,7 +1429,7 @@ mod tests {
         s.kv.publish_events = true;
         let mut x = FakeExec::new(&s, &[KvKind::Full]);
         let prompt: Vec<u32> = (1..=40).collect();
-        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
         run(&mut s, &mut x, 1);
         s.take_events();
         s.save_cached();
@@ -1405,7 +1457,7 @@ mod tests {
         s.kv.publish_events = true;
         let mut x = FakeExec::new(&s, &[KvKind::Full]);
         let prompt: Vec<u32> = (1..=40).collect();
-        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        s.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
         run(&mut s, &mut x, 1);
         assert!(s.schedule_store().is_none(), "saves sent");
         let hashes = s.prompt_hashes(&prompt, None);
@@ -1433,7 +1485,7 @@ mod tests {
         };
         let prompt: Vec<u32> = (1..=40).collect();
         let (mut p, mut px) = engine(true);
-        p.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+        p.add(Request { id: 1, prompt: prompt.clone(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
         run(&mut p, &mut px, 1);
         let (mut d, mut dx) = engine(false);
         let hashes = d.prompt_hashes(&prompt, None);
@@ -1452,7 +1504,7 @@ mod tests {
         }
         assert_eq!(d.held_prefix_len(&hashes), 9);
         let decode = |s: &mut Scheduler, x: &mut FakeExec| {
-            s.add(Request { id: 2, prompt: prompt.clone(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 2, prompt: prompt.clone(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 8, ignore_eos: true, ..Default::default() } }).unwrap();
             let outs = run(s, x, 1);
             (tokens_of(&outs, 2), outs.iter().map(|o| o.num_cached_tokens).sum::<usize>())
         };
@@ -1474,7 +1526,7 @@ mod tests {
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             s.add(req(1, 60, 60)).unwrap();
-            s.add(Request { id: 2, prompt: (500..600).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 10, ignore_eos: true, ..Default::default() } }).unwrap();
+            s.add(Request { id: 2, prompt: (500..600).collect(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 10, ignore_eos: true, ..Default::default() } }).unwrap();
             let outs = run(&mut s, &mut x, depth);
             assert_eq!((tokens_of(&outs, 1).len(), tokens_of(&outs, 2).len()), (60, 10), "depth {depth}");
             assert!(s.kv.all_free());
@@ -1493,11 +1545,49 @@ mod tests {
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             for id in 1..=3 {
-                s.add(Request { id, prompt: (id as u32 * 100..id as u32 * 100 + 60).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 20, ignore_eos: true, ..Default::default() } }).unwrap();
+                s.add(Request { id, prompt: (id as u32 * 100..id as u32 * 100 + 60).collect(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 20, ignore_eos: true, ..Default::default() } }).unwrap();
             }
             let outs = run(&mut s, &mut x, 1);
             assert!((1..=3).all(|id| tokens_of(&outs, id).len() == 20));
             assert_eq!(s.num_preemptions > 0, preempts, "reserve {reserve}: {} preemptions", s.num_preemptions);
+        }
+    }
+
+    /// A session's next prompt that drops its last turn's output leaves those blocks dead: they
+    /// are evicted before an older request's live blocks, and not saved to the store. The
+    /// blocks the prompt shares stay; without a session the oldest blocks go, as before.
+    #[test]
+    fn dead_session_blocks_are_evicted_first_and_not_saved() {
+        for session in [Some("a".to_string()), None] {
+            let mut s = Scheduler::new(
+                SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: 64, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
+                KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 16 }], true),
+                StoreIndex::handle(64, 0),
+            );
+            let mut x = FakeExec::new(&s, &[KvKind::Full]);
+            let req = |id, prompt: Vec<u32>, max_tokens, session: Option<String>| Request { id, prompt, cache_salt: None, session, constraint: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } };
+            // An older request's 3 blocks, then the session's turn: 3 prompt and 2 output blocks.
+            s.add(req(1, (200..213).collect(), 1, None)).unwrap();
+            run(&mut s, &mut x, 1);
+            let turn: Vec<u32> = (1..=12).collect();
+            s.add(req(2, turn.clone(), 9, session.clone())).unwrap();
+            let outs = run(&mut s, &mut x, 1);
+            let first = s.prompt_hashes(&[turn.clone(), tokens_of(&outs, 2)].concat(), None);
+            let older = s.prompt_hashes(&(200..214).collect::<Vec<_>>(), None);
+            assert_eq!((first.len(), s.kv.cached_prefix_len(&older)), (5, 3));
+            // The next turn keeps the prompt and drops the output.
+            s.add(req(3, [turn, (50..58).collect()].concat(), 1, session.clone())).unwrap();
+            // Take every uncached free block and two more.
+            let uncached = s.kv.num_free()[0] - s.kv.num_cached()[0];
+            s.kv.allocate(uncached + 2).unwrap();
+            s.save_evicted();
+            let (kept, older_kept, saved) = (s.kv.cached_prefix_len(&first), s.kv.cached_prefix_len(&older), s.saves.len());
+            if session.is_some() {
+                assert_eq!((kept, older_kept, saved), (3, 3, 0));
+            } else {
+                // Released least recently: the older request's last two blocks go and are saved.
+                assert_eq!((kept, older_kept, saved), (5, 1, 2));
+            }
         }
     }
 }

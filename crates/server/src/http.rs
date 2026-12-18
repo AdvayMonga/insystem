@@ -585,7 +585,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
         let mut params = params.clone();
         // Each choice draws its own tokens; with a seed, choice i uses seed + i.
         params.seed = params.seed.map(|s| s.wrapping_add(i as u64));
-        let req = Request { id, prompt: prompt.clone(), params, cache_salt: cache_salt.clone(), constraint: setup.constraint };
+        let req = Request { id, prompt: prompt.clone(), params, cache_salt: cache_salt.clone(), session: session.clone(), constraint: setup.constraint };
         if app.engine.add(req, tx.clone()).is_err() {
             return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
         }

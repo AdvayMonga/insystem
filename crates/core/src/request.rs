@@ -32,6 +32,8 @@ pub struct Request {
     pub params: SamplingParams,
     /// Prefix-cache namespace: requests share cached blocks only with requests of the same salt.
     pub cache_salt: Option<String>,
+    /// The agent session it belongs to; its blocks the session's next prompt drops are evicted first.
+    pub session: Option<String>,
     /// A grammar the output must follow.
     pub constraint: Option<Constraint>,
 }

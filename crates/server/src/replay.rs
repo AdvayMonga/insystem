@@ -382,7 +382,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             let id = next_id;
             next_id += 1;
             let n = prompt.len();
-            let req = Request { id, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: r.out, ignore_eos: true, ..Default::default() } };
+            let req = Request { id, prompt, cache_salt: None, session: Some(si.to_string()), constraint: None, params: SamplingParams { max_tokens: r.out, ignore_eos: true, ..Default::default() } };
             match eng.add_request(req) {
                 Ok(()) => {
                     prompt_tokens += n as u64;
@@ -517,7 +517,7 @@ mod tests {
         let cfg = EngineConfig { max_num_seqs: 1, max_num_batched_tokens: 64, max_model_len: 128, enable_prefix_caching: true, eos_token_ids: vec![], num_speculative_tokens: 0, pipeline_depth: 1, publish_kv_events: false, decode_reserve_tokens: 0, save_finished: false };
         let mut e = Engine::new(cfg, exec).unwrap();
         for id in 1..=3u64 {
-            e.add_request(Request { id, prompt: (1..=17).map(|t| t + id.min(2) as u32 * 100).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 3, ignore_eos: true, ..Default::default() } }).unwrap();
+            e.add_request(Request { id, prompt: (1..=17).map(|t| t + id.min(2) as u32 * 100).collect(), cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 3, ignore_eos: true, ..Default::default() } }).unwrap();
         }
         while e.has_work() {
             e.step().unwrap();

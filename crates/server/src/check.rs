@@ -62,6 +62,7 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
                 id: (pass * n + i) as u64,
                 prompt: p.clone(),
                 cache_salt: None,
+                session: None,
                 constraint: None,
                 params: SamplingParams {
                     max_tokens: o.tokens.len() as u32,

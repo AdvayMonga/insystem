@@ -4,7 +4,8 @@
 //! (see `insystem_kvkey`), so equal hashes mean equal prefixes. A block whose reference count
 //! drops to zero goes to the tail of an LRU free list but keeps its hash: a later request with
 //! the same prefix takes it back off the list. Allocation pops the head of the list (the least
-//! recently freed block) and drops its hash.
+//! recently freed block) and drops its hash. A free block known to be dead (no later request will
+//! reach it) moves to the head, so it goes before any live one.
 
 use std::collections::HashMap;
 
@@ -19,6 +20,8 @@ pub struct Evicted {
     pub hash: BlockHash,
     pub parent: Option<BlockHash>,
     pub block: u32,
+    /// It was demoted as dead, so it is not worth keeping in the store.
+    pub dead: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -29,6 +32,8 @@ struct Block {
     prev: u32,
     next: u32,
     in_free: bool,
+    /// Demoted to the head of the free list; cleared when taken.
+    dead: bool,
 }
 
 pub struct BlockPool {
@@ -45,7 +50,7 @@ pub struct BlockPool {
 impl BlockPool {
     pub fn new(num_blocks: usize, prefix_caching: bool) -> Self {
         let mut m = Self {
-            blocks: vec![Block { ref_cnt: 0, hash: None, parent: None, prev: NIL, next: NIL, in_free: false }; num_blocks],
+            blocks: vec![Block { ref_cnt: 0, hash: None, parent: None, prev: NIL, next: NIL, in_free: false, dead: false }; num_blocks],
             head: NIL,
             tail: NIL,
             num_free: 0,
@@ -117,6 +122,7 @@ impl BlockPool {
         if self.blocks[b as usize].in_free {
             self.unlink(b);
         }
+        self.blocks[b as usize].dead = false;
         self.blocks[b as usize].ref_cnt += 1;
     }
 
@@ -136,9 +142,10 @@ impl BlockPool {
             if let Some(h) = blk.hash.take() {
                 if self.cached.get(&h) == Some(&b) {
                     self.cached.remove(&h);
-                    self.evicted.push(Evicted { hash: h, parent: blk.parent, block: b });
+                    self.evicted.push(Evicted { hash: h, parent: blk.parent, block: b, dead: blk.dead });
                 }
             }
+            blk.dead = false;
             blk.ref_cnt = 1;
             out.push(b);
         }
@@ -178,6 +185,17 @@ impl BlockPool {
         self.num_free += 1;
     }
 
+    /// Moves the free cached block holding `hash` to the head of the free list, to be evicted
+    /// first; blocks in use are left alone.
+    pub fn demote(&mut self, hash: &BlockHash) {
+        let Some(b) = self.lookup(hash) else { return };
+        if self.blocks[b as usize].in_free {
+            self.unlink(b);
+            self.push_head(b);
+            self.blocks[b as usize].dead = true;
+        }
+    }
+
     /// Records the hash of a block that has just become full and computed. Returns whether the
     /// hash is new to the pool.
     pub fn register(&mut self, block: u32, hash: BlockHash, parent: Option<BlockHash>) -> bool {
@@ -210,7 +228,7 @@ impl BlockPool {
             .filter_map(|b| {
                 let blk = &self.blocks[b as usize];
                 let h = blk.hash.filter(|h| self.cached.get(h) == Some(&b))?;
-                Some(Evicted { hash: h, parent: blk.parent, block: b })
+                Some(Evicted { hash: h, parent: blk.parent, block: b, dead: blk.dead })
             })
             .collect()
     }

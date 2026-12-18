@@ -52,6 +52,7 @@ struct Entry {
     groups: u64,
     parent: Option<BlockHash>,
     on_disk: bool,
+    /// 0 marks an entry demoted as dead.
     last_use: u64,
 }
 
@@ -145,6 +146,15 @@ impl StoreIndex {
         }
     }
 
+    /// Makes an entry its tier's next to go; from memory it is dropped, not moved to disk.
+    pub fn demote(&mut self, hash: BlockHash) {
+        if let Some(e) = self.entries.get_mut(&hash) {
+            e.last_use = 0;
+            let lru = if e.on_disk { &mut self.disk } else { &mut self.host };
+            lru.order.push_front((hash, 0));
+        }
+    }
+
     /// Adds `groups` under `hash` in memory, bringing an entry on disk back whole; returns what moved.
     pub fn insert(&mut self, hash: BlockHash, groups: u64, parent: Option<BlockHash>) -> Moves {
         let mut moves = Moves::default();
@@ -153,7 +163,7 @@ impl StoreIndex {
             Some(e) => {
                 e.groups |= groups;
                 e.on_disk = false;
-                e.last_use = 0;
+                e.last_use = u64::MAX;
                 self.disk.len -= 1;
                 self.make_room(1, &mut moves);
                 self.host.len += 1;
@@ -179,7 +189,7 @@ impl StoreIndex {
     fn make_room(&mut self, n: usize, moves: &mut Moves) {
         while self.host.len + n > self.host.capacity {
             let Some(h) = self.pop_lru(false) else { return };
-            if self.disk.capacity == 0 {
+            if self.disk.capacity == 0 || self.entries[&h].last_use == 0 {
                 self.entries.remove(&h);
                 self.host.len -= 1;
                 moves.evicted.push((h, Medium::Store));
@@ -271,5 +281,21 @@ mod tests {
         // Indexing the two reserved entries moves nothing more.
         assert!(s.insert(h(4), 1, None).spilled.is_empty() && s.insert(h(5), 1, None).spilled.is_empty());
         assert_eq!(s.reserve(9).spilled.len(), 3);
+    }
+
+    /// A demoted entry goes before older ones, and from memory it is dropped, not spilled.
+    #[test]
+    fn demoted_entries_go_first_and_skip_disk() {
+        let mut s = StoreIndex::new(2, 2);
+        let h = |i| BlockHash(i);
+        s.insert(h(1), 1, None);
+        s.insert(h(2), 1, None);
+        s.demote(h(2));
+        let m = s.insert(h(3), 1, None);
+        assert_eq!((m.spilled, m.evicted), (vec![], vec![(h(2), Medium::Store)]));
+        // Used again, it is live.
+        s.demote(h(3));
+        s.touch(h(3));
+        assert_eq!(s.insert(h(4), 1, None).spilled, vec![(h(1), None)]);
     }
 }

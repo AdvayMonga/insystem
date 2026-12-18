@@ -71,14 +71,14 @@ pub fn run(mut a: BenchArgs, requests: &Path) -> anyhow::Result<()> {
             continue;
         }
         let id = queue.len() as u64 + 1;
-        queue.push_back(Request { id, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: out as u32, ignore_eos: true, temperature: 0.0, ..Default::default() } });
+        queue.push_back(Request { id, prompt, cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: out as u32, ignore_eos: true, temperature: 0.0, ..Default::default() } });
     }
     anyhow::ensure!(!queue.is_empty(), "no request fits in {room} positions");
     let n_req = queue.len();
     let n_in: usize = queue.iter().map(|r| r.prompt.len()).sum();
 
     // Warm up: one short request, so first-touch costs are not measured.
-    eng.add_request(Request { id: u64::MAX, prompt: vec![1, 2, 3, 4], cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 2, ignore_eos: true, ..Default::default() } })?;
+    eng.add_request(Request { id: u64::MAX, prompt: vec![1, 2, 3, 4], cache_salt: None, session: None, constraint: None, params: SamplingParams { max_tokens: 2, ignore_eos: true, ..Default::default() } })?;
     while eng.has_work() {
         eng.step()?;
     }

@@ -736,3 +736,26 @@ memory for the same reason. The tier extends D31 rather than adding a path besid
 - Replay of 64 synthetic 12-turn sessions (16 at once, 40k-token cache, 20k-token store): hit
   rate 0.38 without the disk tier, 0.89 with 200k tokens of disk. The simulator charges disk
   loads as host loads, so its time to first token is optimistic.
+
+**D67. A session's blocks its next prompt drops are evicted first** (extends D7 and D31).
+Reasoning is ~40% of an agent's generated tokens and is almost never read again: chat templates
+drop earlier turns' reasoning, and compaction or an edited history drops more (NVIDIA Dynamo
+evicts reasoning KV first for this reason). Hashes are chained, so once a prompt diverges from
+what was generated, every later block of the previous turn is unreachable; no parsing of
+reasoning is needed to find them.
+- The engine takes a request's session from the router's headers (`X-Session-ID`,
+  `X-Correlation-ID`, `x-dynamo-session-id`, `x-smg-routing-key`). A finished request's full
+  block hashes are remembered for its session; when the session's next request arrives, those
+  its prompt does not reach are dead.
+- A dead block that is free moves to the head of every group's free list, so it goes before
+  any live block, and is not saved to the store when the cache reuses it; it still serves a hit
+  until then. A dead store entry is its tier's next to go, dropped rather than moved to disk.
+  Blocks in use, and requests without a session, are untouched.
+- Remembered hashes are capped at the cache's block count, oldest sessions forgotten first.
+- A sub-agent sharing its parent's session id marks the parent's context dead too; this is
+  soft (demoted, not dropped) and in replay cost nothing measurable.
+- Replay of 64 synthetic 12-turn sessions whose output is never re-sent (16 at once): hit rate
+  0.34 to 0.36 with a 100k-token cache, 0.68 to 0.76 with 60k cache, 20k store and 100k disk;
+  with a sub-agent every third turn, 0.44 to 0.50 and 0.71 to 0.74. Throughput and time to
+  first token move within a few percent. On an overloaded 60k cache without a store (hit rate
+  4%) it is noise (0.040 to 0.032).

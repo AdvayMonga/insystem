@@ -105,7 +105,8 @@ impl KvCache {
             if g == self.primary && self.publish_events {
                 self.events.push(KvEvent::BlockRemoved { block_hashes: gone.iter().map(|e| e.hash).collect(), medium: Medium::Device });
             }
-            self.evicted.extend(gone.iter().map(|e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent)));
+            // Dead blocks are not saved to the store.
+            self.evicted.extend(gone.iter().filter(|e| !e.dead).map(|e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent)));
         }
     }
 
@@ -136,9 +137,9 @@ impl KvCache {
         self.pools.iter().map(BlockPool::num_cached).collect()
     }
 
-    /// Every cached block of every group, with its parent.
+    /// Every cached block of every group that is not dead, with its parent.
     pub fn cached(&self) -> Vec<(BlockCopy, Option<BlockHash>)> {
-        self.pools.iter().enumerate().flat_map(|(g, p)| p.cached_blocks().into_iter().map(move |e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent))).collect()
+        self.pools.iter().enumerate().flat_map(|(g, p)| p.cached_blocks().into_iter().filter(|e| !e.dead).map(move |e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent))).collect()
     }
 
     pub fn reset_prefix_cache(&mut self) {
@@ -237,6 +238,13 @@ impl KvCache {
         };
         self.note_evictions();
         hit
+    }
+
+    /// Moves the free cached blocks of `hashes` to the front of every group's eviction order.
+    pub fn demote(&mut self, hashes: &[BlockHash]) {
+        for p in &mut self.pools {
+            hashes.iter().for_each(|h| p.demote(h));
+        }
     }
 
     /// Leading entries of `hashes` the primary group holds, without taking them.

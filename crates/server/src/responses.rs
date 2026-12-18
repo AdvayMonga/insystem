@@ -270,7 +270,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let n_prompt = prompt.len();
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
-    if app.engine.add(Request { id, prompt: prompt.clone(), params, cache_salt: None, constraint: c }, tx).is_err() {
+    if app.engine.add(Request { id, prompt: prompt.clone(), params, cache_salt: None, session: crate::router::session_of(&headers), constraint: c }, tx).is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
     let mut choice = Choice::new(0, id, Some(Parser::new(format, &text, codec.harmony_tokens())), vec![], false);
