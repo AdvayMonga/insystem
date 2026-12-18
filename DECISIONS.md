@@ -736,3 +736,18 @@ memory for the same reason. The tier extends D31 rather than adding a path besid
 - Replay of 64 synthetic 12-turn sessions (16 at once, 40k-token cache, 20k-token store): hit
   rate 0.38 without the disk tier, 0.89 with 200k tokens of disk. The simulator charges disk
   loads as host loads, so its time to first token is optimistic.
+
+**D66. The live kernel check (D12) assumes the candidate kernel is adversarial.** YAKK (HUD's
+kernel grading research) found that kernel checks are fooled by candidates that leave stale
+results in a reused buffer, return constants, read only part of the input, or are right only on
+the probe they were tried on. The CPU check closes each:
+- Before every probe pass every working buffer (activations, per-layer scratch, logits) is
+  filled with NaN, so a kernel that does not write its output yields NaN, and a NaN anywhere in
+  the logits fails the check (before, `f32::max` skipped NaN, so an all-NaN result passed).
+- The probe batch is three sequences of different lengths and token ids (48, 29, 11 tokens, in
+  their own reserved KV blocks), and every sequence's last-row logits are compared, so a kernel
+  that ignores part of its input or returns a constant differs on some row.
+- The candidate runs the probe twice and both runs must match, so a kernel right only on its
+  first call fails.
+The metric and tolerance are unchanged: max abs difference over all rows relative to the
+largest logit, default 1e-2. Unit tests swap in each cheat and check it is rejected.

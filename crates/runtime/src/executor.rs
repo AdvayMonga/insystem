@@ -84,6 +84,13 @@ impl Bufs {
             Buf::Logits => &mut self.logits,
         }
     }
+
+    /// Fills every buffer with NaN, so a pass's result holds nothing from an earlier pass.
+    fn poison(&mut self) {
+        for b in [&mut self.resid, &mut self.normed, &mut self.qkv, &mut self.attn, &mut self.delta, &mut self.gate_up, &mut self.act, &mut self.last, &mut self.logits] {
+            b.fill(f32::NAN);
+        }
+    }
 }
 
 pub struct CpuExecutor {
@@ -120,7 +127,8 @@ pub struct CpuExecutor {
     comm: Option<Box<dyn Comm>>,
 }
 
-const PROBE_TOKENS: usize = 48;
+/// Lengths of the kernel check's probe sequences, longest first.
+const PROBE_LENS: [usize; 3] = [48, 29, 11];
 /// Forward passes per attention probe.
 const ATTN_PROBE_EVERY: u64 = 64;
 
@@ -161,7 +169,7 @@ impl CpuExecutor {
         let shard = comm.as_ref().map_or(Shard::WHOLE, |c| Shard { rank: c.rank(), size: c.size() });
         let spec = spec.sharded(shard.size)?;
         let kernels = KernelSet::by_names(&cfg.matmul, &cfg.attention).map_err(anyhow::Error::msg)?;
-        let probe_blocks = PROBE_TOKENS.div_ceil(cfg.block_size);
+        let probe_blocks = PROBE_LENS.iter().map(|n| n.div_ceil(cfg.block_size)).sum();
         // The KV cache's pages are mapped while the weights load: neither needs the other.
         let (weights, kv) = rayon::join(
             || startup::time("weights", || ModelWeights::load(&store, &spec, kernels.matmul, shard)),
@@ -182,7 +190,7 @@ impl CpuExecutor {
         let weights = weights.context("loading weights")?;
         let (groups, layer_group, k_cache, v_cache) = kv?;
         let d = spec.layers[0].attn.head_dim;
-        let rope = RopeTable::new(spec.rope.rotary_dim.unwrap_or(d), spec.rope.theta, cfg.max_model_len.min(spec.max_position).max(PROBE_TOKENS), spec.rope.llama3_scaling);
+        let rope = RopeTable::new(spec.rope.rotary_dim.unwrap_or(d), spec.rope.theta, cfg.max_model_len.min(spec.max_position).max(PROBE_LENS[0]), spec.rope.llama3_scaling);
         let program = compile(&spec, shard.size)?;
         let profile = cfg.profile.then(OpTimes::default);
         let rows = Rows::new(cfg.block_size, groups.len());
@@ -489,45 +497,51 @@ impl CpuExecutor {
         }
     }
 
-    /// A one-sequence plan over the reserved probe blocks.
+    /// A plan of `PROBE_LENS` sequences, each with its own token ids, over the reserved probe blocks.
     fn probe_plan(&self) -> BatchPlan {
-        let bs = self.cfg.block_size;
-        let n = PROBE_TOKENS;
+        let bs = self.cfg.block_size as u32;
+        let v = self.spec.vocab_size as u32;
         let tables: Vec<Vec<u32>> = self.groups.iter().map(|g| (0..self.probe_blocks as u32).map(|b| g.num_blocks as u32 + b).collect()).collect();
-        BatchPlan {
-            step: u64::MAX,
-            token_ids: (0..n as u32).map(|i| (i * 7919 + 13) % self.spec.vocab_size as u32).collect(),
-            positions: (0..n as u32).collect(),
-            slot_mapping: tables.iter().map(|t| (0..n).map(|p| t[p / bs] * bs as u32 + (p % bs) as u32).collect()).collect(),
-            seqs: vec![SeqSlice {
+        let mut plan = BatchPlan { step: u64::MAX, token_ids: vec![], positions: vec![], slot_mapping: vec![vec![]; tables.len()], seqs: vec![], block_tables: vec![], num_prefill_tokens: 0, fills: Vec::new() };
+        let mut bt_start = 0;
+        for (k, &n) in PROBE_LENS.iter().enumerate() {
+            let (n, nb) = (n as u32, n.div_ceil(bs as usize) as u32);
+            plan.seqs.push(SeqSlice {
                 seq_id: u64::MAX,
-                q_start: 0,
-                q_len: n as u32,
-                ctx_len: n as u32,
-                bt_start: 0,
-                bt_len: self.probe_blocks as u32,
+                q_start: plan.token_ids.len() as u32,
+                q_len: n,
+                ctx_len: n,
+                bt_start,
+                bt_len: nb,
                 sample: Some(SamplerSpec { temperature: 0.0, top_k: 0, top_p: 1.0, rng_seed: 0, top_logprobs: 0 }),
                 n_sample: 1,
                 mask: None,
-            }],
-            block_tables: tables,
-            num_prefill_tokens: n as u32,
-            fills: Vec::new(),
+            });
+            plan.token_ids.extend((0..n).map(|i| (i * 7919 + 13 + k as u32 * 104_729) % v));
+            plan.positions.extend(0..n);
+            for (sm, t) in plan.slot_mapping.iter_mut().zip(&tables) {
+                sm.extend((0..n).map(|p| t[(bt_start + p / bs) as usize] * bs + p % bs));
+            }
+            bt_start += nb;
         }
+        plan.num_prefill_tokens = plan.token_ids.len() as u32;
+        plan.block_tables = tables;
+        plan
     }
 
-    /// Logits of the probe batch's last token under the current kernels.
+    /// Logits of every probe sequence's last token under the current kernels, from NaN-filled buffers.
     pub fn probe_logits(&mut self) -> Vec<f32> {
         let plan = self.probe_plan();
         let prof = self.profile.take();
+        self.bufs.poison();
         self.forward(&plan);
         self.profile = prof;
-        self.bufs.logits[..self.spec.vocab_size].to_vec()
+        self.bufs.logits[..PROBE_LENS.len() * self.spec.vocab_size].to_vec()
     }
 
     /// Switches kernels on the live executor. Weights are repacked for the new matmul; the probe
-    /// batch's logits under the new kernels must match the current ones within `tol` (max abs
-    /// difference relative to the largest logit), or the switch is undone.
+    /// batch's logits under the new kernels, run twice, must both match the current ones within
+    /// `tol` (max abs difference relative to the largest logit), or the switch is undone.
     pub fn swap_kernels(&mut self, new: KernelSet, tol: f32) -> anyhow::Result<f32> {
         let before = self.probe_logits();
         let old = self.kernels;
@@ -539,9 +553,13 @@ impl CpuExecutor {
             None
         };
         self.kernels = new;
-        let after = self.probe_logits();
         let scale = before.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
-        let err = before.iter().zip(&after).fold(0f32, |m, (a, b)| m.max((a - b).abs())) / scale;
+        let mut err = 0f32;
+        for _ in 0..2 {
+            let after = self.probe_logits();
+            // Unlike `f32::max`, a NaN difference sticks, so any NaN logit fails.
+            err = before.iter().zip(&after).map(|(a, b)| (a - b).abs() / scale).fold(err, |m, d| if d > m || d.is_nan() { d } else { m });
+        }
         if err.is_nan() || err > tol {
             self.kernels = old;
             if let Some(w) = old_weights {
@@ -639,4 +657,118 @@ fn supported_on_cpu(spec: &ModelSpec) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use insystem_kernels::registry::{attention_kernel, AttentionKernel, MatmulKernel};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const LAYERS: usize = 2;
+
+    /// A Llama of `LAYERS` layers with random weights, loaded with the naive matmul and flash attention.
+    fn tiny(name: &str) -> CpuExecutor {
+        let dir = std::env::temp_dir().join(format!("insystem-swap-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (v, h, kv, f) = (256, 64, 32, 128);
+        let cfg = serde_json::json!({"architectures": ["LlamaForCausalLM"], "vocab_size": v, "hidden_size": h, "intermediate_size": f,
+            "num_hidden_layers": LAYERS, "num_attention_heads": 4, "num_key_value_heads": 2, "max_position_embeddings": 128});
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rand = |shape: Vec<usize>, scale: f32| {
+            let n = shape.iter().product();
+            let v: Vec<f32> = (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * scale
+                })
+                .collect();
+            (shape, v)
+        };
+        let mut t = vec![("model.embed_tokens.weight".to_string(), rand(vec![v, h], 2.0)), ("lm_head.weight".into(), rand(vec![v, h], 0.5)), ("model.norm.weight".into(), (vec![h], vec![1.0; h]))];
+        for l in 0..LAYERS {
+            let p = format!("model.layers.{l}.");
+            for (n, s) in [("self_attn.q_proj", vec![h, h]), ("self_attn.k_proj", vec![kv, h]), ("self_attn.v_proj", vec![kv, h]), ("self_attn.o_proj", vec![h, h]), ("mlp.gate_proj", vec![f, h]), ("mlp.up_proj", vec![f, h]), ("mlp.down_proj", vec![h, f])] {
+                t.push((format!("{p}{n}.weight"), rand(s, 0.5)));
+            }
+            for n in ["input_layernorm", "post_attention_layernorm"] {
+                t.push((format!("{p}{n}.weight"), (vec![h], vec![1.0; h])));
+            }
+        }
+        let (mut header, mut data) = (serde_json::Map::new(), Vec::new());
+        for (name, (shape, v)) in &t {
+            let start = data.len();
+            data.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            header.insert(name.clone(), serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}));
+        }
+        let hb = serde_json::to_vec(&header).unwrap();
+        std::fs::write(dir.join("model.safetensors"), [&(hb.len() as u64).to_le_bytes()[..], &hb, &data].concat()).unwrap();
+        let spec = insystem_model::hf::spec_from_config(&cfg).unwrap();
+        let store = WeightStore::open(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        CpuExecutor::from_parts(spec, store, ExecutorConfig { kv_cache_bytes: 1 << 20, matmul: "naive".into(), attention: "flash".into(), ..Default::default() }).unwrap()
+    }
+
+    fn flash(a: &AttnArgs) {
+        (attention_kernel("flash").unwrap().run)(a)
+    }
+
+    /// Zeroes output rows `from..` of the batch.
+    fn zero_rows(a: &AttnArgs, from: usize) {
+        let w = a.n_heads * a.head_dim;
+        let rows = a.seqs.iter().map(|s| s.q_start + s.q_len).max().unwrap_or(0);
+        // SAFETY: the output holds `rows` rows of `w` floats.
+        unsafe { std::slice::from_raw_parts_mut(a.out.add(from * w), rows.saturating_sub(from) * w).fill(0.0) };
+    }
+
+    /// Swaps in test kernels running `attn` and `mm`.
+    fn swap_both(name: &str, attn: fn(&AttnArgs), mm: fn(&[f32], usize, &PackedWeight, &mut [f32])) -> anyhow::Result<f32> {
+        let mut e = tiny(name);
+        let attention: &'static AttentionKernel = Box::leak(Box::new(AttentionKernel { name: "test", about: "", run: attn, supported: || true }));
+        let matmul: &'static MatmulKernel = Box::leak(Box::new(MatmulKernel { name: "test", run: mm, ..*e.kernels.matmul }));
+        let r = e.swap_kernels(KernelSet { matmul, attention }, 1e-2);
+        if r.is_err() {
+            assert_eq!((e.kernels.matmul.name, e.kernels.attention.name), ("naive", "flash"), "a rejected swap keeps the old kernels");
+        }
+        r
+    }
+
+    fn swap(name: &str, attn: fn(&AttnArgs)) -> anyhow::Result<f32> {
+        swap_both(name, attn, insystem_kernels::matmul::naive)
+    }
+
+    #[test]
+    fn a_correct_variant_is_accepted() {
+        let err = swap("naive", attention_kernel("naive").unwrap().run).unwrap();
+        assert!(err < 1e-4, "{err}");
+    }
+
+    #[test]
+    fn a_matmul_that_writes_nothing_is_rejected() {
+        assert!(swap_both("nothing", flash, |_, _, _, _| {}).is_err());
+    }
+
+    #[test]
+    fn a_kernel_that_reads_only_the_first_sequence_is_rejected() {
+        assert!(swap("first-seq", |a| {
+            flash(&AttnArgs { seqs: &a.seqs[..1], ..*a });
+            zero_rows(a, a.seqs[0].q_len);
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn a_kernel_right_only_on_its_first_pass_is_rejected() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        assert!(swap("first-pass", |a| {
+            if CALLS.fetch_add(1, Ordering::Relaxed) < LAYERS {
+                flash(a)
+            } else {
+                zero_rows(a, 0)
+            }
+        })
+        .is_err());
+    }
 }
