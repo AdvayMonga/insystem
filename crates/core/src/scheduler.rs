@@ -395,8 +395,6 @@ impl Scheduler {
         }
     }
 
-    /// Blocks a running sequence may still need: the rest of its known tokens, what in-flight
-    /// steps may add, and its decode reserve.
     /// What the policy is told about the step being planned.
     fn facts(&mut self) -> StepFacts {
         let front = self.waiting.front().map_or(0, |s| s.id);
