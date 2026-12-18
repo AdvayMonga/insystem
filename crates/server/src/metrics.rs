@@ -102,8 +102,8 @@ impl Metrics {
         let sum = |k: &str| stats.get(k).and_then(Value::as_array).map_or(0.0, |a| a.iter().filter_map(Value::as_f64).sum());
         let total = sum("kv_total_blocks");
         gauge("insystem_kv_cache_usage_ratio", "Share of KV cache blocks in use, over all groups.", if total > 0.0 { 1.0 - sum("kv_free_blocks") / total } else { 0.0 });
-        gauge("insystem_plan_version", "Plans applied since start.", stats.pointer("/plan/version").and_then(Value::as_f64).unwrap_or(0.0));
-        gauge("insystem_plan_speculative_tokens", "Draft tokens per step in the current plan.", stats.pointer("/plan/num_speculative_tokens").and_then(Value::as_f64).unwrap_or(0.0));
+        gauge("insystem_setup_version", "Setups applied since start.", stats.pointer("/setup/version").and_then(Value::as_f64).unwrap_or(0.0));
+        gauge("insystem_setup_script_errors", "Calls the current setup's script failed.", stats.pointer("/setup/script_errors").and_then(Value::as_f64).unwrap_or(0.0));
         m.ttft.render(&mut out, "insystem_time_to_first_token_seconds", "From request arrival to its first token.");
         m.itl.render(&mut out, "insystem_inter_token_latency_seconds", "Between consecutive output tokens.");
         m.e2e.render(&mut out, "insystem_request_latency_seconds", "From request arrival to its last token.");

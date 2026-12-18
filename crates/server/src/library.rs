@@ -1,0 +1,247 @@
+//! The setup library: for each kind of traffic an engine has met, the setup that serves it
+//! best, with the recording it won on. A directory on a volume, so it outlives the engine:
+//!
+//! ```text
+//! setups/NAME.json     the setup, its score, and the engine sizes and step times of its recording
+//! setups/NAME.jsonl    the recording
+//! current              the name of the setup in effect
+//! recordings/T.jsonl   recent traffic kept for a search, with T.json beside it
+//! search-wanted.json   written when the score fell and stayed down
+//! ```
+//!
+//! A setup added to the library replaces every saved setup it is no worse than on that setup's
+//! own recording, so the library holds one setup per kind of traffic and nothing else.
+
+use std::path::{Path, PathBuf};
+
+use insystem_core::profile::bucket_rows;
+use insystem_core::{Setup, WorkloadProfile};
+use serde::{Deserialize, Serialize};
+
+use crate::engine_thread::EngineFacts;
+use crate::record::Recorded;
+use crate::replay::{self, ReplayArgs, Session};
+use crate::target::{Score, Target};
+
+/// Step times measured on an engine, as `replay` takes them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Cost {
+    /// Seconds of a step that only decodes, by the most rows of its size.
+    pub decode_step: Vec<(usize, f64)>,
+    /// Seconds a step that also computes prompt tokens takes before those tokens' own time.
+    pub mixed_step: Vec<(usize, f64)>,
+    /// Seconds one prompt token adds to a step.
+    pub prefill_token_s: Option<f64>,
+}
+
+impl Cost {
+    /// The step times `window` measured, and `lifetime`'s for the step sizes it did not see.
+    pub fn learned(window: &WorkloadProfile, lifetime: &WorkloadProfile) -> Self {
+        let mean = |count: &[u64], seconds: &[f64], b: usize| (count.get(b).copied().unwrap_or(0) > 0).then(|| seconds[b] / count[b] as f64);
+        let pure = |b: usize| mean(&window.pure_count, &window.pure_seconds, b).or_else(|| mean(&lifetime.pure_count, &lifetime.pure_seconds, b));
+        let token = |p: &WorkloadProfile| {
+            if p.prefill_tokens > 0 {
+                return Some(p.prefill_seconds / p.prefill_tokens as f64);
+            }
+            // With no step of prompt tokens alone: what they added to steps that also decoded.
+            let (mut added, mut tokens) = (0.0, 0.0);
+            for b in 0..p.mixed_count.len() {
+                if let (Some(base), true) = (pure(b), p.mixed_count[b] > 0) {
+                    added += p.mixed_seconds[b] - base * p.mixed_count[b] as f64;
+                    tokens += p.mixed_tokens[b];
+                }
+            }
+            (tokens > 0.0).then(|| (added / tokens).max(0.0))
+        };
+        let prefill_token_s = token(window).or_else(|| token(lifetime));
+        let buckets = window.pure_count.len().max(lifetime.pure_count.len());
+        let mut cost = Cost { prefill_token_s, ..Default::default() };
+        for b in 0..buckets {
+            if let Some(t) = pure(b) {
+                cost.decode_step.push((bucket_rows(b), t));
+            }
+            let mixed = [window, lifetime].into_iter().find(|p| p.mixed_count.get(b).copied().unwrap_or(0) > 0);
+            if let Some(p) = mixed {
+                let n = p.mixed_count[b] as f64;
+                let base = p.mixed_seconds[b] / n - prefill_token_s.unwrap_or(0.0) * p.mixed_tokens[b] / n;
+                cost.mixed_step.push((bucket_rows(b), base.max(pure(b).unwrap_or(0.0))));
+            }
+        }
+        cost
+    }
+}
+
+/// The replay arguments of an engine with sizes `facts` and step times `cost`.
+pub fn sim_args(facts: &EngineFacts, cost: &Cost) -> ReplayArgs {
+    let mut a = ReplayArgs::defaults();
+    a.max_num_seqs = facts.max_num_seqs;
+    a.max_num_batched_tokens = facts.max_num_batched_tokens;
+    a.max_model_len = facts.max_model_len;
+    a.decode_reserve_tokens = facts.decode_reserve_tokens;
+    a.kv_tokens = facts.kv_tokens;
+    a.store_tokens = facts.store_tokens;
+    a.cost.decode_step = cost.decode_step.clone();
+    a.cost.mixed_step = cost.mixed_step.clone();
+    a.cost.prefill_token_s = cost.prefill_token_s;
+    a
+}
+
+/// The score `setup` gets on `sessions` replayed with `args`; none when nothing finished.
+pub fn sim_score(sessions: &[Session], block_size: usize, args: &ReplayArgs, setup: &Setup, target: &Target) -> anyhow::Result<Option<Score>> {
+    let r = replay::simulate(sessions, block_size, args, setup)?;
+    Ok((r.requests > 0).then(|| target.score(&r.measured())))
+}
+
+/// A saved setup and what its recording was measured on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub setup: Setup,
+    /// Its score on its recording, where it was last measured.
+    pub score: Option<Score>,
+    pub facts: EngineFacts,
+    pub cost: Cost,
+}
+
+#[derive(Clone, Debug)]
+pub struct Library {
+    dir: PathBuf,
+}
+
+fn file_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
+}
+
+impl Library {
+    pub fn open(dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(dir.join("setups"))?;
+        std::fs::create_dir_all(dir.join("recordings"))?;
+        Ok(Self { dir: dir.to_path_buf() })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The saved setups, by name.
+    pub fn entries(&self) -> anyhow::Result<Vec<Entry>> {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(self.dir.join("setups"))?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+        paths.sort();
+        paths.iter().map(|p| Ok(serde_json::from_str(&std::fs::read_to_string(p)?)?)).collect()
+    }
+
+    /// The recording `name` won on, and its block size.
+    pub fn recording(&self, name: &str) -> anyhow::Result<(Vec<Session>, usize)> {
+        replay::load(&self.dir.join("setups").join(format!("{}.jsonl", file_name(name))), 0, f64::INFINITY)
+    }
+
+    /// Saves `entry` with its `recording`, removing every saved setup it is no worse than on
+    /// that setup's own recording. Returns the names removed.
+    pub fn add(&self, entry: &Entry, recording: &[Recorded], target: &Target) -> anyhow::Result<Vec<String>> {
+        anyhow::ensure!(!entry.setup.name.is_empty(), "a saved setup needs a name");
+        let mut removed = Vec::new();
+        for old in self.entries()? {
+            if old.setup.name == entry.setup.name {
+                continue;
+            }
+            let (sessions, block) = self.recording(&old.setup.name)?;
+            let args = sim_args(&old.facts, &old.cost);
+            let (new, kept) = (sim_score(&sessions, block, &args, &entry.setup, target)?, sim_score(&sessions, block, &args, &old.setup, target)?);
+            if let (Some(new), Some(kept)) = (new, kept) {
+                if !kept.beats(&new, 0.0) {
+                    self.remove(&old.setup.name)?;
+                    removed.push(old.setup.name);
+                }
+            }
+        }
+        let stem = self.dir.join("setups").join(file_name(&entry.setup.name));
+        crate::record::write(&stem.with_extension("jsonl"), recording, entry.facts.block_size)?;
+        std::fs::write(stem.with_extension("json"), serde_json::to_string_pretty(entry)?)?;
+        Ok(removed)
+    }
+
+    pub fn remove(&self, name: &str) -> anyhow::Result<()> {
+        let stem = self.dir.join("setups").join(file_name(name));
+        std::fs::remove_file(stem.with_extension("json"))?;
+        let _ = std::fs::remove_file(stem.with_extension("jsonl"));
+        Ok(())
+    }
+
+    /// The name of the setup in effect, if one was noted.
+    pub fn current(&self) -> Option<String> {
+        std::fs::read_to_string(self.dir.join("current")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    pub fn set_current(&self, name: &str) -> anyhow::Result<()> {
+        Ok(std::fs::write(self.dir.join("current"), name)?)
+    }
+
+    /// Keeps `recording` for a search, with the engine's sizes, step times and `note` beside
+    /// it, and writes the flag that asks for one. Returns the recording's path.
+    pub fn want_search(&self, recording: &[Recorded], facts: &EngineFacts, cost: &Cost, note: serde_json::Value) -> anyhow::Result<PathBuf> {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        let path = self.dir.join("recordings").join(format!("{t}.jsonl"));
+        crate::record::write(&path, recording, facts.block_size)?;
+        std::fs::write(path.with_extension("json"), serde_json::to_string_pretty(&Meta { facts: *facts, cost: cost.clone() })?)?;
+        std::fs::write(self.dir.join("search-wanted.json"), serde_json::to_string_pretty(&serde_json::json!({"recording": path, "unix_time": t, "note": note}))?)?;
+        Ok(path)
+    }
+}
+
+/// What a recording was measured on: the file beside it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Meta {
+    pub facts: EngineFacts,
+    pub cost: Cost,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use insystem_core::Values;
+
+    fn recording(n: usize, every: f64) -> Vec<Recorded> {
+        (0..n).map(|i| Recorded { t: i as f64 * every, out: 64, hash_ids: vec![i as u64; 4], tail: 3 }).collect()
+    }
+
+    fn entry(name: &str, admit_every: usize) -> Entry {
+        let facts = EngineFacts { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, decode_reserve_tokens: 64, kv_tokens: 200_000, store_tokens: 0, block_size: 16, vocab_size: 1000 };
+        let cost = Cost { decode_step: vec![(1, 0.002), (64, 0.008)], mixed_step: vec![(64, 0.02)], prefill_token_s: Some(0.0001) };
+        Entry { setup: Setup { name: name.into(), values: Values { admit_every, ..Default::default() }, script: None }, score: None, facts, cost }
+    }
+
+    #[test]
+    fn step_times_come_from_the_window_then_the_lifetime() {
+        let (mut w, mut l) = (WorkloadProfile::new(), WorkloadProfile::new());
+        w.record_shape(60, 0, 0.010);
+        w.record_shape(60, 100, 0.030);
+        l.record_shape(60, 0, 0.5);
+        l.record_shape(3, 0, 0.004);
+        l.record_shape(0, 1000, 0.1);
+        let c = Cost::learned(&w, &l);
+        assert_eq!(c.decode_step, vec![(4, 0.004), (64, 0.010)]);
+        // With no step of prompt tokens alone, their time is what they added to mixed steps.
+        assert!((c.prefill_token_s.unwrap() - 0.0002).abs() < 1e-12);
+        assert!((c.mixed_step[0].1 - 0.010).abs() < 1e-12 && c.mixed_step[0].0 == 64);
+        assert_eq!(Cost::learned(&l, &l).prefill_token_s, Some(0.0001));
+    }
+
+    #[test]
+    fn a_setup_replaces_the_ones_it_is_no_worse_than() {
+        let dir = std::env::temp_dir().join(format!("insystem-library-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        let target = Target::default();
+        // Under steady traffic, gathering admissions costs fewer GPU seconds per token.
+        let steady = recording(600, 0.004);
+        assert!(lib.add(&entry("plain", 1), &steady, &target).unwrap().is_empty());
+        assert_eq!(lib.add(&entry("gather", 8), &steady, &target).unwrap(), vec!["plain".to_string()]);
+        assert_eq!(lib.add(&entry("plain", 1), &steady, &target).unwrap(), Vec::<String>::new());
+        let names: Vec<String> = lib.entries().unwrap().into_iter().map(|e| e.setup.name).collect();
+        assert_eq!(names, ["gather", "plain"]);
+        lib.set_current("gather").unwrap();
+        assert_eq!(lib.current().as_deref(), Some("gather"));
+        let path = lib.want_search(&steady[..10], &entry("x", 1).facts, &entry("x", 1).cost, serde_json::json!({}));
+        assert_eq!(replay::load(&path.unwrap(), 0, 1.0).unwrap().0.len(), 10);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

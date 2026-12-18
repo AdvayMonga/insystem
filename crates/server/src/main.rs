@@ -8,6 +8,12 @@ mod http;
 mod hub;
 mod replay;
 mod responses;
+mod search;
+mod adapt;
+mod gate;
+mod library;
+mod record;
+mod target;
 mod answer;
 mod grammar;
 mod log;
@@ -71,6 +77,8 @@ enum Cmd {
     Check(check::CheckArgs),
     /// Replay agentic traces through the scheduler and KV cache with a simulated executor
     Replay(replay::ReplayArgs),
+    /// Find a setup for a stretch of traffic: agents propose, the simulator screens, a real engine decides
+    Search(search::SearchArgs),
     /// Route requests to engines, keeping each session on the engine it started on
     Router(router::RouterArgs),
     /// Print the model spec and the compiled forward program.
@@ -100,9 +108,6 @@ pub struct EngineArgs {
     /// 2, 4, 8, then every 16. `max_num_seqs` is always one.
     #[arg(long, value_delimiter = ',')]
     pub decode_menu: Vec<usize>,
-    /// While sequences run, waiting requests are admitted on every this-many-th step.
-    #[arg(long, default_value_t = 1)]
-    pub admit_every: usize,
     /// Requests the server holds beyond `max_num_seqs` (serve only); more are answered 429.
     #[arg(long, default_value_t = 1024)]
     pub max_queued_requests: usize,
@@ -164,10 +169,6 @@ pub struct EngineArgs {
     /// Draft tokens per greedy sequence per step, proposed by n-gram lookup (0 = off).
     #[arg(long, default_value_t = 0)]
     pub num_speculative_tokens: usize,
-    /// Seconds between plans made from the measured workload (serve only; 0 = keep the settings
-    /// given). A plan sets the speculation depth.
-    #[arg(long, default_value_t = 60)]
-    pub adapt_every_s: u64,
     /// Steps in flight: 2 schedules the next step while one runs. Defaults to 2 on CUDA and 1 on
     /// the CPU, whose executor runs a step inside submit.
     #[arg(long)]
@@ -283,7 +284,6 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
         },
         exec,
     )?;
-    engine.sched.admit_every = a.admit_every;
     engine.step_log = step_log.map(|f| Box::new(std::io::LineWriter::new(f)) as _);
     Ok(engine)
 }
@@ -336,6 +336,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Bench(a) => bench::run(a),
         Cmd::Check(a) => check::run(a),
         Cmd::Replay(a) => replay::run(a),
+        Cmd::Search(a) => search::run(a),
         Cmd::Router(a) => router::run(a),
         Cmd::Inspect { model } => {
             let spec = insystem_model::hf::load_spec(&model)?;

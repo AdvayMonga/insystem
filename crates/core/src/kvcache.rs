@@ -114,6 +114,10 @@ impl KvCache {
     }
 
     /// Free blocks in each group.
+    pub fn num_blocks(&self) -> Vec<usize> {
+        self.pools.iter().map(|p| p.num_blocks()).collect()
+    }
+
     pub fn num_free(&self) -> Vec<usize> {
         self.pools.iter().map(BlockPool::num_free).collect()
     }

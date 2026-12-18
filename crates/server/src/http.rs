@@ -16,7 +16,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use insystem_core::{Constraint, Plan, Request, RequestOutput, SamplingParams};
+use insystem_core::{Constraint, Policy, Request, RequestOutput, SamplingParams, Setup};
 use serde_json::{json, Value};
 use tokio::sync::mpsc as amp;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -50,6 +50,10 @@ pub(crate) struct App {
     pub(crate) vllm_metrics: bool,
     pub(crate) draining: AtomicBool,
     pub(crate) transfer: Transfer,
+    pub(crate) target: crate::target::Target,
+    /// What the adapt loop last saw and did; none when it does not run.
+    pub(crate) adapt: Option<crate::adapt::Status>,
+    pub(crate) library: Option<crate::library::Library>,
 }
 
 pub(crate) type Shared = Arc<App>;
@@ -91,6 +95,39 @@ pub struct ServeArgs {
     ssl_keyfile: Option<std::path::PathBuf>,
     #[arg(long, requires = "ssl_keyfile")]
     ssl_certfile: Option<std::path::PathBuf>,
+    /// The setup the engine starts with (JSON: `name`, `values`, `script`); without it, the
+    /// library's current setup, or the default values.
+    #[arg(long)]
+    setup: Option<std::path::PathBuf>,
+    /// What the deployment is for (TOML: `maximize`, `price_per_gpu_hour`, `[limits]`).
+    #[arg(long)]
+    target: Option<std::path::PathBuf>,
+    /// Directory of saved setups. With it the engine scores each window of serving against the
+    /// target, switches among the saved setups, and asks for a search when the score stays low.
+    #[arg(long)]
+    library: Option<std::path::PathBuf>,
+    /// Keep served requests for `/admin/window` (`--library` keeps them itself).
+    #[arg(long)]
+    record: bool,
+    /// Seconds in a window of the adapt loop.
+    #[arg(long, default_value_t = 60)]
+    adapt_every_s: u64,
+    /// Share by which a saved setup must beat the current one in replay to be switched to.
+    #[arg(long, default_value_t = 0.05)]
+    switch_margin: f64,
+    /// Share the score falls below its reference for a window to count as low.
+    #[arg(long, default_value_t = 0.2)]
+    search_drop: f64,
+    /// Low windows in a row that ask for a search.
+    #[arg(long, default_value_t = 5)]
+    search_after: u32,
+    /// Least seconds between two searches asked for.
+    #[arg(long, default_value_t = 3600)]
+    search_min_gap_s: u64,
+    /// Shell command run when a search is asked for; `INSYSTEM_RECORDING` and
+    /// `INSYSTEM_LIBRARY` name the recording and the library.
+    #[arg(long)]
+    search_command: Option<String>,
 }
 
 pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
@@ -134,21 +171,49 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
         }
         None => None,
     };
-    let adapt = (args.adapt_every_s > 0).then(|| std::time::Duration::from_secs(args.adapt_every_s));
+    let target = opts.target.as_deref().map(crate::target::Target::load).transpose()?.unwrap_or_default();
+    let library = opts.library.as_deref().map(crate::library::Library::open).transpose()?;
+    let saved = |lib: &crate::library::Library| lib.current().and_then(|name| lib.entries().ok()?.into_iter().find(|e| e.setup.name == name)).map(|e| e.setup);
+    let first: Option<Setup> = match &opts.setup {
+        Some(f) => Some(serde_json::from_str(&std::fs::read_to_string(f)?)?),
+        None => library.as_ref().and_then(saved),
+    };
+    let mut engine = engine;
+    if let Some(setup) = first {
+        log::info("setup", json!({"setup": setup}));
+        engine.sched.policy = Policy::new(setup).map_err(anyhow::Error::msg)?;
+    }
+    let adapt = library.as_ref().filter(|_| opts.adapt_every_s > 0).map(|library| crate::adapt::AdaptConfig {
+        every: std::time::Duration::from_secs(opts.adapt_every_s),
+        target,
+        library: library.clone(),
+        switch_margin: opts.switch_margin,
+        search_drop: opts.search_drop,
+        search_after: opts.search_after,
+        search_min_gap: std::time::Duration::from_secs(opts.search_min_gap_s),
+        search_command: opts.search_command.clone(),
+        keep: std::time::Duration::from_secs(opts.adapt_every_s * 10),
+    });
+    let status = adapt.as_ref().map(|_| crate::adapt::Status::default());
     let stall = (args.stall_timeout_s > 0).then(|| std::time::Duration::from_secs(args.stall_timeout_s));
-    let engine = engine_thread::spawn(engine, adapt, stall);
+    let engine = engine_thread::spawn(engine, opts.record || adapt.is_some(), stall);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let api_key = opts.api_key.filter(|k| !k.is_empty());
     let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?, api_key.as_deref())?;
-    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer });
+    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer, target, adapt: status.clone(), library });
     rt.block_on(async move {
+        if let Some((cfg, status)) = adapt.zip(status) {
+            tokio::spawn(crate::adapt::run(app.engine.clone(), cfg, status));
+        }
         let keyed = Router::new()
             .route("/v1/models", get(models))
             .route("/v1/completions", post(completions))
             .route("/v1/chat/completions", post(chat))
             .route("/v1/responses", post(crate::responses::responses))
             .route("/admin/kernels", post(swap_kernels))
-            .route("/admin/plan", get(get_plan).post(set_plan))
+            .route("/admin/setup", get(get_setup).post(set_setup))
+            .route("/admin/window", post(take_window))
+            .route("/admin/adapt", get(adapt_status))
             .route("/stats", get(stats))
             .route("/kv/events", get(kv_events))
             .route("/kv/info", get(kv_info))
@@ -301,22 +366,56 @@ async fn swap_kernels(State(app): State<Shared>, Json(body): Json<Value>) -> Res
     }
 }
 
-/// The plan the engine runs and the workload profile the next plan will be made from.
-async fn get_plan(State(app): State<Shared>) -> Response {
-    reply(app.engine.plan().await)
+/// The setup the engine runs, its sizes and the workload profile of the window so far.
+async fn get_setup(State(app): State<Shared>) -> Response {
+    reply(app.engine.setup().await)
 }
 
-/// Applies a plan; kernels in it are checked on a probe batch first.
-async fn set_plan(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
-    let plan: Plan = match serde_json::from_value(body) {
-        Ok(p) => p,
+/// Puts a setup into effect; a script that does not compile or fails on an idle engine's facts
+/// is refused and nothing changes.
+async fn set_setup(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
+    let setup: Setup = match serde_json::from_value(body) {
+        Ok(s) => s,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    match app.engine.set_plan(plan).await {
-        Ok(Ok(p)) => Json(p).into_response(),
+    match app.engine.set_setup(setup).await {
+        Ok(Ok(version)) => Json(json!({"version": version})).into_response(),
         Ok(Err(e)) => err(StatusCode::UNPROCESSABLE_ENTITY, e),
         Err(stopped) => stopped.into_response(),
     }
+}
+
+/// Ends the window of serving being measured and starts the next: its score against the
+/// target (the body's `target`, or the server's), its step times, and with `"requests": true` the requests it served as trace lines.
+/// Needs `--record`; the adapt loop, when it runs, takes the windows itself.
+async fn take_window(State(app): State<Shared>, Json(body): Json<Value>) -> Response {
+    if app.adapt.is_some() {
+        return err(StatusCode::CONFLICT, "the adapt loop takes the windows; see /admin/adapt");
+    }
+    let w = match app.engine.window().await {
+        Ok(w) => w,
+        Err(stopped) => return stopped.into_response(),
+    };
+    let target = match body.get("target").map(|t| serde_json::from_value::<crate::target::Target>(t.clone())) {
+        Some(Ok(t)) => t,
+        Some(Err(e)) => return err(StatusCode::BAD_REQUEST, e),
+        None => app.target,
+    };
+    let score = (w.measured.requests > 0).then(|| target.score(&w.measured));
+    let cost = crate::library::Cost::learned(&w.profile, &w.profile);
+    let mut out = json!({"seconds": w.measured.seconds, "busy_seconds": w.measured.busy_seconds, "output_tokens": w.measured.output_tokens, "requests": w.measured.requests, "score": score, "target": target, "setup": w.setup, "version": w.version, "facts": w.facts, "cost": cost});
+    if body.get("requests").and_then(Value::as_bool).unwrap_or(false) {
+        let t0 = w.requests.iter().map(|r| r.t).fold(f64::INFINITY, f64::min);
+        out["recording"] = w.requests.iter().map(|r| json!({"block_size": w.facts.block_size, "start": r.t - t0, "requests": [{"t": 0.0, "out": r.out, "hash_ids": r.hash_ids, "tail": r.tail}]})).collect();
+    }
+    Json(out).into_response()
+}
+
+/// What the adapt loop last saw and did, the target, and the saved setups.
+async fn adapt_status(State(app): State<Shared>) -> Response {
+    let last = app.adapt.as_ref().map(|s| s.lock().expect("status lock").clone());
+    let saved = app.library.as_ref().and_then(|l| l.entries().ok()).map(|es| es.into_iter().map(|e| json!({"name": e.setup.name, "score": e.score})).collect::<Vec<_>>());
+    Json(json!({"running": app.adapt.is_some(), "target": app.target, "last": last, "saved": saved, "current": app.library.as_ref().and_then(|l| l.current())})).into_response()
 }
 
 /// The sampling settings of a request. Chat asks for alternatives with `logprobs: true` and

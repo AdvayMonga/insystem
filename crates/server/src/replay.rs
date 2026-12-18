@@ -19,18 +19,22 @@
 //! Prompt tokens are synthesized per hash block, so shared prefixes behave as in the trace;
 //! prefixes shared across sessions (system prompts) are not visible, since block ids are
 //! per-session.
+//!
+//! A line with `start` is a recorded request (`record.rs`): it is issued at that time whatever
+//! the concurrency, and its block ids are the engine's own, equal across requests that share a
+//! prefix. `--setup` gives the setup the scheduler runs; drafts are not simulated.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::BufRead;
 use std::path::PathBuf;
 
-use clap::{Args, ValueEnum};
-use insystem_core::{CacheSpec, Engine, EngineConfig, Executor, GroupSpec, KvKind, Request, Rows, Sampled, SamplingParams, StepDelta, StepResult, StoreIndex};
+use clap::{Args, Parser, ValueEnum};
+use insystem_core::{CacheSpec, Engine, EngineConfig, Executor, GroupSpec, KvKind, Policy, Request, Rows, Sampled, SamplingParams, Setup, StepDelta, StepResult, StoreIndex};
 use serde::Deserialize;
 use serde_json::json;
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct ReplayArgs {
     /// Trace file (JSON lines, one session per line).
     #[arg(long)]
@@ -69,20 +73,30 @@ pub struct ReplayArgs {
     /// requests are sent again through the router.
     #[arg(long)]
     pub fail_at: Option<f64>,
-    /// While sequences run, waiting requests are admitted on every this-many-th step.
-    #[arg(long, default_value_t = 1)]
-    pub admit_every: usize,
+    /// The setup the scheduler runs (JSON: `values`, `script`); none for the default values.
+    #[arg(long)]
+    pub setup: Option<PathBuf>,
+    /// Score the run against this target file.
+    #[arg(long)]
+    pub target: Option<PathBuf>,
     /// Changes of `--concurrency` during the run, `seconds:sessions` each (`20:64,40:512`).
     #[arg(long, value_delimiter = ',', value_parser = parse_shift)]
     pub concurrency_at: Vec<(f64, usize)>,
-    /// Simulated seconds between plans: the admission interval follows the workload profile.
-    #[arg(long)]
-    pub adapt_every_s: Option<f64>,
-    /// Longest mean wait before admission a planned admission interval may add, seconds.
-    #[arg(long, default_value_t = 0.05)]
-    pub admit_wait_s: f64,
     #[command(flatten)]
     pub cost: CostModel,
+}
+
+#[derive(Parser)]
+struct Defaults {
+    #[command(flatten)]
+    args: ReplayArgs,
+}
+
+impl ReplayArgs {
+    /// The arguments with every flag at its default.
+    pub fn defaults() -> Self {
+        Defaults::parse_from(["replay", "--traces", ""]).args
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -134,6 +148,10 @@ pub struct CostModel {
     /// `--decode-step`; such a step costs this plus the modelled time of its prefill tokens.
     #[arg(long, value_delimiter = ',', value_parser = parse_step)]
     pub mixed_step: Vec<(usize, f64)>,
+    /// Measured time of one prompt token, seconds: prompt tokens cost this each, in place of
+    /// their modelled time.
+    #[arg(long)]
+    pub prefill_token_s: Option<f64>,
 }
 
 fn parse_shift(s: &str) -> Result<(f64, usize), String> {
@@ -160,7 +178,11 @@ impl CostModel {
             kv_read += ctx * self.kv_bytes_per_token;
         }
         let moved = (d.loads.len() + d.saves.len()) as f64 * block_size as f64 * self.kv_bytes_per_token;
-        let modelled = if decoding == plan.seqs.len() { 0.0 } else { (if decoding > 0 { 0.0 } else { self.step_s }) + flops / self.flops_per_s + kv_read / self.hbm_bytes_per_s };
+        let modelled = match self.prefill_token_s {
+            Some(t) => plan.seqs.iter().filter(|s| !(measured && s.q_len == 1)).map(|s| s.q_len as f64 * t).sum(),
+            None if decoding == plan.seqs.len() => 0.0,
+            None => (if decoding > 0 { 0.0 } else { self.step_s }) + flops / self.flops_per_s + kv_read / self.hbm_bytes_per_s,
+        };
         let mixed = decoding > 0 && decoding < plan.seqs.len() && !self.mixed_step.is_empty();
         modelled + Self::lookup(if mixed { &self.mixed_step } else { &self.decode_step }, decoding) + moved / self.link_bytes_per_s
     }
@@ -232,6 +254,9 @@ struct TraceReq {
     out: u32,
     #[serde(default)]
     hash_ids: Vec<u64>,
+    /// Prompt tokens after the last whole block.
+    #[serde(default)]
+    tail: usize,
     #[serde(default)]
     api_time: f64,
     #[serde(default)]
@@ -241,28 +266,37 @@ struct TraceReq {
 #[derive(Deserialize)]
 struct Trace {
     block_size: usize,
+    /// Seconds from the start of the recording at which a recorded request arrived.
+    #[serde(default)]
+    start: Option<f64>,
     requests: Vec<TraceReq>,
 }
 
-/// One request of a session, ready to replay.
-struct SimReq {
-    hash_ids: Vec<u64>,
-    out: u32,
-    /// Index of the request it follows and the gap after it, or the offset from session start.
-    after: Option<usize>,
-    gap: f64,
+/// One line of a trace file: a session, or with `start` a recorded request.
+pub struct Session {
+    pub(crate) start: Option<f64>,
+    pub(crate) reqs: Vec<SimReq>,
 }
 
-fn load_session(line: &str, max_gap: f64) -> anyhow::Result<(usize, Vec<SimReq>)> {
+/// One request of a session, ready to replay.
+pub(crate) struct SimReq {
+    pub(crate) hash_ids: Vec<u64>,
+    pub(crate) tail: usize,
+    pub(crate) out: u32,
+    /// Index of the request it follows and the gap after it, or the offset from session start.
+    pub(crate) after: Option<usize>,
+    pub(crate) gap: f64,
+}
+
+fn load_session(line: &str, max_gap: f64) -> anyhow::Result<(usize, Session)> {
     let tr: Trace = serde_json::from_str(line)?;
     let mut flat: Vec<&TraceReq> = Vec::new();
     for r in &tr.requests {
+        let some = |q: &&TraceReq| !q.hash_ids.is_empty() || q.tail > 0;
         if r.requests.is_empty() {
-            if !r.hash_ids.is_empty() {
-                flat.push(r);
-            }
+            flat.extend(Some(r).filter(some));
         } else {
-            flat.extend(r.requests.iter().filter(|q| !q.hash_ids.is_empty()));
+            flat.extend(r.requests.iter().filter(some));
         }
     }
     flat.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -277,14 +311,64 @@ fn load_session(line: &str, max_gap: f64) -> anyhow::Result<(usize, Vec<SimReq>)
                 Some(j) => r.t - (flat[j].t + flat[j].api_time),
                 None => r.t - t0,
             };
-            SimReq { hash_ids: r.hash_ids.clone(), out: r.out.max(1), after: dep, gap: gap.clamp(0.0, max_gap) }
+            SimReq { hash_ids: r.hash_ids.clone(), tail: r.tail, out: r.out.max(1), after: dep, gap: gap.clamp(0.0, max_gap) }
         })
         .collect();
-    Ok((tr.block_size, reqs))
+    Ok((tr.block_size, Session { start: tr.start, reqs }))
+}
+
+/// The prompt of request `ri` of session `si`: the tokens of its blocks, equal for equal ids
+/// within a session, or across the requests of a recording, then its own tail.
+pub(crate) fn prompt_of(sessions: &[Session], si: usize, ri: usize, trace_block: usize) -> Vec<u32> {
+    let r = &sessions[si].reqs[ri];
+    let mut prompt = Vec::with_capacity(r.hash_ids.len() * trace_block + r.tail);
+    let key = if sessions[si].start.is_some() { usize::MAX } else { si };
+    for &h in &r.hash_ids {
+        block_tokens(key, h, trace_block, &mut prompt);
+    }
+    block_tokens(si, u64::MAX - ri as u64, r.tail, &mut prompt);
+    prompt
+}
+
+/// What `sessions` hold, as counts: requests, their arrival rate where recorded, prompt and
+/// output lengths, and the share of prompt blocks an earlier request already had.
+pub fn traffic(sessions: &[Session], trace_block: usize) -> serde_json::Value {
+    let reqs: Vec<&SimReq> = sessions.iter().flat_map(|s| &s.reqs).collect();
+    let mut prompts: Vec<f64> = reqs.iter().map(|r| (r.hash_ids.len() * trace_block + r.tail) as f64).collect();
+    let mut outs: Vec<f64> = reqs.iter().map(|r| r.out as f64).collect();
+    let (mut seen, mut repeated, mut blocks) = (std::collections::HashSet::new(), 0u64, 0u64);
+    for (si, s) in sessions.iter().enumerate() {
+        let key = if s.start.is_some() { usize::MAX } else { si };
+        for r in &s.reqs {
+            for &h in &r.hash_ids {
+                blocks += 1;
+                repeated += !seen.insert((key, h)) as u64;
+            }
+        }
+    }
+    let starts: Vec<f64> = sessions.iter().filter_map(|s| s.start).collect();
+    let span = starts.iter().cloned().fold(0.0, f64::max);
+    let dist = |v: &mut [f64]| json!({"p10": pct(v, 0.1), "p50": pct(v, 0.5), "p90": pct(v, 0.9), "max": pct(v, 1.0)});
+    json!({
+        "sessions": sessions.len(),
+        "requests": reqs.len(),
+        "recorded_arrivals": !starts.is_empty(),
+        "recorded_seconds": span,
+        "recorded_requests_per_second": if span > 0.0 { starts.len() as f64 / span } else { 0.0 },
+        "prompt_tokens": dist(&mut prompts),
+        "output_tokens": dist(&mut outs),
+        "repeated_prompt_block_share": repeated as f64 / blocks.max(1) as f64,
+    })
+}
+
+/// Recorded requests as sessions, their times counted from the first.
+pub fn recorded(reqs: &[crate::record::Recorded]) -> Vec<Session> {
+    let t0 = reqs.iter().map(|r| r.t).fold(f64::INFINITY, f64::min);
+    reqs.iter().map(|r| Session { start: Some(r.t - t0), reqs: vec![SimReq { hash_ids: r.hash_ids.clone(), tail: r.tail, out: r.out.max(1), after: None, gap: 0.0 }] }).collect()
 }
 
 /// Deterministic tokens for one hash block of one session.
-fn block_tokens(session: usize, id: u64, block: usize, out: &mut Vec<u32>) {
+pub(crate) fn block_tokens(session: usize, id: u64, block: usize, out: &mut Vec<u32>) {
     for j in 0..block as u64 {
         let mut x = (session as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ id.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ j.wrapping_mul(0x94d0_49bb_1331_11eb);
         x ^= x >> 31;
@@ -302,18 +386,119 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p).round() as usize]
 }
 
-pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
-    let file = std::io::BufReader::new(std::fs::File::open(&a.traces)?);
+/// Reads a trace file: its sessions and their block size.
+pub fn load(path: &std::path::Path, limit: usize, max_gap: f64) -> anyhow::Result<(Vec<Session>, usize)> {
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut sessions = Vec::new();
     let mut trace_block = 64;
     for line in file.lines() {
-        let (bs, reqs) = load_session(&line?, a.max_gap)?;
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (bs, s) = load_session(&line, max_gap)?;
         trace_block = bs;
-        sessions.push(reqs);
-        if a.sessions > 0 && sessions.len() == a.sessions {
+        sessions.push(s);
+        if limit > 0 && sessions.len() == limit {
             break;
         }
     }
+    Ok((sessions, trace_block))
+}
+
+/// What a replay measured.
+#[derive(Default)]
+pub struct SimReport {
+    pub requests: usize,
+    pub skipped: usize,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub prefill_tokens: u64,
+    pub preemptions: u64,
+    pub steps: u64,
+    /// Simulated time to the last step, and each engine's time spent running steps.
+    pub seconds: f64,
+    pub busy: Vec<f64>,
+    /// Per request: seconds to its first token, seconds per output token after the first, and
+    /// seconds to its last.
+    pub ttft: Vec<f64>,
+    pub gaps: Vec<f64>,
+    pub e2e: Vec<f64>,
+    /// Output tokens in each simulated second, and each first token's time and wait.
+    pub per_second: Vec<u64>,
+    pub ttft_at: Vec<(f64, f64)>,
+    /// Calls the setup's script failed.
+    pub script_errors: u64,
+}
+
+impl SimReport {
+    pub fn measured(&self) -> crate::target::Measured {
+        crate::target::Measured { seconds: self.seconds, busy_seconds: self.busy.iter().sum(), output_tokens: self.output_tokens, requests: self.requests as u64, ttft: self.ttft.clone(), gaps: self.gaps.clone() }
+    }
+}
+
+pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
+    let (sessions, trace_block) = load(&a.traces, a.sessions, a.max_gap)?;
+    let setup: Setup = match &a.setup {
+        Some(f) => serde_json::from_str(&std::fs::read_to_string(f)?)?,
+        None => Setup::default(),
+    };
+    let r = simulate(&sessions, trace_block, &a, &setup)?;
+    let score = match &a.target {
+        Some(f) => Some(crate::target::Target::load(f)?.score(&r.measured())),
+        None => None,
+    };
+    let busy_total: f64 = r.busy.iter().sum();
+    let busy_max = r.busy.iter().cloned().fold(0.0, f64::max);
+    let tokens = (r.prompt_tokens + r.output_tokens) as f64;
+    let (mut itl, mut ttft, mut e2e) = (r.gaps.clone(), r.ttft.clone(), r.e2e.clone());
+    println!(
+        "{}",
+        json!({
+            "sessions": sessions.len(),
+            "requests": r.requests,
+            "skipped_too_long": r.skipped,
+            "engines": r.busy.len(),
+            "router": format!("{:?}", a.router),
+            "store_scope": format!("{:?}", a.store_scope),
+            "fail_at": a.fail_at,
+            "concurrency": a.concurrency,
+            "kv_tokens": a.kv_tokens,
+            "store_tokens": a.store_tokens,
+            "max_gap_s": a.max_gap,
+            "decode_reserve_tokens": a.decode_reserve_tokens,
+            "setup": setup,
+            "script_errors": r.script_errors,
+            "score": score,
+            "prompt_tokens": r.prompt_tokens,
+            "cached_prompt_tokens": r.cached_tokens,
+            "hit_rate": r.cached_tokens as f64 / r.prompt_tokens.max(1) as f64,
+            "prefill_tokens_computed": r.prefill_tokens,
+            "output_tokens": r.output_tokens,
+            "preemptions": r.preemptions,
+            "sim_seconds": r.seconds,
+            "busy_seconds": busy_total,
+            // Tokens per second of GPU time spent, and the busiest engine's share against an even
+            // split (1.0 is perfectly balanced).
+            "busy_tok_s": tokens / busy_total.max(1e-9),
+            "imbalance": busy_max * r.busy.len() as f64 / busy_total.max(1e-9),
+            // AgentX's interactivity: output tokens per second a user sees, 1 / inter-token latency.
+            "interactivity_p50_tok_s": 1.0 / pct(&mut itl, 0.5).max(1e-9),
+            "ttft_p50_s": pct(&mut ttft, 0.5),
+            "ttft_p90_s": pct(&mut ttft, 0.9),
+            "token_gap_p90_s": pct(&mut itl, 0.9),
+            "e2e_p50_s": pct(&mut e2e, 0.5),
+            "output_tokens_per_second": r.per_second,
+            "ttft_at": if a.concurrency_at.is_empty() { vec![] } else { r.ttft_at },
+            "steps": r.steps,
+        })
+    );
+    Ok(())
+}
+
+/// Replays `sessions` through the scheduler running `setup`, with `a`'s engines and step times.
+pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup: &Setup) -> anyhow::Result<SimReport> {
     let block_size = 16;
     let spec = CacheSpec {
         block_size,
@@ -341,13 +526,12 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             StoreScope::Engine => StoreIndex::handle(spec.store_blocks),
             StoreScope::Shared => shared.clone(),
         };
-        engines.push(Engine::with_store(cfg.clone(), exec, store)?);
-        engines.last_mut().unwrap().sched.admit_every = a.admit_every;
+        let mut engine = Engine::with_store(cfg.clone(), exec, store)?;
+        engine.sched.policy = Policy::new(setup.clone()).map_err(anyhow::Error::msg)?;
+        engine.sched.policy.max_drafts = 0;
+        engines.push(engine);
     }
     let root = engines[0].sched.cfg.kv_root;
-    let mut planned = vec![0.0f64; engines.len()];
-    let mut planners = vec![insystem_core::profile::AdmissionPlanner::default(); engines.len()];
-    let mut plans: Vec<(f64, usize)> = Vec::new();
 
     // Pending issues: (time, session, request). Per session: remaining requests and, per
     // request, the ones that follow it.
@@ -355,26 +539,33 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
     let ns = |t: f64| (t * 1e9) as u64;
     let mut followers: Vec<Vec<Vec<usize>>> = Vec::new();
     let mut remaining: Vec<usize> = Vec::new();
-    for s in &sessions {
-        let mut f = vec![Vec::new(); s.len()];
-        for (i, r) in s.iter().enumerate() {
+    for s in sessions {
+        let mut f = vec![Vec::new(); s.reqs.len()];
+        for (i, r) in s.reqs.iter().enumerate() {
             if let Some(d) = r.after {
                 f[d].push(i);
             }
         }
         followers.push(f);
-        remaining.push(s.len());
+        remaining.push(s.reqs.len());
     }
     let start_session = |si: usize, now: f64, heap: &mut BinaryHeap<Reverse<(u64, usize, usize)>>| {
-        for (i, r) in sessions[si].iter().enumerate() {
+        for (i, r) in sessions[si].reqs.iter().enumerate() {
             if r.after.is_none() {
                 heap.push(Reverse((ns(now + r.gap), si, i)));
             }
         }
     };
+    // Recorded requests are issued at their times; the other sessions run `concurrency` at once.
+    let closed: Vec<usize> = (0..sessions.len()).filter(|&i| sessions[i].start.is_none()).collect();
+    for (si, s) in sessions.iter().enumerate() {
+        if let Some(t) = s.start {
+            start_session(si, t, &mut heap);
+        }
+    }
     let mut next_session = 0;
-    while next_session < sessions.len().min(a.concurrency) {
-        start_session(next_session, 0.0, &mut heap);
+    while next_session < closed.len().min(a.concurrency) {
+        start_session(closed[next_session], 0.0, &mut heap);
         next_session += 1;
     }
 
@@ -395,7 +586,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
     let mut ttft_at: Vec<(f64, f64)> = Vec::new();
     let mut shifts: VecDeque<(f64, usize)> = a.concurrency_at.iter().copied().collect();
     let (mut cap, mut surplus) = (a.concurrency, 0usize);
-    let total: usize = sessions.iter().map(Vec::len).sum();
+    let total: usize = sessions.iter().map(|s| s.reqs.len()).sum();
     let load = |e: &Engine<SimExecutor>| e.sched.num_running() + e.sched.num_waiting();
     let mut alive = vec![true; engines.len()];
     while done + skipped < total {
@@ -419,8 +610,8 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             } else {
                 let grow = (n - cap).saturating_sub(surplus);
                 surplus -= surplus.min(n - cap);
-                for _ in 0..grow.min(sessions.len() - next_session) {
-                    start_session(next_session, t, &mut heap);
+                for _ in 0..grow.min(closed.len() - next_session) {
+                    start_session(closed[next_session], t, &mut heap);
                     next_session += 1;
                 }
             }
@@ -431,11 +622,8 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         let due = heap.peek().map(|Reverse((t, _, _))| *t as f64 / 1e9);
         if let Some(t) = due.filter(|&t| next_engine.is_none_or(|e| t <= engines[e].exec.clock)) {
             let Reverse((_, si, ri)) = heap.pop().unwrap();
-            let r = &sessions[si][ri];
-            let mut prompt = Vec::with_capacity(r.hash_ids.len() * trace_block);
-            for &h in &r.hash_ids {
-                block_tokens(si, h, trace_block, &mut prompt);
-            }
+            let r = &sessions[si].reqs[ri];
+            let prompt = prompt_of(sessions, si, ri, trace_block);
             let live: Vec<usize> = (0..engines.len()).filter(|&e| alive[e]).collect();
             let lightest = *live.iter().min_by_key(|&&e| load(&engines[e])).unwrap();
             let e = match a.router {
@@ -464,7 +652,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
                 Err(_) => {
                     // Too long for this configuration: counted, and its followers go on.
                     skipped += 1;
-                    finish(si, ri, t, &sessions, &followers, &mut remaining, &mut heap, &mut next_session, &mut surplus, &start_session);
+                    finish(si, ri, t, sessions, &closed, &followers, &mut remaining, &mut heap, &mut next_session, &mut surplus, &start_session);
                 }
             }
             continue;
@@ -473,16 +661,6 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         let eng = &mut engines[e];
         let before = eng.stats.steps;
         let outs = eng.step()?;
-        if a.adapt_every_s.is_some_and(|d| eng.exec.clock - planned[e] >= d) {
-            planned[e] = eng.exec.clock;
-            if eng.sched.profile.schedules >= insystem_core::profile::ADMISSION_WINDOW {
-                if let Some(n) = planners[e].plan(&eng.sched.profile, eng.sched.admit_every, a.admit_wait_s) {
-                    eng.sched.admit_every = n;
-                    plans.push((eng.exec.clock, n));
-                }
-                eng.sched.profile = insystem_core::profile::WorkloadProfile::new();
-            }
-        }
         if eng.stats.steps == before {
             stalled += 1;
             anyhow::ensure!(stalled < 1000, "engine {e} stalled: {} running, {} waiting, free blocks {:?}, clock {:.1}s", eng.sched.num_running(), eng.sched.num_waiting(), eng.sched.kv.num_free(), eng.exec.clock);
@@ -507,59 +685,33 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             if o.finished.is_some() {
                 let (si, ri, t_issue, first, _) = inflight.remove(&o.id).unwrap();
                 e2e.push(now - t_issue);
-                let out = sessions[si][ri].out as f64;
+                let out = sessions[si].reqs[ri].out as f64;
                 if let Some(f) = first.filter(|_| out > 1.0) {
                     itl.push((now - f) / (out - 1.0));
                 }
                 done += 1;
-                finish(si, ri, now, &sessions, &followers, &mut remaining, &mut heap, &mut next_session, &mut surplus, &start_session);
+                finish(si, ri, now, sessions, &closed, &followers, &mut remaining, &mut heap, &mut next_session, &mut surplus, &start_session);
             }
         }
     }
-    let busy: Vec<f64> = engines.iter().map(|e| e.exec.busy).collect();
-    let busy_total: f64 = busy.iter().sum();
-    let busy_max = busy.iter().cloned().fold(0.0, f64::max);
-    let elapsed = engines.iter().map(|e| e.exec.clock).fold(0.0, f64::max);
-    let tokens = (prompt_tokens + output_tokens) as f64;
-    println!(
-        "{}",
-        json!({
-            "sessions": sessions.len(),
-            "requests": done,
-            "skipped_too_long": skipped,
-            "engines": engines.len(),
-            "router": format!("{:?}", a.router),
-            "store_scope": format!("{:?}", a.store_scope),
-            "fail_at": a.fail_at,
-            "concurrency": a.concurrency,
-            "kv_tokens": a.kv_tokens,
-            "store_tokens": a.store_tokens,
-            "max_gap_s": a.max_gap,
-            "decode_reserve_tokens": a.decode_reserve_tokens,
-            "prompt_tokens": prompt_tokens,
-            "cached_prompt_tokens": cached_tokens,
-            "hit_rate": cached_tokens as f64 / prompt_tokens.max(1) as f64,
-            "prefill_tokens_computed": engines.iter().map(|e| e.stats.prefill_tokens).sum::<u64>(),
-            "output_tokens": output_tokens,
-            "preemptions": engines.iter().map(|e| e.sched.num_preemptions).sum::<u64>(),
-            "sim_seconds": elapsed,
-            "busy_seconds": busy_total,
-            // Tokens per second of GPU time spent, and the busiest engine's share against an even
-            // split (1.0 is perfectly balanced).
-            "busy_tok_s": tokens / busy_total.max(1e-9),
-            "imbalance": busy_max * engines.len() as f64 / busy_total.max(1e-9),
-            // AgentX's interactivity: output tokens per second a user sees, 1 / inter-token latency.
-            "interactivity_p50_tok_s": 1.0 / pct(&mut itl, 0.5).max(1e-9),
-            "ttft_p50_s": pct(&mut ttft, 0.5),
-            "ttft_p90_s": pct(&mut ttft, 0.9),
-            "e2e_p50_s": pct(&mut e2e, 0.5),
-            "admit_every_plans": plans,
-            "output_tokens_per_second": per_second,
-            "ttft_at": if a.concurrency_at.is_empty() { vec![] } else { ttft_at },
-            "steps": engines.iter().map(|e| e.stats.steps).sum::<u64>(),
-        })
-    );
-    Ok(())
+    Ok(SimReport {
+        requests: done,
+        skipped,
+        prompt_tokens,
+        cached_tokens,
+        output_tokens,
+        prefill_tokens: engines.iter().map(|e| e.stats.prefill_tokens).sum(),
+        preemptions: engines.iter().map(|e| e.sched.num_preemptions).sum(),
+        steps: engines.iter().map(|e| e.stats.steps).sum(),
+        seconds: engines.iter().map(|e| e.exec.clock).fold(0.0, f64::max),
+        busy: engines.iter().map(|e| e.exec.busy).collect(),
+        ttft,
+        gaps: itl,
+        e2e,
+        per_second,
+        ttft_at,
+        script_errors: engines.iter().map(|e| e.sched.policy.errors).sum(),
+    })
 }
 
 /// Marks a request done: issues its followers, and when its session has nothing left, starts
@@ -569,7 +721,8 @@ fn finish(
     si: usize,
     ri: usize,
     now: f64,
-    sessions: &[Vec<SimReq>],
+    sessions: &[Session],
+    closed: &[usize],
     followers: &[Vec<Vec<usize>>],
     remaining: &mut [usize],
     heap: &mut BinaryHeap<Reverse<(u64, usize, usize)>>,
@@ -578,13 +731,16 @@ fn finish(
     start_session: &dyn Fn(usize, f64, &mut BinaryHeap<Reverse<(u64, usize, usize)>>),
 ) {
     for &f in &followers[si][ri] {
-        heap.push(Reverse((((now + sessions[si][f].gap) * 1e9) as u64, si, f)));
+        heap.push(Reverse((((now + sessions[si].reqs[f].gap) * 1e9) as u64, si, f)));
     }
     remaining[si] -= 1;
-    if remaining[si] == 0 && *surplus > 0 {
+    if remaining[si] > 0 || sessions[si].start.is_some() {
+        return;
+    }
+    if *surplus > 0 {
         *surplus -= 1;
-    } else if remaining[si] == 0 && *next_session < sessions.len() {
-        start_session(*next_session, now, heap);
+    } else if *next_session < closed.len() {
+        start_session(closed[*next_session], now, heap);
         *next_session += 1;
     }
 }

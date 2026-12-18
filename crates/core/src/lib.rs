@@ -16,13 +16,15 @@ pub mod profile;
 pub mod request;
 pub mod rows;
 pub mod scheduler;
+pub mod setup;
 pub mod step;
 pub mod store;
 
 pub use engine::{Engine, EngineConfig, EngineStats, ExportedBlock};
 pub use kvcache::{GroupSpec, KvCache, KvKind, Tables, NULL_BLOCK};
 pub use optimes::{ab_summary, AbStep, OpTimes};
-pub use profile::{Plan, WorkloadProfile};
+pub use profile::WorkloadProfile;
+pub use setup::{Policy, Setup, StepChoice, StepFacts, Values};
 pub use plan::{BatchPlan, Fill, Sampled, SamplerSpec, SeqSlice};
 pub use request::{Constraint, FinishReason, Grammar, Request, RequestId, RequestOutput, SamplingParams};
 pub use blockstore::{BlockStore, Located, SharedStore, SlotPool, StoreKind};

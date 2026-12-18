@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use insystem_core::{Engine, ExportedBlock, GroupSpec, KvEvent, Located, Plan, Request, RequestId, RequestOutput, SharedStore, WorkloadProfile};
+use insystem_core::{Engine, ExportedBlock, GroupSpec, KvEvent, KvKind, Located, Policy, Request, RequestId, RequestOutput, Setup, SharedStore, WorkloadProfile};
 use insystem_kvkey::BlockHash;
 use insystem_core::Executor;
 use insystem_kernels::KernelSet;
@@ -14,6 +14,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc as amp, oneshot};
 
 use crate::device::Device;
+use crate::record::Recorded;
+use crate::target::Measured;
 
 /// The engine the server runs.
 pub type ServerEngine = Engine<Box<dyn Device>>;
@@ -94,12 +96,19 @@ impl EngineHandle {
         self.ask(Cmd::KvInfo).await
     }
 
-    pub async fn plan(&self) -> Result<Value, Stopped> {
-        self.ask(Cmd::GetPlan).await
+    pub async fn setup(&self) -> Result<Value, Stopped> {
+        self.ask(Cmd::GetSetup).await
     }
 
-    pub async fn set_plan(&self, plan: Plan) -> Result<Result<Plan, String>, Stopped> {
-        self.ask(|reply| Cmd::SetPlan { plan, reply }).await
+    /// Puts `setup` into effect; fails, changing nothing, when its script is refused. Returns
+    /// the count of setups applied since start.
+    pub async fn set_setup(&self, setup: Setup) -> Result<Result<u64, String>, Stopped> {
+        self.ask(|reply| Cmd::SetSetup { setup, reply }).await
+    }
+
+    /// What the engine served since the last call, or since its start.
+    pub async fn window(&self) -> Result<Window, Stopped> {
+        self.ask(Cmd::Window).await
     }
 
     pub async fn swap_kernels(&self, matmul: String, attention: String, tol: f32) -> Result<Result<f32, String>, Stopped> {
@@ -144,8 +153,9 @@ enum Cmd {
     Stats(oneshot::Sender<Value>),
     KvEvents { after: u64, reply: oneshot::Sender<Value> },
     KvInfo(oneshot::Sender<KvInfo>),
-    GetPlan(oneshot::Sender<Value>),
-    SetPlan { plan: Plan, reply: oneshot::Sender<Result<Plan, String>> },
+    GetSetup(oneshot::Sender<Value>),
+    SetSetup { setup: Setup, reply: oneshot::Sender<Result<u64, String>> },
+    Window(oneshot::Sender<Window>),
     Held { prompt: Vec<u32>, salt: Option<String>, reply: oneshot::Sender<(Vec<BlockHash>, usize)> },
     Export { hashes: Vec<BlockHash>, reply: oneshot::Sender<anyhow::Result<Vec<ExportedBlock>>> },
     Locate { hashes: Vec<BlockHash>, reply: oneshot::Sender<anyhow::Result<Vec<Located>>> },
@@ -154,27 +164,90 @@ enum Cmd {
     Commit { entries: Vec<(BlockHash, u32)>, keep: usize, reply: oneshot::Sender<()> },
 }
 
-/// Longest mean wait before admission a planned admission interval may add.
-const ADMIT_WAIT_S: f64 = 0.05;
+/// The engine's fixed sizes, as a replay of its traffic needs them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EngineFacts {
+    pub max_num_seqs: usize,
+    pub max_num_batched_tokens: usize,
+    pub max_model_len: usize,
+    pub decode_reserve_tokens: usize,
+    pub kv_tokens: usize,
+    pub store_tokens: usize,
+    pub block_size: usize,
+    pub vocab_size: usize,
+}
 
-/// Puts `next` into effect: its kernels, if it names any, only once they pass the probe check.
-fn apply(engine: &mut ServerEngine, current: &mut Plan, mut next: Plan) -> Result<Plan, String> {
-    if next.matmul.is_some() || next.attention.is_some() {
-        let cur = engine.exec.kernels();
-        let name = |k: &Option<String>, field: &str| k.clone().or_else(|| cur.get(field).and_then(|v| v.as_str()).map(String::from)).unwrap_or_else(|| "auto".into());
-        let ks = KernelSet::by_names(&name(&next.matmul, "matmul"), &name(&next.attention, "attention"))?;
-        engine.exec.swap_kernels(ks, 1e-2).map_err(|e| e.to_string())?;
+/// A stretch of serving: what it measured, the requests that finished in it, the step times
+/// and the setup at its end.
+pub struct Window {
+    pub measured: Measured,
+    pub requests: Vec<Recorded>,
+    pub profile: WorkloadProfile,
+    pub facts: EngineFacts,
+    pub setup: Setup,
+    pub version: u64,
+}
+
+/// Most finished requests one window keeps.
+const WINDOW_REQUESTS: usize = 100_000;
+
+struct Track {
+    arrived: Instant,
+    first: Option<Instant>,
+    tokens: u32,
+    hash_ids: Vec<u64>,
+    tail: usize,
+}
+
+/// The requests in flight and the window being measured.
+struct Live {
+    on: bool,
+    start: Instant,
+    since: Instant,
+    tracks: HashMap<RequestId, Track>,
+    measured: Measured,
+    done: Vec<Recorded>,
+}
+
+impl Live {
+    fn output(&mut self, o: &RequestOutput) {
+        let Some(t) = self.tracks.get_mut(&o.id) else { return };
+        let now = Instant::now();
+        if t.first.is_none() && !o.new_tokens.is_empty() {
+            t.first = Some(now);
+            self.measured.ttft.push((now - t.arrived).as_secs_f64());
+        }
+        t.tokens += o.new_tokens.len() as u32;
+        self.measured.output_tokens += o.new_tokens.len() as u64;
+        if o.finished.is_none() {
+            return;
+        }
+        let t = self.tracks.remove(&o.id).expect("tracked");
+        let Some(first) = t.first else { return };
+        if t.tokens > 1 {
+            self.measured.gaps.push((now - first).as_secs_f64() / (t.tokens - 1) as f64);
+        }
+        self.measured.requests += 1;
+        if self.done.len() < WINDOW_REQUESTS {
+            self.done.push(Recorded { t: (t.arrived - self.start).as_secs_f64(), out: t.tokens, hash_ids: t.hash_ids, tail: t.tail });
+        }
     }
-    engine.sched.cfg.num_speculative_tokens = next.num_speculative_tokens;
-    next.admit_every = Some(next.admit_every.unwrap_or(engine.sched.admit_every).max(1));
-    engine.sched.admit_every = next.admit_every.unwrap_or(1);
-    if let Some(t) = next.prefill_tokens {
-        engine.sched.prefill_tokens = t.max(1);
+}
+
+fn facts(engine: &ServerEngine) -> EngineFacts {
+    let spec = engine.exec.cache_spec();
+    let cfg = &engine.sched.cfg;
+    let kv_blocks = spec.groups.iter().filter(|g| g.kind == KvKind::Full).map(|g| g.num_blocks).min().unwrap_or(0);
+    EngineFacts {
+        max_num_seqs: cfg.max_num_seqs,
+        max_num_batched_tokens: cfg.max_num_batched_tokens,
+        max_model_len: cfg.max_model_len,
+        decode_reserve_tokens: cfg.decode_reserve_tokens,
+        kv_tokens: kv_blocks * spec.block_size,
+        store_tokens: spec.store_blocks * spec.block_size,
+        block_size: spec.block_size,
+        vocab_size: engine.exec.spec().vocab_size,
     }
-    next.version = current.version + 1;
-    crate::log::info("plan", serde_json::json!({"version": next.version, "num_speculative_tokens": next.num_speculative_tokens, "matmul": next.matmul, "attention": next.attention, "expected_decode_tok_s": next.expected.map(|e| e.0), "current_decode_tok_s": next.expected.map(|e| e.1)}));
-    *current = next.clone();
-    Ok(next)
 }
 
 /// The last `CAP` KV events, numbered from 1, for routers that poll.
@@ -246,11 +319,10 @@ fn watch(hb: Arc<Heartbeat>, limit: Duration) {
     spawned.expect("spawn watchdog thread");
 }
 
-/// Runs `engine` on its own thread, called through the returned handle. With `adapt`, every that often
-/// it makes a plan from the workload measured since the last one, and applies it when it
-/// differs. A panic on that thread, a failed step, or (with `stall_limit`) no progress for that
+/// Runs `engine` on its own thread, called through the returned handle. With `record`, it keeps
+/// the requests it serves for `window`. A panic on that thread, a failed step, or (with `stall_limit`) no progress for that
 /// long while busy exits the process.
-pub fn spawn(engine: ServerEngine, adapt: Option<Duration>, stall_limit: Option<Duration>) -> EngineHandle {
+pub fn spawn(engine: ServerEngine, record: bool, stall_limit: Option<Duration>) -> EngineHandle {
     let (tx, rx) = mpsc::channel::<Cmd>();
     let hb = Arc::new(Heartbeat::new());
     if let Some(limit) = stall_limit {
@@ -259,7 +331,7 @@ pub fn spawn(engine: ServerEngine, adapt: Option<Duration>, stall_limit: Option<
     std::thread::Builder::new()
         .name("engine".into())
         .spawn(move || {
-            let run = std::panic::AssertUnwindSafe(|| serve(engine, adapt, rx, &hb));
+            let run = std::panic::AssertUnwindSafe(|| serve(engine, record, rx, &hb));
             if let Err(p) = std::panic::catch_unwind(run) {
                 let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
                 crate::log::error("engine thread panicked; exiting", serde_json::json!({"panic": msg}));
@@ -270,23 +342,13 @@ pub fn spawn(engine: ServerEngine, adapt: Option<Duration>, stall_limit: Option<
     EngineHandle(tx)
 }
 
-fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<Cmd>, hb: &Heartbeat) {
+fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &Heartbeat) {
     let mut streams: HashMap<RequestId, amp::UnboundedSender<RequestOutput>> = HashMap::new();
     let mut log = EventLog { events: VecDeque::new(), next: 0 };
-    let mut plan = Plan { version: 0, num_speculative_tokens: engine.sched.cfg.num_speculative_tokens, matmul: None, attention: None, expected: None, admit_every: Some(engine.sched.admit_every), prefill_tokens: None };
-    let mut planned = Instant::now();
-    let mut admission = insystem_core::profile::AdmissionPlanner::default();
+    let mut version = 0u64;
+    let now = Instant::now();
+    let mut live = Live { on: record, start: now, since: now, tracks: HashMap::new(), measured: Measured::default(), done: Vec::new() };
     loop {
-        if adapt.is_some_and(|d| planned.elapsed() >= d) {
-            planned = Instant::now();
-            let mut next = insystem_core::profile::plan(&engine.sched.profile, plan.num_speculative_tokens);
-            let every = (engine.sched.profile.schedules >= insystem_core::profile::ADMISSION_WINDOW).then(|| admission.plan(&engine.sched.profile, engine.sched.admit_every, ADMIT_WAIT_S)).flatten();
-            next.admit_every = every;
-            engine.sched.profile = WorkloadProfile::new();
-            if next.num_speculative_tokens != plan.num_speculative_tokens || every.is_some() {
-                let _ = apply(&mut engine, &mut plan, next);
-            }
-        }
         let mut cmds = Vec::new();
         if !engine.has_work() {
             hb.beat(true);
@@ -303,9 +365,15 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
             match c {
                 Cmd::Add { req, out } => {
                     let id = req.id;
+                    let track = live.on.then(|| {
+                        let hashes = engine.sched.prompt_hashes(&req.prompt, req.cache_salt.as_deref());
+                        let tail = req.prompt.len() - hashes.len() * engine.sched.kv.block_size;
+                        Track { arrived: Instant::now(), first: None, tokens: 0, hash_ids: hashes.iter().map(|h| h.0 as u64).collect(), tail }
+                    });
                     match engine.add_request(req) {
                         Ok(()) => {
                             streams.insert(id, out);
+                            live.tracks.extend(track.map(|t| (id, t)));
                         }
                         Err(e) => {
                             crate::log::warn("rejected request", serde_json::json!({"id": id, "error": e.to_string()}));
@@ -339,11 +407,27 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
                     let r = KernelSet::by_names(&matmul, &attention).and_then(|ks| engine.exec.swap_kernels(ks, tol).map_err(|e| e.to_string()));
                     let _ = reply.send(r);
                 }
-                Cmd::GetPlan(reply) => {
-                    let _ = reply.send(serde_json::json!({"plan": plan, "profile": engine.sched.profile, "adapt_every_s": adapt.map(|d| d.as_secs())}));
+                Cmd::GetSetup(reply) => {
+                    let p = &engine.sched.policy;
+                    let _ = reply.send(serde_json::json!({"setup": p.setup(), "version": version, "script_errors": p.errors, "last_error": p.last_error, "facts": facts(&engine), "profile": engine.sched.profile}));
                 }
-                Cmd::SetPlan { plan: next, reply } => {
-                    let _ = reply.send(apply(&mut engine, &mut plan, next));
+                Cmd::SetSetup { setup, reply } => {
+                    let applied = Policy::new(setup).map(|p| {
+                        engine.sched.policy = p;
+                        version += 1;
+                        crate::log::info("setup", serde_json::json!({"version": version, "setup": engine.sched.policy.setup()}));
+                        version
+                    });
+                    let _ = reply.send(applied);
+                }
+                Cmd::Window(reply) => {
+                    let now = Instant::now();
+                    let profile = std::mem::replace(&mut engine.sched.profile, WorkloadProfile::new());
+                    let mut measured = std::mem::take(&mut live.measured);
+                    measured.seconds = (now - live.since).as_secs_f64();
+                    measured.busy_seconds = profile.step_seconds.iter().sum();
+                    live.since = now;
+                    let _ = reply.send(Window { measured, requests: std::mem::take(&mut live.done), profile, facts: facts(&engine), setup: engine.sched.policy.setup().clone(), version });
                 }
                 Cmd::KvEvents { after, reply } => {
                     log.push(engine.take_events());
@@ -380,7 +464,7 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
                         "kv_total_blocks": engine.exec.cache_spec().groups.iter().map(|g| g.num_blocks).collect::<Vec<_>>(),
                         "spec_proposed": engine.sched.spec_proposed,
                         "spec_accepted": engine.sched.spec_accepted,
-                        "plan": plan,
+                        "setup": {"version": version, "name": engine.sched.policy.setup().name, "values": engine.sched.policy.setup().values, "script": engine.sched.policy.setup().script.is_some(), "script_errors": engine.sched.policy.errors},
                         "kv_cached_blocks": engine.sched.kv.num_cached(),
                         "kv_store_entries": engine.sched.store.lock().map(|s| s.len()).unwrap_or(0),
                         "inflight_steps": engine.sched.num_inflight(),
@@ -399,6 +483,7 @@ fn serve(mut engine: ServerEngine, adapt: Option<Duration>, rx: mpsc::Receiver<C
         match stepped {
             Ok(outs) => {
                 for o in outs {
+                    live.output(&o);
                     let done = o.finished.is_some();
                     let id = o.id;
                     let gone = streams.get(&id).map(|s| s.send(o).is_err()).unwrap_or(true);

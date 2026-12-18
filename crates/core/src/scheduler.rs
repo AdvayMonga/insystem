@@ -25,6 +25,7 @@ use std::collections::VecDeque;
 use insystem_kvkey::BlockHash;
 
 use crate::kvcache::{KvCache, Tables, NULL_BLOCK};
+use crate::setup::{Policy, StepFacts, Values};
 use crate::request::{Constraint, FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 use crate::step::{Load, NewSeq, Sampling, SeqStep, StepDelta, StepResult};
 use crate::store::{BlockCopy, KvEvent, Medium, StoreHandle};
@@ -35,7 +36,7 @@ pub struct SchedulerConfig {
     pub max_num_batched_tokens: usize,
     pub max_model_len: usize,
     pub eos_token_ids: Vec<u32>,
-    /// Most draft tokens per greedy decode step; 0 turns speculation off.
+    /// Draft tokens per greedy decode row in the setup the scheduler starts with.
     pub num_speculative_tokens: usize,
     /// Start of every request's block hash chain (see `insystem_kvkey`).
     pub kv_root: BlockHash,
@@ -126,12 +127,12 @@ pub struct Scheduler {
     deferred_free: Vec<(u64, Tables)>,
     /// Sequences the executor must drop, sent with the next step.
     to_drop: Vec<RequestId>,
-    /// While sequences run, waiting requests are admitted on every `admit_every`-th step.
-    pub admit_every: usize,
-    /// Steps scheduled with sequences running since the last step that admitted.
+    /// What the scheduler asks at each step: whom to admit, the prompt tokens and the drafts.
+    pub policy: Policy,
+    /// Steps scheduled since one admitted a request, and since the first waiting request came
+    /// to the front.
     since_admit: usize,
-    /// Most prompt tokens one step computes; decode rows do not count against it.
-    pub prefill_tokens: usize,
+    front_waited: (RequestId, usize),
     next_step: u64,
     pub num_preemptions: u64,
     pub aborted: Vec<RequestOutput>,
@@ -144,6 +145,7 @@ pub struct Scheduler {
 impl Scheduler {
     /// `store` is the block store's index, this engine's own or shared with others.
     pub fn new(cfg: SchedulerConfig, kv: KvCache, store: StoreHandle) -> Self {
+        let cfg_drafts = cfg.num_speculative_tokens;
         Self {
             cfg,
             kv,
@@ -159,9 +161,9 @@ impl Scheduler {
             blocked: None,
             deferred_free: Vec::new(),
             to_drop: Vec::new(),
-            admit_every: 1,
+            policy: Policy::values(Values { drafts: cfg_drafts, ..Default::default() }),
             since_admit: 0,
-            prefill_tokens: usize::MAX,
+            front_waited: (0, 0),
             next_step: 0,
             num_preemptions: 0,
             aborted: Vec::new(),
@@ -395,6 +397,36 @@ impl Scheduler {
 
     /// Blocks a running sequence may still need: the rest of its known tokens, what in-flight
     /// steps may add, and its decode reserve.
+    /// What the policy is told about the step being planned.
+    fn facts(&mut self) -> StepFacts {
+        let front = self.waiting.front().map_or(0, |s| s.id);
+        self.front_waited = if self.waiting.is_empty() || self.front_waited.0 != front { (front, 0) } else { (front, self.front_waited.1 + 1) };
+        let (mut decode_rows, mut prompts_under_way, mut prompt_tokens_left) = (0, 0, 0);
+        for s in &self.running {
+            match s.tokens.len().saturating_sub(s.num_scheduled) {
+                0 | 1 => decode_rows += 1,
+                left => {
+                    prompts_under_way += 1;
+                    prompt_tokens_left += left;
+                }
+            }
+        }
+        let (free, total) = (self.kv.num_free().iter().sum::<usize>(), self.kv.num_blocks().iter().sum::<usize>());
+        StepFacts {
+            decode_rows,
+            prompts_under_way,
+            prompt_tokens_left,
+            waiting: self.waiting.len(),
+            waiting_tokens: self.waiting.iter().map(|s| s.tokens.len()).sum(),
+            waited_steps: self.front_waited.1,
+            steps_since_admission: self.since_admit,
+            running: self.running.len() + self.loading.len(),
+            max_seqs: self.cfg.max_num_seqs,
+            max_step_tokens: self.cfg.max_num_batched_tokens,
+            free_kv_permille: free * 1000 / total.max(1),
+        }
+    }
+
     fn promised(&self, s: &Seq) -> usize {
         let reach = s.tokens.len().max(s.max_positions()) + s.inflight_samples + self.cfg.decode_reserve_tokens;
         self.blocks_for(reach).saturating_sub(s.blocks[0].len())
@@ -413,8 +445,10 @@ impl Scheduler {
         let mut preempted = false;
         let mut greedy_decodes = 0;
 
+        let facts = self.facts();
+        let choice = self.policy.choose(&facts);
         // Decoding sequences first, then the ones still prefilling, which share `prefill`.
-        let mut prefill = self.prefill_tokens;
+        let mut prefill = choice.prompt_tokens;
         let (mut decoding, mut continuing) = (0usize, false);
         let mut i = 0;
         let mut prefilling = false;
@@ -445,7 +479,7 @@ impl Scheduler {
                 // A grammar's next mask needs the sampled token, so constrained sequences take no drafts.
                 let greedy = s.params.temperature <= 0.0 && s.constraint.is_none();
                 greedy_decodes += greedy as usize;
-                let k = if greedy { self.cfg.num_speculative_tokens.min(room).min(budget - 1) } else { 0 };
+                let k = if greedy { choice.drafts.min(room).min(budget - 1) } else { 0 };
                 (1, k)
             } else {
                 // Waiting for an in-flight step, or it finishes when its results return.
@@ -500,13 +534,10 @@ impl Scheduler {
         let mut promised: usize = self.running.iter().chain(&self.loading).map(|s| self.promised(s)).sum();
         let mut loading = Vec::new();
         self.since_admit += 1;
-        let gathered = self.running.is_empty() || self.since_admit >= self.admit_every;
-        if gathered && !self.waiting.is_empty() {
-            self.since_admit = 0;
-        }
+        let mut admit = choice.admit;
         let admitted_from = new_seqs.len();
         let budget_before = budget;
-        while gathered && !preempted && budget > 0 && prefill > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
+        while admit > 0 && !preempted && budget > 0 && prefill > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
             let free: usize = self.kv.num_free().iter().sum();
             if self.blocked.is_some_and(|(id, f)| id == self.waiting[0].id && free <= f) {
                 break;
@@ -549,6 +580,8 @@ impl Scheduler {
                 s.num_scheduled = cached;
                 loading.push((s.id, s.epoch));
                 self.loading.push(s);
+                admit -= 1;
+                self.since_admit = 0;
                 continue;
             }
             let hit = hit.tables;
@@ -582,6 +615,8 @@ impl Scheduler {
             self.running.push(s);
             budget -= n;
             prefill -= n;
+            admit -= 1;
+            self.since_admit = 0;
         }
         if decoding > 0 {
             self.profile.record_schedule(decoding, new_seqs.len() - admitted_from, budget_before - budget, continuing);
@@ -931,7 +966,7 @@ mod tests {
     #[test]
     fn decode_rows_run_first_and_prompts_share_their_own_allowance() {
         let mut s = sched(64, 16, 0);
-        s.prefill_tokens = 6;
+        s.policy = Policy::values(Values { prompt_tokens: Some(6), ..Default::default() });
         let mut x = FakeExec::new(&s, &[KvKind::Full]);
         s.add(req(2, 3, 12)).unwrap();
         s.add(req(1, 30, 2)).unwrap();
@@ -957,7 +992,7 @@ mod tests {
     #[test]
     fn waiting_requests_join_on_every_nth_step() {
         let mut s = sched(64, 16, 0);
-        s.admit_every = 4;
+        s.policy = Policy::values(Values { admit_every: 4, ..Default::default() });
         let mut x = FakeExec::new(&s, &[KvKind::Full]);
         s.add(req(1, 3, 30)).unwrap();
         let mut joined = vec![];
