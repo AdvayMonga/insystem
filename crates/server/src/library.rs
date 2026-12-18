@@ -231,11 +231,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::open(&dir).unwrap();
         let target = Target::default();
-        // Under steady traffic, gathering admissions costs fewer GPU seconds per token.
+        // On this recording, admitting on every step scores higher than on every eighth.
         let steady = recording(600, 0.004);
-        assert!(lib.add(&entry("plain", 1), &steady, &target).unwrap().is_empty());
-        assert_eq!(lib.add(&entry("gather", 8), &steady, &target).unwrap(), vec!["plain".to_string()]);
-        assert_eq!(lib.add(&entry("plain", 1), &steady, &target).unwrap(), Vec::<String>::new());
+        assert!(lib.add(&entry("gather", 8), &steady, &target).unwrap().is_empty());
+        assert_eq!(lib.add(&entry("plain", 1), &steady, &target).unwrap(), vec!["gather".to_string()]);
+        assert_eq!(lib.add(&entry("gather", 8), &steady, &target).unwrap(), Vec::<String>::new());
         let names: Vec<String> = lib.entries().unwrap().into_iter().map(|e| e.setup.name).collect();
         assert_eq!(names, ["gather", "plain"]);
         lib.set_current("gather").unwrap();
