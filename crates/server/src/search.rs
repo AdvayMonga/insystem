@@ -3,8 +3,9 @@
 //! Agents propose setups, values and scheduling scripts, from the facts of the engine, the
 //! traffic and the target, and from what every setup tried so far scored. Each proposal is
 //! compiled and replayed in the simulator. The best of them are then served on a real engine
-//! (`--gate`), after a tenth of the traffic to warm it and beside the setup that engine runs now, and only a setup that scores better there
-//! is saved to the library, with the traffic as the engine recorded it. Without `--gate` the
+//! (`--gate`), after a tenth of the traffic to warm it and beside the setup that engine runs now.
+//! The winner there is saved to the library with the traffic as the engine recorded it: a
+//! proposal that beat the engine's own setup by `--gate-margin`, else the engine's own. Without `--gate` the
 //! search prints what the simulator found and saves nothing.
 
 use std::path::PathBuf;
@@ -59,6 +60,9 @@ pub struct SearchArgs {
     /// Name the winning setup is saved under; defaults to the name its agent gave it.
     #[arg(long)]
     pub name: Option<String>,
+    /// Share by which a setup must beat the gate's own at the gate to take its place.
+    #[arg(long, default_value_t = 0.03)]
+    pub gate_margin: f64,
 }
 
 /// A setup tried, and what came of it.
@@ -238,41 +242,42 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
                 best = Some((t.setup.clone(), score, run));
             }
         }
-        anyhow::Ok((base_score, measured, best))
+        anyhow::Ok((base, base_score, measured, best))
     };
     // Whatever happens at the gate, it goes back to the setup it ran unless a measured one beat it.
-    let (base_score, measured, best) = match at_gate.await {
+    let (base, base_score, measured, best) = match at_gate.await {
         Ok(r) => r,
         Err(e) => {
             gate.run_setup(&baseline).await?;
             return Err(e);
         }
     };
-    let mut saved = Value::Null;
-    match best {
-        Some((mut setup, score, run)) if score.beats(&base_score, 0.0) => {
-            if let Some(name) = &a.name {
-                setup.name = name.clone();
-            }
-            let entry = Entry { setup: setup.clone(), score: Some(score), facts: run.facts, cost: run.cost };
-            let added = library.add(&entry, &run.requests, &target).and_then(|replaced| {
-                if library.current().is_none() {
-                    library.set_current(&setup.name)?;
-                }
-                Ok(replaced)
-            });
-            let replaced = match added {
-                Ok(r) => r,
-                Err(e) => {
-                    gate.run_setup(&baseline).await?;
-                    return Err(e);
-                }
-            };
-            gate.run_setup(&setup).await?;
-            saved = json!({"setup": setup, "score": score, "replaced": replaced});
-        }
-        _ => gate.run_setup(&baseline).await?,
+    // The traffic's winner is saved: a measured setup that beat the gate's own, else the gate's own.
+    let (mut setup, score, run) = match best {
+        Some((setup, score, run)) if score.beats(&base_score, a.gate_margin) => (setup, score, run),
+        _ => (baseline.clone(), base_score, base),
+    };
+    if let Some(name) = &a.name {
+        setup.name = name.clone();
+    } else if setup.name.is_empty() {
+        setup.name = "default".into();
     }
+    let entry = Entry { setup: setup.clone(), score: Some(score), facts: run.facts, cost: run.cost };
+    let added = library.add(&entry, &run.requests, &target).and_then(|replaced| {
+        if library.current().is_none() {
+            library.set_current(&setup.name)?;
+        }
+        Ok(replaced)
+    });
+    let replaced = match added {
+        Ok(r) => r,
+        Err(e) => {
+            gate.run_setup(&baseline).await?;
+            return Err(e);
+        }
+    };
+    gate.run_setup(&setup).await?;
+    let saved = json!({"setup": setup, "score": score, "replaced": replaced});
     println!("{}", serde_json::to_string_pretty(&json!({"tried": table, "measured": measured, "saved": saved}))?);
     Ok(())
 }

@@ -687,7 +687,7 @@ measured.
 - **Search** (`insystem search`). Agents get the interface, the target, the engine's sizes and
   step times, the traffic's counts, and every setup tried with its replayed result; nothing
   else. Proposals are compiled and replayed; the best are served on a real engine beside the
-  setup it runs, and only a winner there is saved. A saved setup replaces every saved setup it
+  setup it runs, and the traffic's winner there is saved: a proposal that beat that setup by `--gate-margin`, else that setup itself. A saved setup replaces every saved setup it
   beats in a replay of that setup's own recording: one setup per kind of traffic, and nothing
   kept of what lost.
 - **Deployment.** The library is a directory on a volume shared by the replicas; each replica
