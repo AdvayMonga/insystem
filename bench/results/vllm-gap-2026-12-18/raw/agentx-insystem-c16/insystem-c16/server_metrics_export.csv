@@ -1,0 +1,113 @@
+# AIPerf Server Metrics Export (CSV)
+# aiperf_version: 0.15.0
+# schema_version: 1.0
+# benchmark_id: 4c284a1b3abb
+# Note: Same benchmark_id and version appear in JSON and Parquet exports
+#
+Endpoint,Type,Metric,Unit,avg,min,max,std,p1,p5,p10,p25,p50,p75,p90,p95,p99,engine,model_name,group,Description
+localhost:8000,gauge,insystem_kv_cache_usage_ratio,ratio,0.0739,0.0000,0.1478,0.0363,0.0109,0.0216,0.0249,0.0444,0.0639,0.1072,0.1255,0.1326,0.1448,,,,"Share of KV cache blocks in use, over all groups."
+localhost:8000,gauge,insystem_kv_cached_blocks,blocks,247970.9698,182258.0000,294956.0000,31712.6404,182683.6800,189037.6000,202187.2000,224566.0000,253680.0000,273166.0000,285517.6000,293783.6000,294902.0800,,,,"KV cache blocks holding a cached prefix, over all groups."
+localhost:8000,gauge,insystem_kv_disk_blocks,blocks,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,,,,Block store entries on disk.
+localhost:8000,gauge,insystem_kv_disk_usage_ratio,ratio,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,,,,Share of the disk tier's entries in use.
+localhost:8000,gauge,insystem_kv_store_blocks,blocks,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,,,,Block store entries in memory.
+localhost:8000,gauge,insystem_plan_speculative_tokens,tokens,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,,,,Draft tokens per step in the current plan.
+localhost:8000,gauge,insystem_plan_version,,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,,,,Plans applied since start.
+localhost:8000,gauge,insystem_requests_in_flight,,5.0266,0.0000,11.0000,2.8427,1.0000,1.0000,2.0000,3.0000,4.0000,7.0000,9.0000,10.0000,11.0000,,,,"Requests the server holds: queued, running or being answered."
+localhost:8000,gauge,insystem_requests_running,,4.8134,0.0000,11.0000,2.6672,1.0000,1.0000,2.0000,3.0000,4.0000,7.0000,9.0000,9.0000,11.0000,,,,Requests being computed.
+localhost:8000,gauge,insystem_requests_waiting,,0.2044,0.0000,3.0000,0.5513,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,1.0000,1.0000,3.0000,,,,Requests queued for admission.
+localhost:8000,gauge,insystem_sessions_active,,5.0266,0.0000,11.0000,2.8427,1.0000,1.0000,2.0000,3.0000,4.0000,7.0000,9.0000,10.0000,11.0000,,,,Sessions with a request in flight.
+localhost:8000,gauge,insystem_sessions_parked,,11.3590,6.0000,19.0000,3.1827,6.0000,6.0000,8.0000,8.0000,11.0000,14.0000,16.0000,16.0000,17.0000,,,,Sessions with nothing in flight whose last turn ended in the last 300s.
+localhost:8000,gauge,insystem_steps_in_flight,,0.9905,0.0000,1.0000,0.0968,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,,,,Engine steps submitted and not yet returned.
+localhost:8000,gauge,insystem_kv_group_usage_ratio,ratio,0.0003,0.0000,0.0009,0.0002,0.0001,0.0001,0.0001,0.0002,0.0003,0.0005,0.0007,0.0007,0.0008,,,0,Share of a KV group's blocks in use.
+localhost:8000,gauge,insystem_kv_group_usage_ratio,ratio,0.1474,0.0000,0.2951,0.0725,0.0217,0.0431,0.0497,0.0887,0.1277,0.2138,0.2502,0.2646,0.2891,,,1,Share of a KV group's blocks in use.
+localhost:8000,gauge,vllm:gpu_cache_usage_perc,percent,0.0739,0.0000,0.1478,0.0363,0.0109,0.0216,0.0249,0.0444,0.0639,0.1072,0.1255,0.1326,0.1448,0,openai/gpt-oss-20b,,"Share of KV cache blocks in use, over all groups."
+localhost:8000,gauge,vllm:kv_cache_usage_perc,percent,0.0739,0.0000,0.1478,0.0363,0.0109,0.0216,0.0249,0.0444,0.0639,0.1072,0.1255,0.1326,0.1448,0,openai/gpt-oss-20b,,"Share of KV cache blocks in use, over all groups."
+localhost:8000,gauge,vllm:num_requests_running,requests,4.8134,0.0000,11.0000,2.6672,1.0000,1.0000,2.0000,3.0000,4.0000,7.0000,9.0000,9.0000,11.0000,0,openai/gpt-oss-20b,,Requests being computed.
+localhost:8000,gauge,vllm:num_requests_waiting,requests,0.2044,0.0000,3.0000,0.5513,0.0000,0.0000,0.0000,0.0000,0.0000,0.0000,1.0000,1.0000,3.0000,0,openai/gpt-oss-20b,,Requests queued for admission.
+
+Endpoint,Type,Metric,Unit,total,rate,rate_avg,rate_min,rate_max,rate_std,code,path,finished_reason,engine,model_name,group,kind,le,medium,reason,tier,Description
+localhost:8000,counter,insystem_exec_seconds,seconds,899.6478,0.9814,,,,,,,,,,,,,,,,Time the engine waited on the executor.
+localhost:8000,counter,insystem_generation_tokens,tokens,129093.0000,140.8299,,,,,,,,,,,,,,,,Tokens generated for finished requests.
+localhost:8000,counter,insystem_kv_recomputed_tokens,tokens,0.0000,0.0000,,,,,,,,,,,,,,,,Prompt tokens computed again whose blocks this engine had computed and given up.
+localhost:8000,counter,insystem_preemptions,,0.0000,0.0000,,,,,,,,,,,,,,,,Sequences preempted for KV room.
+localhost:8000,counter,insystem_prefill_tokens,tokens,773973.0000,844.3414,,,,,,,,,,,,,,,,Input tokens computed in prompt chunks of more than one token.
+localhost:8000,counter,insystem_prompt_tokens,tokens,12955733.0000,14133.6478,,,,,,,,,,,,,,,,Prompt tokens of finished requests.
+localhost:8000,counter,insystem_prompt_tokens_cached,,12181760.0000,13289.3064,,,,,,,,,,,,,,,,Prompt tokens of finished requests found in the prefix cache.
+localhost:8000,counter,insystem_sampled_tokens,tokens,129093.0000,140.8299,,,,,,,,,,,,,,,,Tokens sampled by engine steps.
+localhost:8000,counter,insystem_sched_seconds,seconds,8.9705,0.0098,,,,,,,,,,,,,,,,Time the engine spent scheduling.
+localhost:8000,counter,insystem_scheduled_tokens,tokens,902897.0000,984.9870,,,,,,,,,,,,,,,,Input tokens computed by engine steps.
+localhost:8000,counter,insystem_spec_accepted_tokens,tokens,0.0000,0.0000,,,,,,,,,,,,,,,,Draft tokens accepted.
+localhost:8000,counter,insystem_spec_draft_tokens,tokens,0.0000,0.0000,,,,,,,,,,,,,,,,Draft tokens proposed.
+localhost:8000,counter,insystem_steps,,34299.0000,37.4174,,,,,,,,,,,,,,,,Engine steps run.
+localhost:8000,counter,insystem_kv_lookup_blocks,blocks,761360.0000,830.5816,,,,,,,,,,,,,,,device,"Prompt blocks of admitted requests, by where they were found."
+localhost:8000,counter,insystem_kv_lookup_blocks,blocks,0.0000,0.0000,,,,,,,,,,,,,,,disk,"Prompt blocks of admitted requests, by where they were found."
+localhost:8000,counter,insystem_kv_lookup_blocks,blocks,48281.0000,52.6706,,,,,,,,,,,,,,,miss,"Prompt blocks of admitted requests, by where they were found."
+localhost:8000,counter,insystem_kv_lookup_blocks,blocks,0.0000,0.0000,,,,,,,,,,,,,,,store,"Prompt blocks of admitted requests, by where they were found."
+localhost:8000,counter,insystem_admission_stalls,,626.0000,0.6829,,,,,,,,,,,,,,budget,,"Scheduling passes that left requests waiting, by what stopped admission."
+localhost:8000,counter,insystem_admission_stalls,,0.0000,0.0000,,,,,,,,,,,,,,kv,,"Scheduling passes that left requests waiting, by what stopped admission."
+localhost:8000,counter,insystem_admission_stalls,,0.0000,0.0000,,,,,,,,,,,,,,preempted,,"Scheduling passes that left requests waiting, by what stopped admission."
+localhost:8000,counter,insystem_admission_stalls,,0.0000,0.0000,,,,,,,,,,,,,,seqs,,"Scheduling passes that left requests waiting, by what stopped admission."
+localhost:8000,counter,insystem_requests_finished,,169.0000,0.1844,,,,,,,,,,,,,,length,,"Requests finished, by reason."
+localhost:8000,counter,insystem_kv_store_evicted_blocks,blocks,0.0000,0.0000,,,,,,,,,,,,,disk,,,"Block store entries dropped for room, by tier."
+localhost:8000,counter,insystem_kv_store_evicted_blocks,blocks,0.0000,0.0000,,,,,,,,,,,,,store,,,"Block store entries dropped for room, by tier."
+localhost:8000,counter,insystem_kv_store_loaded_blocks,blocks,0.0000,0.0000,,,,,,,,,,,,,disk,,,"Block store entries loaded into the KV cache, by tier."
+localhost:8000,counter,insystem_kv_store_loaded_blocks,blocks,0.0000,0.0000,,,,,,,,,,,,,store,,,"Block store entries loaded into the KV cache, by tier."
+localhost:8000,counter,insystem_attention_first_block_mass,,90.3016,0.0985,,,,,,,,,,,full,,,,,Probed attention mass on a sequence's first block.
+localhost:8000,counter,insystem_attention_first_block_mass,,0.0000,0.0000,,,,,,,,,,,window,,,,,Probed attention mass on a sequence's first block.
+localhost:8000,counter,insystem_attention_probes,,6432.0000,7.0168,,,,,,,,,,,full,,,,,"Attention probes: one query token in one layer, its mass averaged over heads."
+localhost:8000,counter,insystem_attention_probes,,6432.0000,7.0168,,,,,,,,,,,window,,,,,"Attention probes: one query token in one layer, its mass averaged over heads."
+localhost:8000,counter,insystem_attention_sink_logit_mass,,1364.0303,1.4880,,,,,,,,,,,full,,,,,"Probed attention mass on learned sink logits, outside every block."
+localhost:8000,counter,insystem_attention_sink_logit_mass,,2762.7813,3.0140,,,,,,,,,,,window,,,,,"Probed attention mass on learned sink logits, outside every block."
+localhost:8000,counter,insystem_attention_mass_within_distance,,5067.9691,5.5287,,,,,,,,,,,full,+Inf,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,866.7982,0.9456,,,,,,,,,,,full,0,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,3226.4092,3.5197,,,,,,,,,,,full,1024,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,1248.5328,1.3620,,,,,,,,,,,full,16,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,4520.7721,4.9318,,,,,,,,,,,full,16384,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,2433.5277,2.6548,,,,,,,,,,,full,256,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,5067.9691,5.5287,,,,,,,,,,,full,262144,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,3877.2326,4.2297,,,,,,,,,,,full,4096,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,1707.3668,1.8626,,,,,,,,,,,full,64,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,4878.6108,5.3222,,,,,,,,,,,full,65536,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,3669.2185,4.0028,,,,,,,,,,,window,+Inf,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,2126.3672,2.3197,,,,,,,,,,,window,0,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,3669.2185,4.0028,,,,,,,,,,,window,1024,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,2823.5550,3.0803,,,,,,,,,,,window,16,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,3669.2185,4.0028,,,,,,,,,,,window,16384,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,3669.2185,4.0028,,,,,,,,,,,window,256,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,3669.2185,4.0028,,,,,,,,,,,window,262144,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,3669.2185,4.0028,,,,,,,,,,,window,4096,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,3371.4684,3.6780,,,,,,,,,,,window,64,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_attention_mass_within_distance,,3669.2185,4.0028,,,,,,,,,,,window,65536,,,,Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+localhost:8000,counter,insystem_kv_evicted_blocks,blocks,0.0000,0.0000,,,,,,,,,,0,,,,,,"Cached blocks the KV cache gave up, by group."
+localhost:8000,counter,insystem_kv_evicted_blocks,blocks,0.0000,0.0000,,,,,,,,,,1,,,,,,"Cached blocks the KV cache gave up, by group."
+localhost:8000,counter,vllm:generation_tokens,tokens,129093.0000,140.8299,,,,,,,,0,openai/gpt-oss-20b,,,,,,,Tokens generated for finished requests.
+localhost:8000,counter,vllm:num_preemptions,,0.0000,0.0000,,,,,,,,0,openai/gpt-oss-20b,,,,,,,Sequences preempted for KV room.
+localhost:8000,counter,vllm:prefix_cache_hits,,12181760.0000,13289.3064,,,,,,,,0,openai/gpt-oss-20b,,,,,,,Prompt tokens of finished requests found in the prefix cache.
+localhost:8000,counter,vllm:prefix_cache_queries,,12955733.0000,14133.6478,,,,,,,,0,openai/gpt-oss-20b,,,,,,,Prompt tokens of finished requests.
+localhost:8000,counter,vllm:prompt_tokens,tokens,12955733.0000,14133.6478,,,,,,,,0,openai/gpt-oss-20b,,,,,,,Prompt tokens of finished requests.
+localhost:8000,counter,vllm:request_success,requests,169.0000,0.1844,,,,,,,length,0,openai/gpt-oss-20b,,,,,,,"Requests finished, by reason."
+localhost:8000,counter,insystem_http_responses,,2749.0000,2.9989,,,,,200,/metrics,,,,,,,,,,"Responses, by path and status."
+localhost:8000,counter,insystem_http_responses,,169.0000,0.1844,,,,,200,/v1/chat/completions,,,,,,,,,,"Responses, by path and status."
+localhost:8000,counter,insystem_http_responses,,0.0000,0.0000,,,,,200,/v1/models,,,,,,,,,,"Responses, by path and status."
+
+Endpoint,Type,Metric,Unit,count,count_rate,sum,sum_rate,avg,p1_estimate,p5_estimate,p10_estimate,p25_estimate,p50_estimate,p75_estimate,p90_estimate,p95_estimate,p99_estimate,engine,model_name,kind,mass,phase,Description,buckets
+localhost:8000,histogram,insystem_inter_token_latency_seconds,seconds,128924,140.6456,4103.8711,4.4770,0.0318,0.0101,0.0108,0.0117,0.0144,0.0192,0.0242,0.0345,0.1415,0.2822,,,,,,Between consecutive output tokens.,0.001=0;0.0025=0;0.005=0;0.01=171;0.025=101467;0.05=120223;0.075=120356;0.1=120868;0.15=122727;0.2=124034;0.3=128374;0.5=128924;0.75=128924;1=128924;2.5=128924;5=128924;10=128924;20=128924;40=128924;80=128924;+Inf=128924
+localhost:8000,histogram,insystem_kv_reuse_distance_evictions,,0,,,,,,,,,,,,,,,,,,,Blocks the KV cache gave up between giving a block up and a request asking for it again.,1=0;2=0;4=0;8=0;16=0;32=0;64=0;128=0;256=0;512=0;1024=0;2048=0;4096=0;8192=0;16384=0;32768=0;65536=0;131072=0;262144=0;524288=0;1048576=0;2097152=0;4194304=0;+Inf=0
+localhost:8000,histogram,insystem_prompt_uncached_tokens,tokens,169,0.1844,773973.0000,844.3414,4579.7219,10.3309,116.4239,210.8798,448.0880,1150.4346,3555.1044,10161.7004,20341.2616,56839.4020,,,,,,Prompt tokens of a finished request found in no cache.,16=4;64=4;256=21;1024=80;4096=133;8192=149;16384=156;32768=163;65536=168;131072=169;262144=169;+Inf=169
+localhost:8000,histogram,insystem_queue_wait_seconds,seconds,169,0.1844,180.5465,0.1970,1.0683,0.0001,0.0003,0.0005,0.0011,0.0017,0.0023,3.1805,6.9780,15.6848,,,,,,From request arrival to its admission.,0.001=33;0.0025=135;0.005=135;0.01=135;0.025=135;0.05=135;0.075=136;0.1=136;0.15=136;0.2=137;0.3=139;0.5=140;0.75=142;1=143;2.5=149;5=155;10=165;20=168;40=169;80=169;+Inf=169
+localhost:8000,histogram,insystem_request_latency_seconds,seconds,169,0.1844,4610.4370,5.0296,27.2807,0.6010,1.8387,2.8414,5.8476,13.2253,30.8465,56.5446,78.6059,244.5842,,,,,,From request arrival to its last token.,0.001=0;0.0025=0;0.005=0;0.01=0;0.025=0;0.05=0;0.075=0;0.1=0;0.15=0;0.2=0;0.3=0;0.5=2;0.75=3;1=5;2.5=12;5=34;10=69;20=106;40=138;80=160;+Inf=169
+localhost:8000,histogram,insystem_session_prefix_kept_ratio,ratio,153,0.1669,146.3317,0.1596,0.9564,0.0336,0.9766,0.9963,0.9971,0.9983,0.9986,0.9986,0.9986,0.9986,,,,,,Share of a session's previous prompt its next one starts with (below 1 when the context was compacted or edited).,0.1=6;0.25=6;0.5=7;0.75=7;0.9=7;0.99=9;1=153;+Inf=153
+localhost:8000,histogram,insystem_session_turn_gap_seconds,seconds,153,0.1669,4564.4829,4.9795,29.8332,0.0550,0.4815,0.8435,1.3411,1.8572,10.4260,85.8879,166.5290,421.0450,,,,,,"From a session's last request finishing to its next arriving, with none in flight.",0.1=4;0.25=5;0.5=8;1=18;2=83;5=109;10=113;20=121;30=124;60=134;120=140;300=150;600=152;1800=153;3600=153;+Inf=153
+localhost:8000,histogram,insystem_time_to_first_token_seconds,seconds,169,0.1844,506.5572,0.5526,2.9974,0.0546,0.1070,0.1831,0.3420,1.0075,3.0398,8.5740,11.5427,27.3480,,,,,,From request arrival to its first token.,0.001=0;0.0025=0;0.005=0;0.01=0;0.025=0;0.05=1;0.075=6;0.1=8;0.15=15;0.2=20;0.3=36;0.5=61;0.75=73;1=84;2.5=122;5=141;10=158;20=165;40=169;80=169;+Inf=169
+localhost:8000,histogram,insystem_step_tokens,tokens,32707,35.6807,121932.0000,133.0179,3.7280,0.1480,0.6211,1.1661,1.9184,3.4424,4.0000,7.3913,8.9798,11.6575,,,,,decode,"Tokens computed per engine step, by phase (decode: one token per sequence; mixed: any prompt tokens).",1=2765;2=9286;4=24603;8=30838;16=32707;32=32707;64=32707;128=32707;256=32707;512=32707;1024=32707;2048=32707;4096=32707;8192=32707;16384=32707;32768=32707;+Inf=32707
+localhost:8000,histogram,insystem_step_tokens,tokens,1592,1.7367,780965.0000,851.9691,490.5559,78.1173,421.1515,432.9640,468.4013,512.0000,512.0000,512.0000,512.0000,512.0000,,,,,mixed,"Tokens computed per engine step, by phase (decode: one token per sequence; mixed: any prompt tokens).",1=0;2=0;4=0;8=0;16=4;32=10;64=14;128=25;256=67;512=1592;1024=1592;2048=1592;4096=1592;8192=1592;16384=1592;32768=1592;+Inf=1592
+localhost:8000,histogram,insystem_attention_cover_ratio,ratio,6432,7.0168,30.5099,0.0333,0.0047,0.0001,0.0003,0.0005,0.0011,0.0024,0.0042,0.0133,0.0199,0.0383,,,full,0.5,,Share of a probe's attended blocks that holds `mass` of its attention.,0.01=5640;0.02=6127;0.05=6403;0.1=6428;0.2=6432;0.3=6432;0.5=6432;0.75=6432;1=6432;+Inf=6432
+localhost:8000,histogram,insystem_attention_cover_ratio,ratio,6432,7.0168,565.4492,0.6169,0.0879,0.0009,0.0052,0.0101,0.0207,0.0581,0.1226,0.2023,0.2731,0.4447,,,full,0.9,,Share of a probe's attended blocks that holds `mass` of its attention.,0.01=605;0.02=1254;0.05=2876;0.1=4474;0.2=5740;0.3=6194;0.5=6413;0.75=6432;1=6432;+Inf=6432
+localhost:8000,histogram,insystem_attention_cover_ratio,ratio,6432,7.0168,2485.4515,2.7114,0.3864,0.0473,0.0902,0.1225,0.2101,0.3620,0.5464,0.6894,0.7371,0.9051,,,full,0.99,,Share of a probe's attended blocks that holds `mass` of its attention.,0.01=0;0.02=6;0.05=69;0.1=373;0.2=1440;0.3=2567;0.5=4430;0.75=6116;1=6432;+Inf=6432
+localhost:8000,histogram,insystem_attention_cover_ratio,ratio,6432,7.0168,926.2222,1.0104,0.1440,0.1000,0.1000,0.1012,0.1066,0.1163,0.2000,0.2352,0.2571,0.4146,,,window,0.5,,Share of a probe's attended blocks that holds `mass` of its attention.,0.01=0;0.02=0;0.05=0;0.1=0;0.2=4792;0.3=6264;0.5=6432;0.75=6432;1=6432;+Inf=6432
+localhost:8000,histogram,insystem_attention_cover_ratio,ratio,6432,7.0168,2768.3194,3.0200,0.4304,0.1395,0.2000,0.2190,0.3194,0.3965,0.5479,0.6801,0.7241,0.9194,,,window,0.9,,Share of a probe's attended blocks that holds `mass` of its attention.,0.01=0;0.02=0;0.05=0;0.1=0;0.2=164;0.3=1190;0.5=4407;0.75=6231;1=6432;+Inf=6432
+localhost:8000,histogram,insystem_attention_cover_ratio,ratio,6432,7.0168,5343.0694,5.8289,0.8307,0.4427,0.5317,0.6077,0.7752,0.8630,0.9357,0.9743,0.9871,0.9974,,,window,0.99,,Share of a probe's attended blocks that holds `mass` of its attention.,0.01=0;0.02=0;0.05=0;0.1=0;0.2=0;0.3=2;0.5=90;0.75=1148;1=6432;+Inf=6432
+localhost:8000,histogram,vllm:e2e_request_latency_seconds,seconds,169,0.1844,4610.4370,5.0296,27.2807,0.6010,1.8387,2.8414,5.8476,13.2253,30.8465,56.5446,78.6059,244.5842,0,openai/gpt-oss-20b,,,,From request arrival to its last token.,0.001=0;0.0025=0;0.005=0;0.01=0;0.025=0;0.05=0;0.075=0;0.1=0;0.15=0;0.2=0;0.3=0;0.5=2;0.75=3;1=5;2.5=12;5=34;10=69;20=106;40=138;80=160;+Inf=169
+localhost:8000,histogram,vllm:inter_token_latency_seconds,seconds,128924,140.6456,4103.8711,4.4770,0.0318,0.0101,0.0108,0.0117,0.0144,0.0192,0.0242,0.0345,0.1415,0.2822,0,openai/gpt-oss-20b,,,,Between consecutive output tokens.,0.001=0;0.0025=0;0.005=0;0.01=171;0.025=101467;0.05=120223;0.075=120356;0.1=120868;0.15=122727;0.2=124034;0.3=128374;0.5=128924;0.75=128924;1=128924;2.5=128924;5=128924;10=128924;20=128924;40=128924;80=128924;+Inf=128924
+localhost:8000,histogram,vllm:time_per_output_token_seconds,seconds,128924,140.6456,4103.8711,4.4770,0.0318,0.0101,0.0108,0.0117,0.0144,0.0192,0.0242,0.0345,0.1415,0.2822,0,openai/gpt-oss-20b,,,,Between consecutive output tokens.,0.001=0;0.0025=0;0.005=0;0.01=171;0.025=101467;0.05=120223;0.075=120356;0.1=120868;0.15=122727;0.2=124034;0.3=128374;0.5=128924;0.75=128924;1=128924;2.5=128924;5=128924;10=128924;20=128924;40=128924;80=128924;+Inf=128924
+localhost:8000,histogram,vllm:time_to_first_token_seconds,seconds,169,0.1844,506.5572,0.5526,2.9974,0.0546,0.1070,0.1831,0.3420,1.0075,3.0398,8.5740,11.5427,27.3480,0,openai/gpt-oss-20b,,,,From request arrival to its first token.,0.001=0;0.0025=0;0.005=0;0.01=0;0.025=0;0.05=1;0.075=6;0.1=8;0.15=15;0.2=20;0.3=36;0.5=61;0.75=73;1=84;2.5=122;5=141;10=158;20=165;40=169;80=169;+Inf=169

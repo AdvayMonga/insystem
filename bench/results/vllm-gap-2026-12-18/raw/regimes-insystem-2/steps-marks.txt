@@ -1,0 +1,9 @@
+warmup 0
+single_stream 306
+saturated 7714
+long_prompt_short_output 63626
+short_prompt_long_output 69227
+shared_prefix_multi_turn 79580
+offline 82391
+overload 94630
+end 111748

@@ -1,0 +1,36 @@
+loaded model=GptOssForCausalLM params_b=20.91 layers=24 seconds=6.1 kernels={"engine":"unknown","current":{"model":"3461f78079059106","kernels":"b814c253a3b727f4"},"base":null} kv_groups=[(Window(128), 152152), (Full, 152152)] block_size=16
+8 prompts: 71.4s, total 7355.7 tok/s, output 14.3 tok/s, 455.6 tokens/step, 0 preemptions
+decode: 110 steps, 10.046 ms each
+mixed: 884 steps, 66.839 ms each
+decode ops, over 15 timed steps of 1.0 tokens: 7.473 ms/step
+  attention              5.076 ms/step   67.9%  calls 360
+  moe.gate_up            0.507 ms/step    6.8%  calls 360
+  norm                   0.362 ms/step    4.8%  calls 735
+  qkv                    0.341 ms/step    4.6%  calls 360
+  moe.down               0.314 ms/step    4.2%  calls 360
+  o                      0.297 ms/step    4.0%  calls 360
+  lm_head                0.278 ms/step    3.7%  calls 15
+  moe.topk               0.142 ms/step    1.9%  calls 360
+  moe.router             0.116 ms/step    1.6%  calls 360
+  sample                 0.014 ms/step    0.2%  calls 15
+  embed                  0.008 ms/step    0.1%  calls 15
+  moe.combine            0.008 ms/step    0.1%  calls 15
+  gather                 0.006 ms/step    0.1%  calls 15
+  fill                   0.004 ms/step    0.1%  calls 15
+mixed ops, over 126 timed steps of 512.0 tokens: 68.630 ms/step
+  attention             50.515 ms/step   73.6%  calls 3024
+  moe.gate_up            9.663 ms/step   14.1%  calls 3024
+  moe.down               5.257 ms/step    7.7%  calls 3024
+  norm                   0.932 ms/step    1.4%  calls 6159
+  qkv                    0.656 ms/step    1.0%  calls 3024
+  o                      0.527 ms/step    0.8%  calls 3024
+  rope                   0.390 ms/step    0.6%  calls 3024
+  lm_head                0.253 ms/step    0.4%  calls 111
+  moe.router             0.246 ms/step    0.4%  calls 3024
+  moe.topk               0.143 ms/step    0.2%  calls 3024
+  moe.combine            0.013 ms/step    0.0%  calls 126
+  sample                 0.013 ms/step    0.0%  calls 111
+  embed                  0.010 ms/step    0.0%  calls 126
+  gather                 0.008 ms/step    0.0%  calls 111
+  fill                   0.005 ms/step    0.0%  calls 126
+{"model":"GptOssForCausalLM","num_prompts":8,"input_len":65536,"output_len":128,"range_ratio":1.0,"prefix_len":0,"max_num_seqs":64,"max_num_batched_tokens":512,"threads":16,"kernels":{"engine":"unknown","current":{"model":"3461f78079059106","kernels":"b814c253a3b727f4"},"base":null},"elapsed_s":71.41573394,"input_tokens":524288,"output_tokens":1024,"total_tok_s":7355.690000208378,"output_tok_s":14.338576998456876,"requests_s":0.11202013280044434,"mean_ttft_s":38.185977510125,"steps":1153,"mean_tokens_per_step":455.59757155247183,"cached_prompt_tokens":0,"computed_tokens":525304,"exec_s":70.166441002,"sched_s":1.248894454,"preemptions":0,"spec_proposed":0,"spec_accepted":0,"profile":{"decode":{"op_steps":15,"op_tokens":15,"ops":{"attention":{"ms_per_step":5.0755647999999995,"calls":360},"moe.gate_up":{"ms_per_step":0.5065856,"calls":360},"norm":{"ms_per_step":0.3622528,"calls":735},"qkv":{"ms_per_step":0.3413248,"calls":360},"moe.down":{"ms_per_step":0.31419946666666665,"calls":360},"o":{"ms_per_step":0.29667200000000005,"calls":360},"lm_head":{"ms_per_step":0.2781781333333333,"calls":15},"moe.topk":{"ms_per_step":0.14218026666666667,"calls":360},"moe.router":{"ms_per_step":0.11648426666666666,"calls":360},"sample":{"ms_per_step":0.0139136,"calls":15},"embed":{"ms_per_step":0.008068266666666666,"calls":15},"moe.combine":{"ms_per_step":0.007637333333333333,"calls":15},"gather":{"ms_per_step":0.005988266666666667,"calls":15},"fill":{"ms_per_step":0.0039872,"calls":15}},"steps":110,"step_ms":10.046316218181818},"mixed":{"op_steps":126,"op_tokens":64512,"ops":{"attention":{"ms_per_step":50.515031365079366,"calls":3024},"moe.gate_up":{"ms_per_step":9.662878984126985,"calls":3024},"moe.down":{"ms_per_step":5.256764952380951,"calls":3024},"norm":{"ms_per_step":0.9318501587301586,"calls":6159},"qkv":{"ms_per_step":0.656399746031746,"calls":3024},"o":{"ms_per_step":0.5269142857142857,"calls":3024},"rope":{"ms_per_step":0.38979707936507935,"calls":3024},"lm_head":{"ms_per_step":0.252967873015873,"calls":111},"moe.router":{"ms_per_step":0.24626742857142855,"calls":3024},"moe.topk":{"ms_per_step":0.1427128888888889,"calls":3024},"moe.combine":{"ms_per_step":0.012854349206349206,"calls":126},"sample":{"ms_per_step":0.012505142857142857,"calls":111},"embed":{"ms_per_step":0.010004571428571429,"calls":126},"gather":{"ms_per_step":0.008121650793650794,"calls":111},"fill":{"ms_per_step":0.0045234285714285715,"calls":126}},"steps":884,"step_ms":66.83949596040723}}}
