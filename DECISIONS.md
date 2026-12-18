@@ -741,13 +741,19 @@ memory for the same reason. The tier extends D31 rather than adding a path besid
 kernel grading research) found that kernel checks are fooled by candidates that leave stale
 results in a reused buffer, return constants, read only part of the input, or are right only on
 the probe they were tried on. The CPU check closes each:
-- Before every probe pass every working buffer (activations, per-layer scratch, logits) is
-  filled with NaN, so a kernel that does not write its output yields NaN, and a NaN anywhere in
-  the logits fails the check (before, `f32::max` skipped NaN, so an all-NaN result passed).
+- Before every probe pass the working buffers in `Bufs` (activations, logits) are filled with
+  NaN, so a kernel that does not write its output yields NaN, and a NaN anywhere in the logits
+  fails the check (before, `f32::max` skipped NaN, so an all-NaN result passed). The current
+  kernels' pass sizes the buffers first, so the candidate's passes see NaN throughout; MoE
+  scratch outside `Bufs` is not poisoned.
 - The probe batch is three sequences of different lengths and token ids (48, 29, 11 tokens, in
   their own reserved KV blocks), and every sequence's last-row logits are compared, so a kernel
   that ignores part of its input or returns a constant differs on some row.
-- The candidate runs the probe twice and both runs must match, so a kernel right only on its
-  first call fails.
+- The candidate runs the probe twice and each run must match the current kernels', so a kernel
+  right only on its first call fails.
 The metric and tolerance are unchanged: max abs difference over all rows relative to the
-largest logit, default 1e-2. Unit tests swap in each cheat and check it is rejected.
+largest logit, default 1e-2. Unit tests swap in a matmul that writes nothing, attention that
+reads only the first sequence, and attention right only on its first pass, and check each is
+rejected. Not covered: the probes are shorter than any sliding window, so a kernel that
+mishandles the window passes; probing past a 4096-token window on the CPU costs too much for
+a check that runs on every swap.
