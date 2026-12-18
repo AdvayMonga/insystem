@@ -21,10 +21,10 @@
 //! step in `loading`, then runs from the end of the loaded prefix. If a load fails it is admitted
 //! again without the store.
 //!
-//! A request with a session remembers its full blocks when it finishes. When the session's next
-//! request arrives, the remembered blocks its prompt does not reach (output its chat template
-//! drops, such as reasoning, or an edited history) are dead: chained hashes make them
-//! unreachable, so they are evicted first, from the cache and the store, and never saved.
+//! A request with a session remembers its full blocks when it finishes. When a later request of
+//! the session extends its whole prompt, the remembered blocks that prompt does not reach (output
+//! its chat template drops, such as reasoning) are dead: chained hashes make them unreachable,
+//! so they are evicted first, from the cache and the store, and never saved.
 
 use std::collections::{HashSet, VecDeque};
 
@@ -169,8 +169,9 @@ pub struct Scheduler {
     ghost: Ghost,
     /// The workload seen since the profile was last taken.
     pub profile: crate::profile::WorkloadProfile,
-    /// Each session's last finished request's block hashes, oldest session first.
-    sessions: VecDeque<(String, Vec<BlockHash>)>,
+    /// Finished requests with a session, not yet followed: session, prompt blocks, block hashes;
+    /// oldest first.
+    sessions: VecDeque<(String, usize, Vec<BlockHash>)>,
     /// Hashes in `sessions`, at most the primary group's block count.
     remembered: usize,
 }
@@ -262,29 +263,27 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Demotes the blocks of `session`'s last request that `prompt` (its next prompt's hashes)
-    /// does not reach, in the cache and the store, and forgets them.
+    /// Finds the latest finished request of `session` whose whole prompt `prompt` (the next
+    /// prompt's hashes) extends, demotes its blocks `prompt` does not reach, in the cache and
+    /// the store, and forgets it. Requests of other branches (sub-agents) are left alone.
     fn demote_dead(&mut self, session: &str, prompt: &[BlockHash]) {
-        let Some(i) = self.sessions.iter().position(|(k, _)| k == session) else { return };
-        let (_, old) = self.sessions.remove(i).expect("found");
-        self.remembered -= old.len();
         let live: HashSet<&BlockHash> = prompt.iter().collect();
+        let Some(i) = self.sessions.iter().rposition(|(k, p, hs)| k == session && hs[..*p].iter().all(|h| live.contains(h))) else { return };
+        let (_, _, old) = self.sessions.remove(i).expect("found");
+        self.remembered -= old.len();
         let dead: Vec<BlockHash> = old.into_iter().filter(|h| !live.contains(h)).collect();
         self.kv.demote(&dead);
         let mut store = self.store.lock().expect("store index lock");
         dead.iter().for_each(|h| store.demote(*h));
     }
 
-    /// Remembers a finished request's block hashes as its session's latest, forgetting the
-    /// oldest sessions past the primary group's block count.
-    fn remember(&mut self, session: String, hashes: Vec<BlockHash>) {
-        if let Some(i) = self.sessions.iter().position(|(k, _)| *k == session) {
-            self.remembered -= self.sessions.remove(i).expect("found").1.len();
-        }
+    /// Remembers a finished request's block hashes, the first `prompt` of them its prompt's,
+    /// forgetting the oldest past the primary group's block count.
+    fn remember(&mut self, session: String, prompt: usize, hashes: Vec<BlockHash>) {
         self.remembered += hashes.len();
-        self.sessions.push_back((session, hashes));
+        self.sessions.push_back((session, prompt, hashes));
         while self.remembered > self.kv.primary_blocks() {
-            self.remembered -= self.sessions.pop_front().expect("over the cap").1.len();
+            self.remembered -= self.sessions.pop_front().expect("over the cap").2.len();
         }
     }
 
@@ -872,7 +871,9 @@ impl Scheduler {
                 self.save_sequence(&s);
             }
             if let Some(key) = s.session.take() {
-                self.remember(key, s.hashes.clone());
+                // Blocks wholly inside the prompt; a prompt extending it reaches them all.
+                let prompt = (s.num_prompt / self.kv.block_size).min(s.hashes.len());
+                self.remember(key, prompt, s.hashes.clone());
             }
             self.retire(&mut s);
         }
@@ -1589,5 +1590,29 @@ mod tests {
                 assert_eq!((kept, older_kept, saved), (5, 1, 2));
             }
         }
+    }
+
+    /// A sub-agent request of the same session, sharing only the system prompt, leaves the
+    /// parent's blocks alone; the parent's next turn still demotes the parent's dropped output.
+    #[test]
+    fn sub_agent_requests_do_not_demote_the_parent() {
+        let mut s = sched(32, 64, 0);
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        let req = |id, prompt: Vec<u32>, max_tokens| Request { id, prompt, cache_salt: None, session: Some("a".into()), constraint: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } };
+        // Parent: 2 system blocks, 1 task block, 2 output blocks.
+        let parent: Vec<u32> = (1..=12).collect();
+        s.add(req(1, parent.clone(), 9)).unwrap();
+        let outs = run(&mut s, &mut x, 1);
+        let first = s.prompt_hashes(&[parent.clone(), tokens_of(&outs, 1)].concat(), None);
+        // Sub-agent: the system blocks and its own task.
+        let sub = [(1..=8).collect::<Vec<u32>>(), (300..309).collect()].concat();
+        s.add(req(2, sub.clone(), 1)).unwrap();
+        run(&mut s, &mut x, 1);
+        let sub_hashes = s.prompt_hashes(&sub, None);
+        // The parent's next turn drops its output.
+        s.add(req(3, [parent, (50..58).collect()].concat(), 1)).unwrap();
+        let uncached = s.kv.num_free()[0] - s.kv.num_cached()[0];
+        s.kv.allocate(uncached + 2).unwrap();
+        assert_eq!((s.kv.cached_prefix_len(&first), s.kv.cached_prefix_len(&sub_hashes)), (3, sub_hashes.len()));
     }
 }
