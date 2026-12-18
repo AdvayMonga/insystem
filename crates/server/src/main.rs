@@ -107,8 +107,10 @@ pub struct EngineArgs {
     /// (serve only; 0 = never).
     #[arg(long, default_value_t = 300)]
     pub stall_timeout_s: u64,
-    #[arg(long, default_value_t = 512)]
-    pub max_num_batched_tokens: usize,
+    /// Tokens one step computes, prefill and decode together (2048 on CUDA, 512 on the CPU). The
+    /// plan may lower it and raise it back; buffers are sized for this value.
+    #[arg(long)]
+    pub max_num_batched_tokens: Option<usize>,
     /// Write one line per step to FILE: `decode,prefill_seqs,prefill_tokens,drafts,seconds`.
     #[arg(long)]
     pub step_log: Option<PathBuf>,
@@ -212,6 +214,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
     let max_model_len = a.max_model_len.unwrap_or(limit);
     anyhow::ensure!(max_model_len <= limit, "--max-model-len {max_model_len} exceeds the model's limit of {limit} positions");
     let kv_cache_bytes = a.kv_cache_gb.map(|g| (g * (1u64 << 30) as f64) as usize);
+    let max_num_batched_tokens = a.max_num_batched_tokens.unwrap_or(if a.device == DeviceKind::Cuda { 2048 } else { 512 });
     let exec: Box<dyn Device> = match a.device {
         DeviceKind::Cpu => {
             let cfg = ExecutorConfig {
@@ -220,7 +223,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                 kv_disk_bytes,
                 kv_disk_dir: a.kv_disk_dir.clone(),
                 block_size: a.block_size,
-                max_num_batched_tokens: a.max_num_batched_tokens,
+                max_num_batched_tokens,
                 max_num_seqs: a.max_num_seqs,
                 max_model_len,
                 matmul: a.matmul.clone(),
@@ -246,7 +249,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                     kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
                     kv_disk_bytes,
                     kv_disk_dir: a.kv_disk_dir.clone(),
-                    block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
+                    block_size: a.block_size, max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
                     max_model_len,
                     profile: a.profile,
                     lora: a.lora.clone(),
@@ -283,7 +286,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
     let mut engine = Engine::new(
         EngineConfig {
             max_num_seqs: a.max_num_seqs,
-            max_num_batched_tokens: a.max_num_batched_tokens,
+            max_num_batched_tokens,
             max_model_len,
             enable_prefix_caching: !a.no_prefix_caching,
             eos_token_ids: eos,

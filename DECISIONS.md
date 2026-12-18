@@ -305,6 +305,16 @@ flight a prompt sent again was prefilled again (64 of ~800 tokens cached), where
 in 20 ms. Equal counts halve the tokens the cache holds for a model whose layers alternate, and
 every one of them can be resumed.
 
+**D67. The step's token budget is 2,048 on a GPU and belongs to the plan.** At 512 every
+admission stall under load was the budget: on an H200 with gpt-oss-20b, 1,024 clients of 1K
+prompts waited 54 s for a first token. A sweep without speculation (512 / 2,048 / 4,096 / 8,192):
+output at 1,024 clients 6.9K / 9.7K / 10.0K / 10.1K tokens/s with time per token 36 / 74 / 81 /
+83 ms; 8K prompts at 32 clients reached their first token in 13.1 / 6.5 / 1.3 / 1.1 s; 64 clients
+and fewer did not change. 2,048 takes most of the short-prompt gain; long prompts want more and
+pay for it in time per token, so the plan carries `max_num_batched_tokens`
+(`POST /admin/plan`), bounded by the launch value because step buffers are sized for it (8,192
+costs 6.6% of the KV cache). The CPU keeps 512: a chunk there holds decode rows far longer.
+
 ## Agentic traffic, measured
 
 **D33. Levers are ranked by replaying real agent traces through the real scheduler and KV cache
