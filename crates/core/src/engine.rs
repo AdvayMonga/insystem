@@ -79,7 +79,8 @@ pub struct Engine<E: Executor> {
     pub stats: EngineStats,
     depth: usize,
     /// Shape of each step in flight, oldest first, and when the last result came back.
-    inflight: std::collections::VecDeque<StepShape>,
+    /// Steps submitted and not yet waited for: what each computes and when it was submitted.
+    inflight: std::collections::VecDeque<(StepShape, Instant)>,
     /// One line per finished step: `decode,prefill_seqs,prefill_tokens,drafts,seconds`.
     pub step_log: Option<Box<dyn std::io::Write + Send>>,
     last_result: Option<Instant>,
@@ -212,7 +213,7 @@ impl<E: Executor> Engine<E> {
         self.stats.steps += 1;
         self.stats.scheduled_tokens += delta.seqs.iter().map(|s| s.num_tokens as u64).sum::<u64>();
         self.stats.prefill_tokens += delta.seqs.iter().filter(|s| s.num_tokens > 1).map(|s| s.num_tokens as u64).sum::<u64>();
-        self.inflight.push_back(StepShape::of(&delta));
+        self.inflight.push_back((StepShape::of(&delta), Instant::now()));
         self.exec.submit(delta)
     }
 
@@ -253,11 +254,11 @@ impl<E: Executor> Engine<E> {
         }
         let res = self.exec.wait()?;
         let t2 = Instant::now();
-        // A step's time is the gap between results while the executor stays busy, or the time
-        // from its scheduling for the first; its rows are its tokens and the drafts it ran.
-        let shape = self.inflight.pop_front().unwrap_or_default();
+        // A step's time runs from the result before it, or from its own submission if that came
+        // later; its rows are its tokens and the drafts it ran.
+        let (shape, submitted) = self.inflight.pop_front().unwrap_or((StepShape::default(), t0));
         let drafts = res.seqs.iter().map(|s| s.num_drafts as usize).sum::<usize>();
-        let seconds = self.exec.step_seconds().unwrap_or((t2 - self.last_result.unwrap_or(t0)).as_secs_f64());
+        let seconds = self.exec.step_seconds().unwrap_or((t2 - self.last_result.map_or(submitted, |r| r.max(submitted))).as_secs_f64());
         self.sched.profile.record_step((shape.decode + shape.prefill_tokens) as usize + drafts, seconds);
         self.sched.profile.record_shape(shape.decode as usize, shape.prefill_tokens as usize, seconds);
         if let Some(log) = &mut self.step_log {

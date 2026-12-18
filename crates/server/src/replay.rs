@@ -95,7 +95,7 @@ struct Defaults {
 impl ReplayArgs {
     /// The arguments with every flag at its default.
     pub fn defaults() -> Self {
-        Defaults::parse_from(["replay", "--traces", ""]).args
+        Defaults::parse_from(["replay", "--traces", "-"]).args
     }
 }
 
@@ -273,12 +273,14 @@ struct Trace {
 }
 
 /// One line of a trace file: a session, or with `start` a recorded request.
+#[derive(Clone)]
 pub struct Session {
     pub(crate) start: Option<f64>,
     pub(crate) reqs: Vec<SimReq>,
 }
 
 /// One request of a session, ready to replay.
+#[derive(Clone)]
 pub(crate) struct SimReq {
     pub(crate) hash_ids: Vec<u64>,
     pub(crate) tail: usize,

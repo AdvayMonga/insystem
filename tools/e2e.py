@@ -248,10 +248,12 @@ def run_checks(engine, router):
     check("router sessions", status == 200 and r["sessions"] >= 1, r)
 
     # Operations on the engine itself.
-    status, r = call(engine + "/admin/plan", {"num_speculative_tokens": 2}, method="POST")
-    check("set plan", status == 200 and r["num_speculative_tokens"] == 2 and r["version"] == 1, r)
-    status, r = call(engine + "/admin/plan")
-    check("get plan", status == 200 and r["plan"]["version"] == 1, r)
+    status, r = call(engine + "/admin/setup", {"name": "drafts", "values": {"drafts": 2}, "script": "fn step(f) { #{admit: f.waiting} }"}, method="POST")
+    check("set setup", status == 200 and r["version"] == 1, r)
+    status, r = call(engine + "/admin/setup", {"script": "fn other(f) { 1 }"}, method="POST")
+    check("bad script refused", status == 422, r)
+    status, r = call(engine + "/admin/setup")
+    check("get setup", status == 200 and r["version"] == 1 and r["setup"]["values"]["drafts"] == 2, r)
     status, r = call(engine + "/stats")
     check("stats", status == 200 and r["steps"] > 0, str(r)[:200])
     status, r = call(engine + "/metrics")

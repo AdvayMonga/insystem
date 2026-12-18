@@ -3,7 +3,7 @@
 //! Agents propose setups, values and scheduling scripts, from the facts of the engine, the
 //! traffic and the target, and from what every setup tried so far scored. Each proposal is
 //! compiled and replayed in the simulator. The best of them are then served on a real engine
-//! (`--gate`), beside the setup that engine runs now, and only a setup that scores better there
+//! (`--gate`), after a tenth of the traffic to warm it and beside the setup that engine runs now, and only a setup that scores better there
 //! is saved to the library, with the traffic as the engine recorded it. Without `--gate` the
 //! search prints what the simulator found and saves nothing.
 
@@ -53,6 +53,9 @@ pub struct SearchArgs {
     /// Setups measured at the gate, besides the one it runs.
     #[arg(long, default_value_t = 2)]
     pub gate_top: usize,
+    /// Setup files tried beside the agents' proposals.
+    #[arg(long)]
+    pub seed: Vec<PathBuf>,
     /// Name the winning setup is saved under; defaults to the name its agent gave it.
     #[arg(long)]
     pub name: Option<String>,
@@ -154,26 +157,29 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
     let gate = a.gate.as_deref().map(|url| Gate::new(url, a.api_key.clone()));
     let mut baseline = Setup::default();
     let mut baseline_run = None;
+    if let Some(g) = &gate {
+        // A tenth of the traffic first, unmeasured, so no measured run is the engine's first.
+        baseline = g.current().await?.0;
+        let warm = Arc::new(sessions[..sessions.len().div_ceil(10)].to_vec());
+        g.run(&baseline, warm, block, a.concurrency, "search-warm", &target).await?;
+    }
     let beside = a.traces.with_extension("json");
     let meta: Meta = match a.meta.clone().or_else(|| beside.is_file().then_some(beside)) {
         Some(f) => serde_json::from_str(&std::fs::read_to_string(f)?)?,
         None => {
             // No step times came with the trace: the gate's setup serves it once to measure them.
             let gate = gate.as_ref().ok_or_else(|| anyhow::anyhow!("no --meta, no file beside the trace, and no --gate to measure step times on"))?;
-            baseline = gate.current().await?.0;
             let run = gate.run(&baseline, sessions.clone(), block, a.concurrency, "search-0", &target).await?;
             let meta = Meta { facts: run.facts, cost: run.cost.clone() };
             baseline_run = Some(run);
             meta
         }
     };
-    if let (Some(g), None) = (&gate, &baseline_run) {
-        baseline = g.current().await?.0;
-    }
     let traffic = replay::traffic(&sessions, block);
     let mut tried: Vec<Attempt> = Vec::new();
     let seeds = std::iter::once((baseline.clone(), "current")).chain(std::iter::once((Setup::default(), "default"))).chain(library.entries()?.into_iter().map(|e| (e.setup, "library")));
-    for (setup, by) in seeds {
+    let given = a.seed.iter().map(|f| Ok((serde_json::from_str::<Setup>(&std::fs::read_to_string(f)?)?, "seed"))).collect::<anyhow::Result<Vec<_>>>()?;
+    for (setup, by) in seeds.chain(given) {
         if tried.iter().any(|t| t.setup.values == setup.values && t.setup.script == setup.script) {
             continue;
         }

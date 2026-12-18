@@ -412,18 +412,8 @@ with 503, finishes what it holds, then closes; the router treats a 503 as an eng
 down and retries the request on another. A panic on any thread ends the process, so the
 supervisor restarts an engine rather than leaving a server without a working engine thread.
 
-**D44. The engine re-plans its speculation depth from the workload it measures.** Whether
-n-gram drafts pay depends on the traffic (agents re-emitting files and tool output: often;
-fresh prose: rarely) and on what an extra row costs on this hardware, and both change while a
-server runs. The engine records step time by rows, and checks every fourth greedy token what
-the drafter would have proposed eight tokens earlier, so draft hits are known with speculation
-off. Every `--adapt-every-s` it fits step time as `a + b·rows` over decode-sized steps and picks
-the depth with the most expected decode tokens per second, changing only for a 5% gain. Decode
-steps of a single size give no slope; then, if right drafts would gain 25% with free rows, it
-tries depth 4 for one window so the next has the cost. On Qwen3-0.6B (CPU, 4 streams) copying
-code went from 62 to 139 tok/s with no flags set, and prose turned speculation back off. Kernel
-choice is in the plan too but no planner chooses it yet: on this CPU AMX is fastest at every
-shape measured (1 to 256 rows).
+**D44. Replaced by D62.** The engine still measures step times by rows and, in the shadow, how
+often the n-gram drafter would have been right; what it does with them is D62.
 
 **D45. Grammars bound whitespace, and the server is tested end to end on a random model.** A
 JSON grammar that allows any whitespace lets a model fill its output with it; a random-weight
@@ -670,3 +660,35 @@ another engine. So the compatibility is in the binary, not in a wrapper script:
   cache path (`/root/.cache/huggingface`). The `cuda` image keeps its unprivileged user.
 What does not carry over is stated, not hidden: one GPU, the model families of D39, no vision
 input, no LoRA.
+
+**D62. The engine's choices are a setup, loaded live, judged against a stated target, and found
+by search; no rule in the engine picks them.** What serves one kind of traffic best (how
+requests are gathered before admission, how many prompt tokens ride beside decode rows, draft
+depth) changes with the traffic, and a formula written for it is right for the cases its author
+measured.
+- **Decision points.** The scheduler asks a policy once per step (`core/setup.rs`): how many
+  waiting requests to admit, how many prompt tokens the step computes, how many drafts per row.
+  A setup answers with values, or with a script `step(f)` over the facts of the step, run in a
+  box (no files, clock or state; a bound on work). The scheduler keeps every guarantee itself:
+  a waiting request is admitted within 256 steps, a prompt under way always advances, and a
+  failing script falls back to the values. A setup changes when things run, never an answer.
+  New decision points are added the same way: a fact in, a choice out, a bound in the engine.
+- **Target.** A TOML file names the metric to maximize and the limits (`server/target.rs`).
+  A stretch of serving is scored: limits kept first, then the metric. `tokens_per_dollar`
+  counts GPU time spent running steps, so setups differ under traffic that leaves the GPU idle.
+- **Recording and replay.** The engine keeps the requests it serves as a trace (arrival, output
+  length, block hashes) and its step times by size. `replay` runs a recording through the real
+  scheduler under any setup with those step times. Drafts are not simulated.
+- **Two clocks** (`server/adapt.rs`, with `--library DIR`). Each window: replay it under every
+  saved setup and switch when one beats the current in the same replay; the next window is
+  compared with the one before the change and the change is undone if the score fell. When the
+  score stays below what the setup had when accepted, the recent traffic is kept and a search
+  is asked for, at most once per `--search-min-gap-s`. No agent runs otherwise.
+- **Search** (`insystem search`). Agents get the interface, the target, the engine's sizes and
+  step times, the traffic's counts, and every setup tried with its replayed result; nothing
+  else. Proposals are compiled and replayed; the best are served on a real engine beside the
+  setup it runs, and only a winner there is saved. A saved setup replaces every saved setup it
+  is no worse than on that setup's own recording: one setup per kind of traffic, and nothing
+  kept of what lost.
+- **Deployment.** The library is a directory on a volume shared by the replicas; each replica
+  runs its own loop. A new binary is the only thing that restarts a container.
