@@ -114,8 +114,8 @@ impl CudaExecutor {
 
     /// Writes the step's inputs to staging slot `k`, padded to `t_run` tokens and `ns_run`
     /// sampled rows, and queues their copies to the GPU. Returns the top-logprob count of each
-    /// sampled row.
-    pub(crate) fn stage(&mut self, plan: &BatchPlan, k: usize, t_run: usize, ns_run: usize) -> anyhow::Result<Vec<u32>> {
+    /// sampled row, and the slot's ranges of the step's fill sources and of sources that fill nothing.
+    pub(crate) fn stage(&mut self, plan: &BatchPlan, k: usize, t_run: usize, ns_run: usize) -> anyhow::Result<(Vec<u32>, [std::ops::Range<usize>; 2])> {
         fn put<T: Copy>(buf: &mut [T], at: &mut usize, vals: impl IntoIterator<Item = T>) -> std::ops::Range<usize> {
             let start = *at;
             for v in vals {
@@ -155,6 +155,7 @@ impl CudaExecutor {
         let r_fill = put(b, &mut at, fill_src.into_iter().chain(std::iter::repeat_n(-1, pad)));
         let r_pos = put(b, &mut at, plan.positions.iter().map(|&x| x as i32).chain(std::iter::repeat_n(0, pad)));
         let r_bt = put(b, &mut at, tok_bt.into_iter().chain(std::iter::repeat_n(0, pad)));
+        let r_nofill = put(b, &mut at, std::iter::repeat_n(-1, t_run));
         let mut r_slots = Vec::new();
         let mut r_tables = Vec::new();
         for g in 0..self.groups.len() {
@@ -172,7 +173,7 @@ impl CudaExecutor {
         let r_top_p = put(f, &mut f_at, sampled.iter().map(|s| s.6).chain(std::iter::repeat_n(1.0, extra)));
         let r_seed = put(sl.u64s.host(), &mut 0, sampled.iter().map(|s| s.2).chain(std::iter::repeat_n(0, extra)));
         sl.i32s.to_device(st, r_ids, &mut self.io.token_ids)?;
-        sl.i32s.to_device(st, r_fill, &mut self.io.fill_src)?;
+        sl.i32s.to_device(st, r_fill.clone(), &mut self.io.fill_src)?;
         sl.i32s.to_device(st, r_pos, &mut self.io.positions)?;
         sl.i32s.to_device(st, r_bt, &mut self.io.tok_bt)?;
         for g in 0..self.groups.len() {
@@ -198,7 +199,7 @@ impl CudaExecutor {
             }
             sl.allow.to_device(st, 0..sampled.len() * words, &mut self.io.allow)?;
         }
-        Ok(sampled.into_iter().map(|s| s.4).collect())
+        Ok((sampled.into_iter().map(|s| s.4).collect(), [r_fill, r_nofill]))
     }
 
     /// Queues `plan`: inputs, the forward pass (a graph replay for decode steps) and the copy of
@@ -220,9 +221,13 @@ impl CudaExecutor {
         let mut top = Vec::new();
         let mut timing = None;
         if n > 0 {
-            let tops = self.stage(&plan, k, t_run, ns_run)?;
+            let (tops, fills) = self.stage(&plan, k, t_run, ns_run)?;
             let phase = if decode { "decode" } else { "mixed" };
             let event = |x: &Self| x.stream.record_event(Some(TIMED));
+            // A/B replays: the first fills the input ids in place from the last step's samples,
+            // which its own sampling then overwrites, so the others fill nothing. Each replay
+            // copies its sources, so each is timed with the same copy.
+            let fill = |x: &mut Self, i: usize| x.slots[k].i32s.to_device(&x.stream, fills[(i > 0) as usize].clone(), &mut x.io.fill_src);
             timing = match (&self.base, graph) {
                 _ if probe.is_some() => {
                     let st = std::sync::Arc::clone(&self.stream);
@@ -233,28 +238,26 @@ impl CudaExecutor {
                     self.probe.queued(&st)?;
                     None
                 }
-                (Some(base), Some(i)) => {
-                    let (a, b) = (&base.graphs[i].1 .0, &self.plan.graphs[i].1 .0);
-                    let e0 = event(self)?;
-                    a.launch()?;
-                    let e1 = event(self)?;
-                    b.launch()?;
-                    let e2 = event(self)?;
-                    b.launch()?;
-                    let e3 = event(self)?;
-                    a.launch()?;
-                    Some(Timing::Ab { bucket: t_run, decode: true, events: [e0, e1, e2, e3, event(self)?] })
+                (Some(_), Some(i)) => {
+                    let mut e = Vec::with_capacity(5);
+                    for (r, base) in [true, false, false, true].into_iter().enumerate() {
+                        e.push(event(self)?);
+                        fill(self, r)?;
+                        let plan = if base { self.base.as_ref().context("no base plan")? } else { &self.plan };
+                        plan.graphs[i].1 .0.launch()?;
+                    }
+                    e.push(event(self)?);
+                    Some(Timing::Ab { bucket: t_run, decode: true, events: e.try_into().ok().context("five events")? })
                 }
                 (Some(_), None) => {
-                    let e0 = event(self)?;
-                    self.forward(true, t_run, ns_run)?;
-                    let e1 = event(self)?;
-                    self.forward(false, t_run, ns_run)?;
-                    let e2 = event(self)?;
-                    self.forward(false, t_run, ns_run)?;
-                    let e3 = event(self)?;
-                    self.forward(true, t_run, ns_run)?;
-                    Some(Timing::Ab { bucket: t_run, decode: false, events: [e0, e1, e2, e3, event(self)?] })
+                    let mut e = Vec::with_capacity(5);
+                    for (r, base) in [true, false, false, true].into_iter().enumerate() {
+                        e.push(event(self)?);
+                        fill(self, r)?;
+                        self.forward(base, t_run, ns_run)?;
+                    }
+                    e.push(event(self)?);
+                    Some(Timing::Ab { bucket: t_run, decode: false, events: e.try_into().ok().context("five events")? })
                 }
                 (None, _) if self.times.is_none() => {
                     match graph {
