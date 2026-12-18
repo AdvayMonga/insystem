@@ -19,7 +19,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::answer::Choice;
-use crate::http::{constraint, err, recv_until, refuse, render_chat, sampling_params, Shared};
+use crate::http::{constraint, err, recv_or_gone, recv_until, refuse, render_chat, sampling_params, AbortOnDrop, Shared};
 use crate::metrics::Tracker;
 use crate::reply::{Delta, Parser};
 
@@ -273,6 +273,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
     if app.engine.add(Request { id, prompt: prompt.clone(), params, cache_salt: None, constraint: c }, tx).is_err() {
         return err(StatusCode::SERVICE_UNAVAILABLE, "engine stopped");
     }
+    let gone = AbortOnDrop(app.engine.clone(), id..id + 1);
     let mut choice = Choice::new(0, id, Some(Parser::new(format, &text, codec.harmony_tokens())), vec![], false);
     let rid = format!("resp_{id}");
     let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::trace::id(&headers), crate::router::session_of(&headers), &prompt);
@@ -314,6 +315,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
     let app2 = app.clone();
     let start = finished(&items, &choice);
     tokio::spawn(async move {
+        let _gone = gone;
         let decode = |ids: &[u32], keep: bool| app2.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
         let mut created = start;
         created["status"] = "in_progress".into();
@@ -323,7 +325,7 @@ pub async fn responses(State(app): State<Shared>, headers: HeaderMap, Json(body)
         let send = |items: &mut Items| std::mem::take(&mut items.events).into_iter().all(|e| etx.send(e).is_ok());
         send(&mut items);
         while choice.finish.is_none() {
-            let Ok(next) = recv_until(&mut rx, deadline).await else {
+            let Ok(next) = recv_or_gone(&mut rx, deadline, &etx).await else {
                 app2.engine.abort(id);
                 track.finish("timeout");
                 items.event("error", json!({"code": "timeout", "message": "request timed out"}));

@@ -514,6 +514,25 @@ pub(crate) async fn recv_until(rx: &mut amp::UnboundedReceiver<RequestOutput>, d
     }
 }
 
+/// `recv_until` for a stream: also ends, with `Ok(None)`, when the client has gone.
+pub(crate) async fn recv_or_gone(rx: &mut amp::UnboundedReceiver<RequestOutput>, deadline: Option<tokio::time::Instant>, client: &amp::UnboundedSender<Event>) -> Result<Option<RequestOutput>, ()> {
+    tokio::select! {
+        next = recv_until(rx, deadline) => next,
+        _ = client.closed() => Ok(None),
+    }
+}
+
+/// Aborts its requests when dropped: a handler or stream task ending early means the client left.
+pub(crate) struct AbortOnDrop(pub EngineHandle, pub std::ops::Range<u64>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for id in self.1.clone() {
+            self.0.abort(id);
+        }
+    }
+}
+
 /// A chat message (`message` or a stream's `delta`) for some of a reply.
 fn chat_delta(deltas: &[Delta], calls: &mut usize, rid: &str) -> Value {
     let (mut reasoning, mut content, mut tool_calls) = (String::new(), String::new(), Vec::new());
@@ -580,6 +599,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     app.transfer.fetch_prefix(&app.engine, &headers, &prompt, cache_salt.as_deref()).await;
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
     let mut choices = Vec::with_capacity(n);
+    let gone = AbortOnDrop(app.engine.clone(), id0..id0 + n as u64);
     for (i, setup) in setups.into_iter().enumerate() {
         let id = id0 + i as u64;
         let mut params = params.clone();
@@ -657,11 +677,12 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let chunk_obj = if is_chat { "chat.completion.chunk" } else { "text_completion" };
     let app2 = app.clone();
     tokio::spawn(async move {
+        let _gone = gone;
         let decode = |ids: &[u32], keep: bool| app2.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
         let mut numbered = vec![0usize; n];
         let mut first = vec![true; n];
         while choices.iter().any(|c| c.finish.is_none()) {
-            let Ok(next) = recv_until(&mut rx, deadline).await else {
+            let Ok(next) = recv_or_gone(&mut rx, deadline, &etx).await else {
                 abort_all(&app2, &choices);
                 track.finish("timeout");
                 let _ = etx.send(Event::default().data(json!({"error": {"message": timeout_msg, "type": "timeout"}}).to_string()));
