@@ -151,6 +151,8 @@ pub struct Scheduler {
     pub aborted: Vec<RequestOutput>,
     pub spec_proposed: u64,
     pub spec_accepted: u64,
+    /// Recent rows scheduled with drafts and the drafts they fed, halved as they grow.
+    drafted: (u64, u64),
     /// Store entries loaded into the cache from memory and from disk, by loads that succeeded.
     pub store_loads: u64,
     pub disk_loads: u64,
@@ -190,6 +192,7 @@ impl Scheduler {
             aborted: Vec::new(),
             spec_proposed: 0,
             spec_accepted: 0,
+            drafted: (0, 0),
             store_loads: 0,
             disk_loads: 0,
             kv_stats: KvStats::default(),
@@ -510,6 +513,13 @@ impl Scheduler {
         self.blocks_for(reach).saturating_sub(s.blocks[0].len())
     }
 
+    /// Budget a row with up to `k` drafts is charged for them: the mean recent rows fed, rounded
+    /// up, once enough are seen. The executor cuts drafts that overrun its buffers.
+    fn draft_charge(&self, k: usize) -> usize {
+        let (rows, drafts) = self.drafted;
+        if rows < 64 { k } else { (drafts.div_ceil(rows) as usize).min(k) }
+    }
+
     fn blocks_for(&self, positions: usize) -> usize {
         positions.div_ceil(self.kv.block_size)
     }
@@ -580,7 +590,7 @@ impl Scheduler {
             let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
             steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: max_drafts as u32, new_blocks, mask });
             record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts, samples });
-            budget -= n + max_drafts;
+            budget -= (n + self.draft_charge(max_drafts)).min(budget);
             i += 1;
         }
 
@@ -778,6 +788,12 @@ impl Scheduler {
             anyhow::ensure!(!r.tokens.is_empty() && r.tokens.len() <= 1 + sc.max_drafts, "step {step}: seq {} returned {} tokens", sc.id, r.tokens.len());
             let accepted = r.tokens.len() - 1;
             self.spec_proposed += r.num_drafts as u64;
+            if sc.max_drafts > 0 {
+                self.drafted = (self.drafted.0 + 1, self.drafted.1 + r.num_drafts as u64);
+                if self.drafted.0 >= 4096 {
+                    self.drafted = (self.drafted.0 / 2, self.drafted.1 / 2);
+                }
+            }
             self.spec_accepted += accepted as u64;
             // Accepted drafts were computed in place of later decode inputs.
             s.num_scheduled += accepted;

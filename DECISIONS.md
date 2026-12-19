@@ -388,6 +388,16 @@ landing on a different token in each layout: the largest of one sample is a nois
 so it cannot be a tight gate, while the mean is stable and measures precision. A fixed 0.05
 remains the tolerance for references without a bf16 measurement (the f32 CPU executor).
 
+**D70. A drafting row is charged the drafts rows have been feeding, not the most it may feed.**
+The step budget charged every row that may draft its token plus the plan's speculation depth,
+so at depth 6 a 512-token step admitted 73 rows whether or not any of them had a draft to
+offer, and 256 clients of 1K prompts waited 34 s for a first token (2 s without speculation).
+The scheduler now charges the mean drafts per drafting row over recent steps, rounded up, once
+it has seen 64 such rows; since that is an estimate, the executor cuts a step's drafts to what
+its buffers hold (`Rows::max_step_tokens`). On an H200 with gpt-oss-20b at a 512-token budget
+and depth 6: 256 clients 5.5K to 7.8K output tokens/s, first token 34 to 11.8 s (measured on a
+build that also had D68, so part of the throughput is the decode kernel's).
+
 ## Serving as a product
 
 **D41. Chat replies are parsed in the model's own format, and structured output is a grammar

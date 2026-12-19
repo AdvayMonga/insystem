@@ -41,6 +41,8 @@ pub const PLACEHOLDER: u32 = u32::MAX;
 pub struct Rows {
     block_size: usize,
     num_groups: usize,
+    /// Tokens the executor's buffers hold for one step; drafts are cut to fit.
+    pub max_step_tokens: usize,
     rows: HashMap<RequestId, Row>,
 }
 
@@ -83,7 +85,7 @@ pub fn propose(tokens: &[u32], k: usize) -> Vec<u32> {
 
 impl Rows {
     pub fn new(block_size: usize, num_groups: usize) -> Self {
-        Self { block_size, num_groups, rows: HashMap::new() }
+        Self { block_size, num_groups, max_step_tokens: usize::MAX, rows: HashMap::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -116,6 +118,8 @@ impl Rows {
         let g = self.num_groups;
         let mut plan = BatchPlan { step: d.step, slot_mapping: vec![Vec::new(); g], block_tables: vec![Vec::new(); g], ..Default::default() };
         let mut sampled_rows = 0u32;
+        // The scheduler charges a drafting row less than its most drafts; the buffers bound them.
+        let mut spare = self.max_step_tokens.saturating_sub(d.seqs.iter().map(|s| s.num_tokens as usize).sum());
         for s in &d.seqs {
             let row = self.rows.get_mut(&s.id).with_context(|| format!("seq {} is not known to the executor", s.id))?;
             ensure!(row.unsettled.is_none(), "seq {}: step {:?} with drafts has not finished", s.id, row.unsettled);
@@ -127,7 +131,8 @@ impl Rows {
             let n = s.num_tokens as usize;
             ensure!(n > 0 && start + n <= row.tokens.len(), "seq {}: {n} tokens from {start} of {}", s.id, row.tokens.len());
             let reaches_end = start + n == row.tokens.len();
-            row.drafts = if reaches_end && s.max_drafts > 0 && row.sampling.temperature <= 0.0 && row.pending.is_empty() { propose(&row.tokens, s.max_drafts as usize) } else { Vec::new() };
+            row.drafts = if reaches_end && s.max_drafts > 0 && row.sampling.temperature <= 0.0 && row.pending.is_empty() { propose(&row.tokens, (s.max_drafts as usize).min(spare)) } else { Vec::new() };
+            spare -= row.drafts.len();
             let q = n + row.drafts.len();
             ensure!(row.blocks.iter().all(|t| (start + q).div_ceil(bs) <= t.len()), "seq {}: {} positions need more blocks", s.id, start + q);
             let q_start = plan.token_ids.len() as u32;
@@ -264,6 +269,20 @@ mod tests {
         let d = StepDelta { step: 2, seqs: vec![SeqStep { id: 1, num_tokens: 1, max_drafts: 0, new_blocks: vec![vec![]], mask: None }], ..Default::default() };
         let p = rows.apply(&d).unwrap();
         assert_eq!((p.token_ids.clone(), p.positions.clone()), (vec![9], vec![9]));
+    }
+
+    #[test]
+    fn drafts_are_cut_to_the_step_buffers() {
+        let mut rows = Rows::new(4, 1);
+        rows.max_step_tokens = 5;
+        let d = StepDelta {
+            step: 0,
+            new_seqs: vec![NewSeq { id: 1, tokens: vec![5, 6, 7, 5, 6, 7, 5, 6], num_prompt: 8, num_computed: 4, blocks: vec![vec![3, 9, 2]], sampling: greedy() }],
+            seqs: vec![SeqStep { id: 1, num_tokens: 4, max_drafts: 2, new_blocks: vec![vec![]], mask: None }],
+            ..Default::default()
+        };
+        // Two drafts are on offer ("7 5"); four tokens leave room for one.
+        assert_eq!(rows.apply(&d).unwrap().token_ids, vec![6, 7, 5, 6, 7]);
     }
 
     #[test]

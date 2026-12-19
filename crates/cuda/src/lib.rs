@@ -219,7 +219,8 @@ impl CudaExecutor {
         }
         startup::add("kv_cache", kv_start.elapsed());
         let fingerprint = format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", spec.name, store.content_id(), cfg.block_size);
-        let rows = Rows::new(cfg.block_size, groups.len());
+        let mut rows = Rows::new(cfg.block_size, groups.len());
+        rows.max_step_tokens = cfg.max_num_batched_tokens;
         let cuda_graphs = cfg.cuda_graphs;
         let times = (cfg.profile || cfg.base_kernels.is_some()).then(OpTimes::default);
         let probe = Probe::new(&ctx, &stream, spec.layers.len(), max_blocks_per_seq)?;

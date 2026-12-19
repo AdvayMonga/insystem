@@ -193,7 +193,8 @@ impl CpuExecutor {
         let rope = RopeTable::new(spec.rope.rotary_dim.unwrap_or(d), spec.rope.theta, cfg.max_model_len.min(spec.max_position).max(PROBE_LENS[0]), spec.rope.llama3_scaling);
         let program = compile(&spec, shard.size)?;
         let profile = cfg.profile.then(OpTimes::default);
-        let rows = Rows::new(cfg.block_size, groups.len());
+        let mut rows = Rows::new(cfg.block_size, groups.len());
+        rows.max_step_tokens = cfg.max_num_batched_tokens;
         let entry_bytes: usize = spec.layers.iter().map(|l| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim * cfg.block_size).sum();
         let store_blocks = cfg.kv_store_bytes / entry_bytes;
         let disk_blocks = if store_blocks > 0 && cfg.kv_disk_dir.is_some() { cfg.kv_disk_bytes / entry_bytes } else { 0 };
