@@ -152,6 +152,8 @@ impl CudaExecutor {
             slots: (0..num_groups).map(|_| stream.alloc_zeros(t)).collect::<Result<_, _>>()?,
             tables: (0..num_groups).map(|_| stream.alloc_zeros(cfg.max_num_seqs * max_blocks_per_seq)).collect::<Result<_, _>>()?,
             tok_bt: stream.alloc_zeros(t)?,
+            sel: stream.alloc_zeros(t)?,
+            n_short: 0,
             sample_rows: stream.alloc_zeros(max_sampled)?,
             temperature: stream.alloc_zeros(max_sampled)?,
             seeds: stream.alloc_zeros(max_sampled)?,
@@ -163,7 +165,7 @@ impl CudaExecutor {
             tokens_out: stream.alloc_zeros(max_sampled)?,
             logprobs_out: stream.alloc_zeros(max_sampled)?,
         };
-        let i32_len = 5 * t + num_groups * (t + cfg.max_num_seqs * max_blocks_per_seq) + 3 * max_sampled;
+        let i32_len = 6 * t + num_groups * (t + cfg.max_num_seqs * max_blocks_per_seq) + 3 * max_sampled;
         let slots = (0..SLOTS)
             .map(|_| -> anyhow::Result<Slot> {
                 Ok(Slot {

@@ -60,6 +60,20 @@ fn attn_parts(t: usize, nh: usize) -> usize {
     (8192 / (t * nh).max(1)).clamp(1, 16)
 }
 
+// Partitions launched for attention_fused4_bf16: as many as the partial buffers hold. The kernel
+// uses fewer of them on short contexts.
+fn fused_parts(t: usize, nh: usize) -> usize {
+    (8192 / (t * nh).max(1)).clamp(1, 128)
+}
+
+// Partitions launched for attention_decode_tc, one warp each.
+fn decode_parts(t: usize, nh: usize) -> usize {
+    (PARTIALS / (t * nh).max(1)).clamp(1, 128)
+}
+
+// Partitions the partial buffers hold when a step's rows are few.
+const PARTIALS: usize = 32768;
+
 // Buffers for steps of up to `t` tokens with up to `ns` sampled rows.
 pub fn scratch(st: &Arc<CudaStream>, spec: &ModelSpec, w: &Weights, t: usize, ns: usize) -> anyhow::Result<Scratch> {
     let a = &spec.layers[0].attn;
@@ -88,9 +102,9 @@ pub fn scratch(st: &Arc<CudaStream>, spec: &ModelSpec, w: &Weights, t: usize, ns
         gsorted: st.alloc_zeros(t * top_k)?,
         gtiles: st.alloc_zeros(4 + 3 * ((t * top_k).div_ceil(64) + n_experts))?,
         gact: st.alloc_zeros(t * top_k * inter)?,
-        part_m: st.alloc_zeros((t * a.n_heads).max(8192))?,
-        part_l: st.alloc_zeros((t * a.n_heads).max(8192))?,
-        part_o: st.alloc_zeros((t * a.n_heads).max(8192) * a.head_dim)?,
+        part_m: st.alloc_zeros((t * a.n_heads).max(PARTIALS))?,
+        part_l: st.alloc_zeros((t * a.n_heads).max(PARTIALS))?,
+        part_o: st.alloc_zeros((t * a.n_heads).max(PARTIALS) * a.head_dim)?,
         tick: st.alloc_zeros(t * a.n_heads)?,
         inv_freq: st.clone_htod(&inv)?,
         rope_scale,
@@ -184,20 +198,44 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         let parts = attn_parts(t, nh as usize) as u32;
         let use4 = d == 64 && nh % nkv == 0 && (nh / nkv) % 4 == 0;
         let pw = if (nh / nkv) % 4 == 0 { 4 } else { nh / nkv };
-        if t >= 64 && d == 64 && nh % nkv == 0 && (1..=16).contains(&(nh / nkv)) {
+        // The prefill kernel shares each sequence's keys across a tile of its tokens, so it takes
+        // the sequences with 8 tokens or more and the split-K kernel the rest (decode rows).
+        let tc = t >= 64 && ns < t && d == 64 && use4 && (nh / nkv) <= 16;
+        let short = if tc { x.io.n_short.min(t) } else { t };
+        if short < t {
             let k = kernel(&st, pkg.get("attention_prefill_tc")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]).ptr(&x.v_cache[layer]);
             let k = match &lw.sinks {
                 Some(sinks) => k.ptr(sinks),
                 None => k.null(),
             };
-            unsafe { k.ptr_mut(&mut s.attn).int(t as i32).int(nh).int(nkv).int(bs).int(window).float(scale).run(Shape { grid: (tn.div_ceil(16), (nh / pw) as u32, 1), block: 32 * pw as u32, pdl: true }) }?;
+            unsafe { k.ptr_mut(&mut s.attn).int((t - short) as i32).int(nh).int(nkv).int(bs).int(window).float(scale).ptr(&x.io.sel).int(short as i32).run(Shape { grid: ((t - short).div_ceil(16) as u32, (nh / pw) as u32, 1), block: 32 * pw as u32, pdl: true }) }?;
+        }
+        if short == 0 {
+            // every token went to the prefill kernel
+        } else if d == 64 && nh == 8 * nkv && bs % 16 == 0 {
+            let parts = decode_parts(short, nh as usize) as u32;
+            let k = kernel(&st, pkg.get("attention_decode_tc")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]).ptr(&x.v_cache[layer]);
+            let k = k.ptr_mut(&mut s.part_m).ptr_mut(&mut s.part_l).ptr_mut(&mut s.part_o).int(nh).int(nkv).int(bs).int(window).float(scale).int(parts as i32);
+            let k = if tc { k.ptr(&x.io.sel) } else { k.null() };
+            unsafe { k.run(Shape { grid: (short as u32, nkv as u32, parts), block: 32, pdl: true }) }?;
+            let k = kernel(&st, pkg.get("attention_decode_merge")?).ptr(&x.io.positions);
+            let k = match &lw.sinks {
+                Some(sinks) => k.ptr(sinks),
+                None => k.null(),
+            };
+            let k = k.ptr(&s.part_m).ptr(&s.part_l).ptr(&s.part_o).ptr_mut(&mut s.attn).int(nh).int(window).int(parts as i32);
+            let k = if tc { k.ptr(&x.io.sel) } else { k.null() };
+            unsafe { k.run(Shape { grid: (short as u32, nh as u32, 1), block: 64, pdl: true }) }?;
         } else if use4 {
+            let fused = fused_parts(short, nh as usize) as u32;
             let k = kernel(&st, pkg.get("attention_fused4_bf16")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]).ptr(&x.v_cache[layer]);
             let k = match &lw.sinks {
                 Some(sinks) => k.ptr(sinks),
                 None => k.null(),
             };
-            unsafe { k.ptr_mut(&mut s.part_m).ptr_mut(&mut s.part_l).ptr_mut(&mut s.part_o).ptr_mut(&mut s.attn).ptr_mut(&mut s.tick).int(nh).int(nkv).int(bs).int(window).float(scale).int(parts as i32).run(Shape { grid: (tn, (nh / 4) as u32, parts), block: 128, pdl: true }) }?;
+            let k = k.ptr_mut(&mut s.part_m).ptr_mut(&mut s.part_l).ptr_mut(&mut s.part_o).ptr_mut(&mut s.attn).ptr_mut(&mut s.tick).int(nh).int(nkv).int(bs).int(window).float(scale).int(fused as i32);
+            let k = if tc { k.ptr(&x.io.sel) } else { k.null() };
+            unsafe { k.run(Shape { grid: (short as u32, (nh / 4) as u32, fused), block: 128, pdl: true }) }?;
         } else {
         unsafe {
             kernel(&st, pkg.get("attention_part_bf16")?)

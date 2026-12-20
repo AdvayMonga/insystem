@@ -2,13 +2,15 @@
 # AgentX (InferenceX's agentic benchmark, run by AIPerf) against one engine on this GPU machine.
 #   bench/agentx.sh ENGINE "CONCURRENCIES" [DURATION_S]
 #   ENGINE: vllm | sglang     e.g. bench/agentx.sh vllm "8 16 32" 900
-# Starts the engine on gpt-oss-120b, runs one AgentX MVP measurement per concurrency (the
+# MODEL (openai/gpt-oss-120b) picks the model; SERVE, a command that serves it on PORT, replaces
+# the engine's own launch (any ENGINE name then labels the outputs).
+# Starts the engine on MODEL, runs one AgentX MVP measurement per concurrency (the
 # scenario locks the replay rules; 900 s is its shortest allowed duration), writes each to
 # ~/results/agentx/ENGINE-cN, and stops the engine. Set up the machine with tools/gpu-setup.sh.
 set -euo pipefail
 ENGINE=$1 CONCS=$2 DURATION=${3:-900}
-MODEL_DIR=$HOME/models/gpt-oss-120b
-MODEL=openai/gpt-oss-120b
+MODEL=${MODEL:-openai/gpt-oss-120b}
+MODEL_DIR=$HOME/models/${MODEL#*/}
 PORT=8000
 MAX_CTX=131072          # gpt-oss's native context; AIPerf drops traces that cannot fit
 OUT=$HOME/results/agentx
@@ -16,7 +18,8 @@ mkdir -p "$OUT"
 
 # Engines compile some kernels at startup with tools from their own environment (ninja).
 export PATH="$HOME/venvs/$ENGINE/bin:$PATH"
-case $ENGINE in
+case ${SERVE:+serve}$ENGINE in
+  serve*) $SERVE > "$OUT/$ENGINE.server.log" 2>&1 & ;;
   vllm) "$HOME/venvs/vllm/bin/vllm" serve "$MODEL_DIR" --served-model-name "$MODEL" --port $PORT > "$OUT/$ENGINE.server.log" 2>&1 & ;;
   sglang) "$HOME/venvs/sglang/bin/python" -m sglang.launch_server --model-path "$MODEL_DIR" --served-model-name "$MODEL" --port $PORT > "$OUT/$ENGINE.server.log" 2>&1 & ;;
   *) echo "engine is vllm or sglang"; exit 1 ;;

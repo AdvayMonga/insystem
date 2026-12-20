@@ -6,6 +6,13 @@ __device__ __forceinline__ size_t kv_offset(int block, int g, int slot, int n_kv
     return (((size_t)block * n_kv + g) * bs + slot) * d;
 }
 
+// Offset of key position k of kv head g; `sh` is log2(bs), or -1 if bs is not a power of two
+// (a division per key is a sixth of the prefill kernel's time).
+__device__ __forceinline__ int bs_shift(int bs) { return (bs & (bs - 1)) == 0 ? 31 - __clz(bs) : -1; }
+__device__ __forceinline__ size_t key_offset(const int* table, int k, int g, int n_kv, int bs, int sh, int d) {
+    return sh >= 0 ? kv_offset(table[k >> sh], g, k & (bs - 1), n_kv, bs, d) : kv_offset(table[k / bs], g, k % bs, n_kv, bs, d);
+}
+
 // Writes each token's k and v (from qkv, f32) into its slot. Grid: tokens; block: n_kv * d or fewer.
 extern "C" __global__ void kv_write_bf16(const float* qkv, const int* slots, __nv_bfloat16* kc, __nv_bfloat16* vc, int n_heads, int n_kv, int d, int bs) {
     pdl_wait();
@@ -116,20 +123,23 @@ extern "C" __global__ void attention_part_bf16(const float* qkv, const int* posi
 // Split-K attention for d == 64 sharing K/V across 4 query heads of one kv group, with a fused
 // ticket-based reduce: the last block of each (token, head group) merges the partitions.
 // Grid: (tokens, n_heads / 4, parts); block: 128 (8 groups of 16 threads, one key per group).
+// A token uses min(parts, max(16, keys / 64)) of its partitions, so the split grows with the
+// context; blocks of the others only take a ticket. Grid x is token sel[x] (x itself if null).
 extern "C" __global__ void attention_fused4_bf16(const float* qkv, const int* positions, const int* tok_bt, const int* tables, const __nv_bfloat16* kc, const __nv_bfloat16* vc,
                                                  const __nv_bfloat16* sinks, float* pm, float* pl, float* po, __nv_bfloat16* out, unsigned* tick,
-                                                 int n_heads, int n_kv, int bs, int window, float scale, int parts) {
+                                                 int n_heads, int n_kv, int bs, int window, float scale, int parts, const int* sel) {
     __shared__ float sm[8][4], sl[8][4];
     __shared__ float so[8][4][64];
     __shared__ int is_last;
     pdl_wait();
     const int d = 64;
-    int t = blockIdx.x, hb = blockIdx.y, part = blockIdx.z, h0 = hb * 4, g = h0 / (n_heads / n_kv);
+    int ti = blockIdx.x, t = sel ? sel[ti] : ti, hb = blockIdx.y, part = blockIdx.z, h0 = hb * 4, g = h0 / (n_heads / n_kv);
     int lane = threadIdx.x & 31, sub = lane & 15, grp = threadIdx.x >> 4;
     unsigned mask = 0xffffu << (lane & 16);
     int p = positions[t], lo = window > 0 ? max(0, p - window + 1) : 0;
-    int n = p - lo + 1, chunk = (n + parts - 1) / parts;
+    int n = p - lo + 1, used = min(parts, max(16, (n + 63) / 64)), chunk = (n + used - 1) / used;
     int k0 = lo + part * chunk, k1 = min(p + 1, k0 + chunk);
+    if (part < used) {
     const float* qrow = qkv + (size_t)t * (n_heads + 2 * n_kv) * d + h0 * d;
     float q[4][4], o[4][4], m[4], l[4];
 #pragma unroll
@@ -196,17 +206,18 @@ extern "C" __global__ void attention_fused4_bf16(const float* qkv, const int* po
             L += sl[i][hh] * sc;
             acc += so[i][hh][j] * sc;
         }
-        size_t idx = ((size_t)t * n_heads + h0 + hh) * parts + part;
+        size_t idx = ((size_t)ti * n_heads + h0 + hh) * parts + part;
         if (j == 0) {
             pm[idx] = M;
             pl[idx] = L;
         }
         po[idx * d + j] = acc;
     }
+    }
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        unsigned tk = atomicAdd(&tick[t * gridDim.y + hb], 1u);
+        unsigned tk = atomicAdd(&tick[ti * gridDim.y + hb], 1u);
         is_last = (tk == (unsigned)(parts - 1));
     }
     __syncthreads();
@@ -215,12 +226,12 @@ extern "C" __global__ void attention_fused4_bf16(const float* qkv, const int* po
     for (int e = threadIdx.x; e < 256; e += 128) {
         int hh = e >> 6, j = e & 63;
         int head = h0 + hh;
-        size_t base = ((size_t)t * n_heads + head) * parts;
+        size_t base = ((size_t)ti * n_heads + head) * parts;
         float sink = sinks ? bf(sinks[head]) : -INFINITY;
         float M = sink;
-        for (int i = 0; i < parts; i++) M = fmaxf(M, __ldcg(pm + base + i));
+        for (int i = 0; i < used; i++) M = fmaxf(M, __ldcg(pm + base + i));
         float L = sinks ? __expf(sink - M) : 0.f, acc = 0.f;
-        for (int i = 0; i < parts; i++) {
+        for (int i = 0; i < used; i++) {
             float mi = __ldcg(pm + base + i);
             float sc = mi == -INFINITY ? 0.f : __expf(mi - M);
             L += __ldcg(pl + base + i) * sc;
@@ -228,7 +239,7 @@ extern "C" __global__ void attention_fused4_bf16(const float* qkv, const int* po
         }
         out[((size_t)t * n_heads + head) * d + j] = __float2bfloat16(acc / L);
     }
-    if (threadIdx.x == 0) tick[t * gridDim.y + hb] = 0u;
+    if (threadIdx.x == 0) tick[ti * gridDim.y + hb] = 0u;
 }
 
 // Combines the partitions. Grid: (tokens, n_heads); block: 128 (>= d).
@@ -311,9 +322,16 @@ extern "C" __global__ void attention_bf16(const float* qkv, const int* positions
 // over the block's 16 consecutive tokens. Keys stream through shared memory in chunks of 64, one
 // chunk range per distinct sequence among the tile's tokens; rows of other sequences are masked.
 // S = Q K^T and O += P V on mma.m16n8k16 (bf16 in, f32 accumulate), online softmax in base 2.
+// The tiles cover tokens sel[first..first + n_tokens] (0..n_tokens if sel is null).
 #define PA_KC 64
 #define PA_LD 72  // padded bf16 row stride of the K / V tiles
 
+// 2^x in one instruction (2 ulp); 0 at -inf.
+__device__ __forceinline__ float ex2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 __device__ __forceinline__ uint32_t pack_bf2(float a, float b) {
     __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
     return *reinterpret_cast<uint32_t*>(&v);
@@ -325,7 +343,7 @@ __device__ __forceinline__ void mma_bf16(float* c, uint32_t a0, uint32_t a1, uin
 }
 
 extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* positions, const int* tok_bt, const int* tables, const __nv_bfloat16* kc, const __nv_bfloat16* vc,
-                                                const __nv_bfloat16* sinks, __nv_bfloat16* out, int n_tokens, int n_heads, int n_kv, int bs, int window, float scale) {
+                                                const __nv_bfloat16* sinks, __nv_bfloat16* out, int n_tokens, int n_heads, int n_kv, int bs, int window, float scale, const int* sel, int first) {
     const int d = 64;
     __shared__ __align__(16) __nv_bfloat16 ks2[2][PA_KC * PA_LD];
     __shared__ __align__(16) __nv_bfloat16 vs2[2][PA_KC * PA_LD];
@@ -334,11 +352,12 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
     __shared__ int cur_tb, cur_lo, cur_hi, cur_maxlo, cur_minp, cur_all;
     pdl_wait();
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tid = lane & 3;
-    int nthreads = blockDim.x;
+    int nthreads = blockDim.x, sh = bs_shift(bs);
     int t0 = blockIdx.x * 16, h = blockIdx.y * (blockDim.x >> 5) + warp, g = (blockIdx.y * (blockDim.x >> 5)) / (n_heads / n_kv);
     if (threadIdx.x < 16) {
-        int t = t0 + threadIdx.x;
-        if (t < n_tokens) {
+        int i = t0 + threadIdx.x;
+        if (i < n_tokens) {
+            int t = sel ? sel[first + i] : i;
             int p = positions[t];
             r_tb[threadIdx.x] = tok_bt[t];
             r_p[threadIdx.x] = p;
@@ -355,11 +374,11 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
     const float qs = scale * 1.4426950408889634f;
     uint32_t qa[4][4], ql[4][4];
     {
-        int ta = t0 + gid, tb2 = t0 + gid + 8;
+        bool va = t0 + gid < n_tokens, vb = t0 + gid + 8 < n_tokens;
+        int ta = !va ? 0 : sel ? sel[first + t0 + gid] : t0 + gid, tb2 = !vb ? 0 : sel ? sel[first + t0 + gid + 8] : t0 + gid + 8;
         size_t stride = (size_t)(n_heads + 2 * n_kv) * d;
         const float* qa_row = qkv + (size_t)ta * stride + h * d;
         const float* qb_row = qkv + (size_t)tb2 * stride + h * d;
-        bool va = ta < n_tokens, vb = tb2 < n_tokens;
 #pragma unroll
         for (int kk = 0; kk < 4; kk++) {
             int c = kk * 16 + 2 * tid;
@@ -419,7 +438,7 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
             for (int c = threadIdx.x; c < PA_KC * 8; c += nthreads) {
                 int kr = c >> 3, piece = c & 7, k = kb + kr;
                 bool ok = k <= khi;
-                size_t off = ok ? kv_offset(table[k / bs], g, k % bs, n_kv, bs, d) + piece * 8 : 0;
+                size_t off = ok ? key_offset(table, k, g, n_kv, bs, sh, d) + piece * 8 : 0;
                 uint32_t dk = (uint32_t)__cvta_generic_to_shared(kd + kr * PA_LD + piece * 8);
                 uint32_t dv = (uint32_t)__cvta_generic_to_shared(vd + kr * PA_LD + piece * 8);
                 int sz = ok ? 16 : 0;
@@ -477,16 +496,16 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
             }
             float n0 = fmaxf(m0, mx0), n1 = fmaxf(m1, mx1);
             float u0 = n0 == -INFINITY ? 0.f : n0, u1 = n1 == -INFINITY ? 0.f : n1;
-            float c0 = exp2f(m0 - u0), c1 = exp2f(m1 - u1);
+            float c0 = ex2(m0 - u0), c1 = ex2(m1 - u1);
             m0 = n0;
             m1 = n1;
             float ps0 = 0.f, ps1 = 0.f;
 #pragma unroll
             for (int j = 0; j < 8; j++) {
-                s[j][0] = exp2f(s[j][0] - u0);
-                s[j][1] = exp2f(s[j][1] - u0);
-                s[j][2] = exp2f(s[j][2] - u1);
-                s[j][3] = exp2f(s[j][3] - u1);
+                s[j][0] = ex2(s[j][0] - u0);
+                s[j][1] = ex2(s[j][1] - u0);
+                s[j][2] = ex2(s[j][2] - u1);
+                s[j][3] = ex2(s[j][3] - u1);
                 ps0 += s[j][0] + s[j][1];
                 ps1 += s[j][2] + s[j][3];
                 o[j][0] *= c0;
@@ -525,16 +544,161 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
     }
     float sk = sinks ? bf(sinks[h]) * 1.4426950408889634f : -INFINITY;
     float M0 = fmaxf(m0, sk), M1 = fmaxf(m1, sk);
-    float f0 = m0 == -INFINITY ? 0.f : exp2f(m0 - M0), f1 = m1 == -INFINITY ? 0.f : exp2f(m1 - M1);
-    float L0 = l0 * f0 + (sinks ? exp2f(sk - M0) : 0.f), L1 = l1 * f1 + (sinks ? exp2f(sk - M1) : 0.f);
+    float f0 = m0 == -INFINITY ? 0.f : ex2(m0 - M0), f1 = m1 == -INFINITY ? 0.f : ex2(m1 - M1);
+    float L0 = l0 * f0 + (sinks ? ex2(sk - M0) : 0.f), L1 = l1 * f1 + (sinks ? ex2(sk - M1) : 0.f);
     float i0 = L0 > 0.f ? f0 / L0 : 0.f, i1 = L1 > 0.f ? f1 / L1 : 0.f;
-    int ta = t0 + gid, tb2 = t0 + gid + 8;
+    bool va = t0 + gid < n_tokens, vb = t0 + gid + 8 < n_tokens;
+    int ta = !va ? 0 : sel ? sel[first + t0 + gid] : t0 + gid, tb2 = !vb ? 0 : sel ? sel[first + t0 + gid + 8] : t0 + gid + 8;
 #pragma unroll
     for (int j = 0; j < 8; j++) {
         int c = j * 8 + 2 * tid;
-        if (ta < n_tokens) *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)ta * n_heads + h) * d + c) = __floats2bfloat162_rn(o[j][0] * i0, o[j][1] * i0);
-        if (tb2 < n_tokens) *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)tb2 * n_heads + h) * d + c) = __floats2bfloat162_rn(o[j][2] * i1, o[j][3] * i1);
+        if (va) *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)ta * n_heads + h) * d + c) = __floats2bfloat162_rn(o[j][0] * i0, o[j][1] * i0);
+        if (vb) *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)tb2 * n_heads + h) * d + c) = __floats2bfloat162_rn(o[j][2] * i1, o[j][3] * i1);
     }
+}
+
+// The partitions a decode row at position p uses, at least 80 keys each from `first` (the row's
+// lowest key, rounded down to 16), and the keys in each.
+__device__ __forceinline__ int decode_split(int p, int window, int parts, int* first, int* chunk) {
+    *first = (window > 0 ? max(0, p - window + 1) : 0) & ~15;
+    int n = p + 1 - *first, used = min(parts, (n + 79) / 80);
+    *chunk = ((n + used - 1) / used + 15) & ~15;
+    return used;
+}
+
+// Tensor-core split-K attention for decode rows: d == 64, 8 query heads per kv head, bs % 16 == 0.
+// Grid: (tokens, n_kv, parts); block: 32. The warp's 16 mma rows are the kv group's 8 heads (Q in
+// bf16) and Q's rounding remainders; keys go 16 at a time, read straight from the cache. Each
+// block writes its partition's max logit (base 2), denominator and unnormalized output for
+// attention_decode_merge. Grid x is token sel[x] (x itself if null).
+extern "C" __global__ void attention_decode_tc(const float* qkv, const int* positions, const int* tok_bt, const int* tables, const __nv_bfloat16* kc, const __nv_bfloat16* vc,
+                                               float* pm, float* pl, float* po,
+                                               int n_heads, int n_kv, int bs, int window, float scale, int parts, const int* sel) {
+    const int d = 64;
+    const float log2e = 1.4426950408889634f;
+    pdl_wait();
+    int ti = blockIdx.x, t = sel ? sel[ti] : ti, g = blockIdx.y, part = blockIdx.z;
+    int lane = threadIdx.x, gid = lane >> 2, tid = lane & 3, head = g * 8 + gid;
+    int p = positions[t], lo = window > 0 ? max(0, p - window + 1) : 0, first, chunk;
+    if (part >= decode_split(p, window, parts, &first, &chunk)) return;
+    {
+        const float qs = scale * log2e;
+        const float* qrow = qkv + (size_t)t * (n_heads + 2 * n_kv) * d + head * d + 2 * tid;
+        uint32_t qa[4][4];
+#pragma unroll
+        for (int kk = 0; kk < 4; kk++) {
+#pragma unroll
+            for (int half = 0; half < 2; half++) {
+                float2 x = *reinterpret_cast<const float2*>(qrow + kk * 16 + half * 8);
+                float a = x.x * qs, b = x.y * qs;
+                __nv_bfloat162 hi = __floats2bfloat162_rn(a, b);
+                float2 hf = __bfloat1622float2(hi);
+                qa[kk][2 * half] = *reinterpret_cast<uint32_t*>(&hi);
+                qa[kk][2 * half + 1] = pack_bf2(a - hf.x, b - hf.y);
+            }
+        }
+        float o[8][4];
+#pragma unroll
+        for (int j = 0; j < 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.f;
+        float m = -INFINITY, l = 0.f;
+        const int* table = tables + tok_bt[t];
+        int k0 = first + part * chunk, k1 = min(p + 1, k0 + chunk), sh = bs_shift(bs);
+        for (int kb = k0; kb < k1; kb += 16) {
+            size_t base = key_offset(table, kb, g, n_kv, bs, sh, d);
+            // S = Q K^T: 8 heads x 16 keys
+            float s[2][4];
+#pragma unroll
+            for (int jg = 0; jg < 2; jg++) {
+                s[jg][0] = s[jg][1] = s[jg][2] = s[jg][3] = 0.f;
+                const __nv_bfloat16* kr = kc + base + (jg * 8 + gid) * d + 2 * tid;
+#pragma unroll
+                for (int kk = 0; kk < 4; kk++) {
+                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(kr + kk * 16);
+                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(kr + kk * 16 + 8);
+                    mma_bf16(s[jg], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b0, b1);
+                }
+            }
+            float pr[2][2], mx = -INFINITY;
+#pragma unroll
+            for (int jg = 0; jg < 2; jg++) {
+#pragma unroll
+                for (int c = 0; c < 2; c++) {
+                    int k = kb + jg * 8 + 2 * tid + c;
+                    pr[jg][c] = k >= lo && k <= p ? s[jg][c] + s[jg][2 + c] : -INFINITY;
+                    mx = fmaxf(mx, pr[jg][c]);
+                }
+            }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+            float nm = fmaxf(m, mx), u = nm == -INFINITY ? 0.f : nm, cf = ex2(m - u);
+            m = nm;
+            float ps = 0.f;
+#pragma unroll
+            for (int jg = 0; jg < 2; jg++) {
+#pragma unroll
+                for (int c = 0; c < 2; c++) {
+                    pr[jg][c] = ex2(pr[jg][c] - u);
+                    ps += pr[jg][c];
+                }
+            }
+            l = l * cf + ps;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                o[j][0] *= cf;
+                o[j][1] *= cf;
+                o[j][2] *= cf;
+                o[j][3] *= cf;
+            }
+            // O += P V; P's rounding remainders are the other 8 rows
+            uint32_t pa[4];
+#pragma unroll
+            for (int jg = 0; jg < 2; jg++) {
+                __nv_bfloat162 hi = __floats2bfloat162_rn(pr[jg][0], pr[jg][1]);
+                float2 hf = __bfloat1622float2(hi);
+                pa[2 * jg] = *reinterpret_cast<uint32_t*>(&hi);
+                pa[2 * jg + 1] = pack_bf2(pr[jg][0] - hf.x, pr[jg][1] - hf.y);
+            }
+            const uint16_t* vr = reinterpret_cast<const uint16_t*>(vc + base + 2 * tid * d + gid);
+            int kv = kb + 2 * tid;
+            bool v0 = kv <= p, v1 = kv + 1 <= p, v2 = kv + 8 <= p, v3 = kv + 9 <= p;
+#pragma unroll
+            for (int jn = 0; jn < 8; jn++) {
+                uint32_t e0 = v0 ? vr[jn * 8] : 0, e1 = v1 ? vr[d + jn * 8] : 0;
+                uint32_t e2 = v2 ? vr[8 * d + jn * 8] : 0, e3 = v3 ? vr[9 * d + jn * 8] : 0;
+                mma_bf16(o[jn], pa[0], pa[1], pa[2], pa[3], e0 | (e1 << 16), e2 | (e3 << 16));
+            }
+        }
+        l += __shfl_xor_sync(0xffffffff, l, 1);
+        l += __shfl_xor_sync(0xffffffff, l, 2);
+        size_t idx = ((size_t)ti * n_heads + head) * parts + part;
+        if (tid == 0) {
+            pm[idx] = m;
+            pl[idx] = l;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) *reinterpret_cast<float2*>(po + idx * d + j * 8 + 2 * tid) = make_float2(o[j][0] + o[j][2], o[j][1] + o[j][3]);
+    }
+}
+
+// Merges the partitions of attention_decode_tc into out. Grid: (tokens, n_heads); block: 64.
+extern "C" __global__ void attention_decode_merge(const int* positions, const __nv_bfloat16* sinks, const float* pm, const float* pl, const float* po, __nv_bfloat16* out,
+                                                  int n_heads, int window, int parts, const int* sel) {
+    const int d = 64;
+    pdl_wait();
+    int ti = blockIdx.x, t = sel ? sel[ti] : ti, hd = blockIdx.y, j = threadIdx.x, first, chunk;
+    int used = decode_split(positions[t], window, parts, &first, &chunk);
+    size_t base = ((size_t)ti * n_heads + hd) * parts;
+    float sink = sinks ? bf(sinks[hd]) * 1.4426950408889634f : -INFINITY;
+    float M = sink;
+    for (int i = 0; i < used; i++) M = fmaxf(M, pm[base + i]);
+    float L = sinks ? ex2(sink - M) : 0.f, acc = 0.f;
+    for (int i = 0; i < used; i++) {
+        float mi = pm[base + i];
+        float sc = mi == -INFINITY ? 0.f : ex2(mi - M);
+        L += pl[base + i] * sc;
+        acc += po[(base + i) * d + j] * sc;
+    }
+    out[((size_t)t * n_heads + hd) * d + j] = __float2bfloat16(acc / L);
 }
 
 // q . k * scale for key position k of the table, over d dims of `q` (already scaled).

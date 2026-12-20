@@ -1,0 +1,1 @@
+first_correct_token_s 78.396841231

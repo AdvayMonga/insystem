@@ -40,11 +40,12 @@ def pct(xs, p):
 
 async def one_request(session, url, model, prompt, max_tokens):
     body = {"model": model, "prompt": prompt, "max_tokens": max_tokens, "temperature": 0.0, "stream": True,
-            "ignore_eos": True, "stream_options": {"include_usage": True}, "cache_prompt": True}
+            "ignore_eos": True, "stream_options": {"include_usage": True}, "cache_prompt": True, "return_token_ids": True}
     t0 = time.perf_counter()
     times = []
     out_ids = []
     cached = None
+    n_usage = None
     n_chunks = 0
     async with session.post(url + "/v1/completions", json=body) as resp:
         if resp.status != 200:
@@ -63,6 +64,7 @@ async def one_request(session, url, model, prompt, max_tokens):
                     j = json.loads(data)
                     u = j.get("usage")
                     if u:
+                        n_usage = u.get("completion_tokens", n_usage)
                         d = u.get("prompt_tokens_details") or {}
                         cached = d.get("cached_tokens", cached)
                     for c in j.get("choices", []):
@@ -75,7 +77,8 @@ async def one_request(session, url, model, prompt, max_tokens):
                             times.append(time.perf_counter())
                         n_chunks += 1
     t1 = time.perf_counter()
-    n_out = len(out_ids) if out_ids else len(times)
+    # The server's count: a chunk may carry several tokens (vLLM's --stream-interval).
+    n_out = n_usage or (len(out_ids) if out_ids else len(times))
     ttft = times[0] - t0 if times else t1 - t0
     itl = [b - a for a, b in zip(times, times[1:])]
     return {"ttft": ttft, "e2e": t1 - t0, "itl": itl, "n_out": n_out, "out_ids": out_ids, "n_in": len(prompt), "cached": cached}
@@ -93,7 +96,7 @@ def summarize(label, workload, conc, results, wall, extra):
         "wall_s": wall, "input_tokens": n_in, "output_tokens": n_out,
         "total_tok_s": (n_in + n_out) / wall, "output_tok_s": n_out / wall,
         "interactivity_tok_s_user": 1 / mean_itl if mean_itl else None,
-        "interactivity_p90": 1 / pct(itl, 90) if itl else None,
+        "interactivity_p90": 1 / pct(itl, 90) if itl and pct(itl, 90) else None,
         "ttft_p50": pct([r["ttft"] for r in results], 50), "ttft_p90": pct([r["ttft"] for r in results], 90),
         "tpot_p50": pct(tpot, 50), "e2e_p50": pct([r["e2e"] for r in results], 50),
         "cached_prompt_tokens": sum(cached) if cached else None,
@@ -101,12 +104,17 @@ def summarize(label, workload, conc, results, wall, extra):
     }
 
 
+def unlimited():
+    """A connector without aiohttp's default cap of 100 open connections."""
+    return aiohttp.TCPConnector(limit=0)
+
+
 async def run_fixed(a, conc, rng):
     lo = lambda n: max(1, round(n * a.range_ratio))
     n = a.prompts_per_conc * conc
     reqs = [([rng.randrange(a.vocab) for _ in range(rng.randint(lo(a.isl), a.isl))], rng.randint(lo(a.osl), a.osl)) for _ in range(n)]
     sem = asyncio.Semaphore(conc)
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as s:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None), connector=unlimited()) as s:
         async def go(p, o):
             async with sem:
                 return await one_request(s, a.base_url, a.model, p, o)
@@ -120,7 +128,7 @@ async def run_fixed(a, conc, rng):
 
 async def run_agentic(a, conc, rng):
     results = []
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as s:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None), connector=unlimited()) as s:
         async def session_task(sid):
             hist = [rng.randrange(a.vocab) for _ in range(a.prefix)]
             for turn in range(a.turns):

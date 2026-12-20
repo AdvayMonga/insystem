@@ -1,0 +1,568 @@
+# HELP insystem_prompt_tokens_total Prompt tokens of finished requests.
+# TYPE insystem_prompt_tokens_total counter
+insystem_prompt_tokens_total 13151025
+# HELP insystem_prompt_tokens_cached_total Prompt tokens of finished requests found in the prefix cache.
+# TYPE insystem_prompt_tokens_cached_total counter
+insystem_prompt_tokens_cached_total 2546240
+# HELP insystem_generation_tokens_total Tokens generated for finished requests.
+# TYPE insystem_generation_tokens_total counter
+insystem_generation_tokens_total 7310897
+# HELP insystem_steps_total Engine steps run.
+# TYPE insystem_steps_total counter
+insystem_steps_total 94549
+# HELP insystem_preemptions_total Sequences preempted for KV room.
+# TYPE insystem_preemptions_total counter
+insystem_preemptions_total 0
+# HELP insystem_spec_draft_tokens_total Draft tokens proposed.
+# TYPE insystem_spec_draft_tokens_total counter
+insystem_spec_draft_tokens_total 7169045
+# HELP insystem_spec_accepted_tokens_total Draft tokens accepted.
+# TYPE insystem_spec_accepted_tokens_total counter
+insystem_spec_accepted_tokens_total 4315482
+# HELP insystem_scheduled_tokens_total Input tokens computed by engine steps.
+# TYPE insystem_scheduled_tokens_total counter
+insystem_scheduled_tokens_total 13620854
+# HELP insystem_prefill_tokens_total Input tokens computed in prompt chunks of more than one token.
+# TYPE insystem_prefill_tokens_total counter
+insystem_prefill_tokens_total 10604616
+# HELP insystem_sampled_tokens_total Tokens sampled by engine steps.
+# TYPE insystem_sampled_tokens_total counter
+insystem_sampled_tokens_total 7310897
+# HELP insystem_exec_seconds_total Time the engine waited on the executor.
+# TYPE insystem_exec_seconds_total counter
+insystem_exec_seconds_total 57.205511206
+# HELP insystem_sched_seconds_total Time the engine spent scheduling.
+# TYPE insystem_sched_seconds_total counter
+insystem_sched_seconds_total 1538.101844326
+# HELP insystem_kv_recomputed_tokens_total Prompt tokens computed again whose blocks this engine had computed and given up.
+# TYPE insystem_kv_recomputed_tokens_total counter
+insystem_kv_recomputed_tokens_total 0
+# HELP insystem_kv_store_loaded_blocks_total Block store entries loaded into the KV cache, by tier.
+# TYPE insystem_kv_store_loaded_blocks_total counter
+insystem_kv_store_loaded_blocks_total{medium="store"} 0
+insystem_kv_store_loaded_blocks_total{medium="disk"} 0
+# HELP insystem_kv_lookup_blocks_total Prompt blocks of admitted requests, by where they were found.
+# TYPE insystem_kv_lookup_blocks_total counter
+insystem_kv_lookup_blocks_total{tier="device"} 159140
+insystem_kv_lookup_blocks_total{tier="store"} 0
+insystem_kv_lookup_blocks_total{tier="disk"} 0
+insystem_kv_lookup_blocks_total{tier="miss"} 657241
+# HELP insystem_kv_evicted_blocks_total Cached blocks the KV cache gave up, by group.
+# TYPE insystem_kv_evicted_blocks_total counter
+insystem_kv_evicted_blocks_total{group="0"} 962070
+insystem_kv_evicted_blocks_total{group="1"} 962070
+# HELP insystem_kv_store_evicted_blocks_total Block store entries dropped for room, by tier.
+# TYPE insystem_kv_store_evicted_blocks_total counter
+insystem_kv_store_evicted_blocks_total{medium="store"} 0
+insystem_kv_store_evicted_blocks_total{medium="disk"} 0
+# HELP insystem_kv_reuse_distance_evictions Blocks the KV cache gave up between giving a block up and a request asking for it again.
+# TYPE insystem_kv_reuse_distance_evictions histogram
+insystem_kv_reuse_distance_evictions_bucket{le="1"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="2"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="4"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="8"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="16"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="32"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="64"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="128"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="256"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="512"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="1024"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="2048"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="4096"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="8192"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="16384"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="32768"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="65536"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="131072"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="262144"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="524288"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="1048576"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="2097152"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="4194304"} 0
+insystem_kv_reuse_distance_evictions_bucket{le="+Inf"} 0
+insystem_kv_reuse_distance_evictions_sum 0
+insystem_kv_reuse_distance_evictions_count 0
+# HELP insystem_admission_stalls_total Scheduling passes that left requests waiting, by what stopped admission.
+# TYPE insystem_admission_stalls_total counter
+insystem_admission_stalls_total{reason="kv"} 0
+insystem_admission_stalls_total{reason="budget"} 68772
+insystem_admission_stalls_total{reason="seqs"} 0
+insystem_admission_stalls_total{reason="preempted"} 0
+# HELP insystem_queue_wait_seconds From request arrival to its admission.
+# TYPE insystem_queue_wait_seconds histogram
+insystem_queue_wait_seconds_bucket{le="0.001"} 458
+insystem_queue_wait_seconds_bucket{le="0.0025"} 459
+insystem_queue_wait_seconds_bucket{le="0.005"} 463
+insystem_queue_wait_seconds_bucket{le="0.01"} 463
+insystem_queue_wait_seconds_bucket{le="0.025"} 480
+insystem_queue_wait_seconds_bucket{le="0.05"} 516
+insystem_queue_wait_seconds_bucket{le="0.075"} 548
+insystem_queue_wait_seconds_bucket{le="0.1"} 565
+insystem_queue_wait_seconds_bucket{le="0.15"} 598
+insystem_queue_wait_seconds_bucket{le="0.2"} 631
+insystem_queue_wait_seconds_bucket{le="0.3"} 671
+insystem_queue_wait_seconds_bucket{le="0.5"} 730
+insystem_queue_wait_seconds_bucket{le="0.75"} 808
+insystem_queue_wait_seconds_bucket{le="1"} 876
+insystem_queue_wait_seconds_bucket{le="2.5"} 1663
+insystem_queue_wait_seconds_bucket{le="5"} 2034
+insystem_queue_wait_seconds_bucket{le="10"} 9650
+insystem_queue_wait_seconds_bucket{le="20"} 10331
+insystem_queue_wait_seconds_bucket{le="40"} 10331
+insystem_queue_wait_seconds_bucket{le="80"} 10331
+insystem_queue_wait_seconds_bucket{le="+Inf"} 10331
+insystem_queue_wait_seconds_sum 72067.661478925
+insystem_queue_wait_seconds_count 10331
+# HELP insystem_step_tokens Tokens computed per engine step, by phase (decode: one token per sequence; mixed: any prompt tokens).
+# TYPE insystem_step_tokens histogram
+insystem_step_tokens_bucket{phase="decode",le="1"} 13016
+insystem_step_tokens_bucket{phase="decode",le="2"} 13621
+insystem_step_tokens_bucket{phase="decode",le="4"} 17836
+insystem_step_tokens_bucket{phase="decode",le="8"} 18988
+insystem_step_tokens_bucket{phase="decode",le="16"} 22528
+insystem_step_tokens_bucket{phase="decode",le="32"} 23431
+insystem_step_tokens_bucket{phase="decode",le="64"} 24709
+insystem_step_tokens_bucket{phase="decode",le="128"} 24709
+insystem_step_tokens_bucket{phase="decode",le="256"} 24709
+insystem_step_tokens_bucket{phase="decode",le="512"} 24709
+insystem_step_tokens_bucket{phase="decode",le="1024"} 24709
+insystem_step_tokens_bucket{phase="decode",le="2048"} 24709
+insystem_step_tokens_bucket{phase="decode",le="4096"} 24709
+insystem_step_tokens_bucket{phase="decode",le="8192"} 24709
+insystem_step_tokens_bucket{phase="decode",le="16384"} 24709
+insystem_step_tokens_bucket{phase="decode",le="32768"} 24709
+insystem_step_tokens_bucket{phase="decode",le="+Inf"} 24709
+insystem_step_tokens_sum{phase="decode"} 177275
+insystem_step_tokens_count{phase="decode"} 24709
+insystem_step_tokens_bucket{phase="mixed",le="1"} 0
+insystem_step_tokens_bucket{phase="mixed",le="2"} 0
+insystem_step_tokens_bucket{phase="mixed",le="4"} 1
+insystem_step_tokens_bucket{phase="mixed",le="8"} 2
+insystem_step_tokens_bucket{phase="mixed",le="16"} 13
+insystem_step_tokens_bucket{phase="mixed",le="32"} 19
+insystem_step_tokens_bucket{phase="mixed",le="64"} 56
+insystem_step_tokens_bucket{phase="mixed",le="128"} 9721
+insystem_step_tokens_bucket{phase="mixed",le="256"} 61738
+insystem_step_tokens_bucket{phase="mixed",le="512"} 69840
+insystem_step_tokens_bucket{phase="mixed",le="1024"} 69840
+insystem_step_tokens_bucket{phase="mixed",le="2048"} 69840
+insystem_step_tokens_bucket{phase="mixed",le="4096"} 69840
+insystem_step_tokens_bucket{phase="mixed",le="8192"} 69840
+insystem_step_tokens_bucket{phase="mixed",le="16384"} 69840
+insystem_step_tokens_bucket{phase="mixed",le="32768"} 69840
+insystem_step_tokens_bucket{phase="mixed",le="+Inf"} 69840
+insystem_step_tokens_sum{phase="mixed"} 13443579
+insystem_step_tokens_count{phase="mixed"} 69840
+# HELP insystem_attention_probes_total Attention probes: one query token in one layer, its mass averaged over heads.
+# TYPE insystem_attention_probes_total counter
+insystem_attention_probes_total{kind="full"} 17736
+insystem_attention_probes_total{kind="window"} 17736
+# HELP insystem_attention_mass_within_distance_total Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).
+# TYPE insystem_attention_mass_within_distance_total counter
+insystem_attention_mass_within_distance_total{kind="full",le="0"} 2855.609537663404
+insystem_attention_mass_within_distance_total{kind="full",le="16"} 4556.837790635167
+insystem_attention_mass_within_distance_total{kind="full",le="64"} 6614.20149313303
+insystem_attention_mass_within_distance_total{kind="full",le="256"} 9126.585964711789
+insystem_attention_mass_within_distance_total{kind="full",le="1024"} 11419.465566716215
+insystem_attention_mass_within_distance_total{kind="full",le="4096"} 12082.252033939672
+insystem_attention_mass_within_distance_total{kind="full",le="16384"} 12162.798035509744
+insystem_attention_mass_within_distance_total{kind="full",le="65536"} 12162.798035509744
+insystem_attention_mass_within_distance_total{kind="full",le="262144"} 12162.798035509744
+insystem_attention_mass_within_distance_total{kind="full",le="+Inf"} 12162.798035509744
+insystem_attention_mass_within_distance_total{kind="window",le="0"} 5339.583333302289
+insystem_attention_mass_within_distance_total{kind="window",le="16"} 7364.48777873168
+insystem_attention_mass_within_distance_total{kind="window",le="64"} 8769.419989379552
+insystem_attention_mass_within_distance_total{kind="window",le="256"} 9350.063573930911
+insystem_attention_mass_within_distance_total{kind="window",le="1024"} 9350.063573930911
+insystem_attention_mass_within_distance_total{kind="window",le="4096"} 9350.063573930911
+insystem_attention_mass_within_distance_total{kind="window",le="16384"} 9350.063573930911
+insystem_attention_mass_within_distance_total{kind="window",le="65536"} 9350.063573930911
+insystem_attention_mass_within_distance_total{kind="window",le="262144"} 9350.063573930911
+insystem_attention_mass_within_distance_total{kind="window",le="+Inf"} 9350.063573930911
+# HELP insystem_attention_first_block_mass_total Probed attention mass on a sequence's first block.
+# TYPE insystem_attention_first_block_mass_total counter
+insystem_attention_first_block_mass_total{kind="full"} 743.8712002898026
+insystem_attention_first_block_mass_total{kind="window"} 13.344327797181904
+# HELP insystem_attention_sink_logit_mass_total Probed attention mass on learned sink logits, outside every block.
+# TYPE insystem_attention_sink_logit_mass_total counter
+insystem_attention_sink_logit_mass_total{kind="full"} 5573.201147802174
+insystem_attention_sink_logit_mass_total{kind="window"} 8385.935883581638
+# HELP insystem_attention_cover_ratio Share of a probe's attended blocks that holds `mass` of its attention.
+# TYPE insystem_attention_cover_ratio histogram
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.5",le="0.01"} 860
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.5",le="0.02"} 2586
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.5",le="0.05"} 10869
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.5",le="0.1"} 15589
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.5",le="0.2"} 17345
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.5",le="0.3"} 17606
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.5",le="0.5"} 17700
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.5",le="0.75"} 17700
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.5",le="1"} 17736
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.5",le="+Inf"} 17736
+insystem_attention_cover_ratio_sum{kind="full",mass="0.5"} 1020.2989914859575
+insystem_attention_cover_ratio_count{kind="full",mass="0.5"} 17736
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.9",le="0.01"} 341
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.9",le="0.02"} 446
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.9",le="0.05"} 1078
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.9",le="0.1"} 3932
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.9",le="0.2"} 9259
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.9",le="0.3"} 12438
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.9",le="0.5"} 15601
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.9",le="0.75"} 17460
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.9",le="1"} 17736
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.9",le="+Inf"} 17736
+insystem_attention_cover_ratio_sum{kind="full",mass="0.9"} 4409.462544189529
+insystem_attention_cover_ratio_count{kind="full",mass="0.9"} 17736
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.99",le="0.01"} 38
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.99",le="0.02"} 52
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.99",le="0.05"} 87
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.99",le="0.1"} 152
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.99",le="0.2"} 830
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.99",le="0.3"} 2065
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.99",le="0.5"} 5676
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.99",le="0.75"} 11205
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.99",le="1"} 17736
+insystem_attention_cover_ratio_bucket{kind="full",mass="0.99",le="+Inf"} 17736
+insystem_attention_cover_ratio_sum{kind="full",mass="0.99"} 11091.36632595154
+insystem_attention_cover_ratio_count{kind="full",mass="0.99"} 17736
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.5",le="0.01"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.5",le="0.02"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.5",le="0.05"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.5",le="0.1"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.5",le="0.2"} 12867
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.5",le="0.3"} 17171
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.5",le="0.5"} 17700
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.5",le="0.75"} 17700
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.5",le="1"} 17736
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.5",le="+Inf"} 17736
+insystem_attention_cover_ratio_sum{kind="window",mass="0.5"} 2622.5833333334785
+insystem_attention_cover_ratio_count{kind="window",mass="0.5"} 17736
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.9",le="0.01"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.9",le="0.02"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.9",le="0.05"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.9",le="0.1"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.9",le="0.2"} 928
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.9",le="0.3"} 4482
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.9",le="0.5"} 12626
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.9",le="0.75"} 16832
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.9",le="1"} 17736
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.9",le="+Inf"} 17736
+insystem_attention_cover_ratio_sum{kind="window",mass="0.9"} 7305.4305555557785
+insystem_attention_cover_ratio_count{kind="window",mass="0.9"} 17736
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.99",le="0.01"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.99",le="0.02"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.99",le="0.05"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.99",le="0.1"} 0
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.99",le="0.2"} 24
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.99",le="0.3"} 256
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.99",le="0.5"} 2264
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.99",le="0.75"} 6198
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.99",le="1"} 17736
+insystem_attention_cover_ratio_bucket{kind="window",mass="0.99",le="+Inf"} 17736
+insystem_attention_cover_ratio_sum{kind="window",mass="0.99"} 13470.069444442357
+insystem_attention_cover_ratio_count{kind="window",mass="0.99"} 17736
+# HELP insystem_requests_finished_total Requests finished, by reason.
+# TYPE insystem_requests_finished_total counter
+insystem_requests_finished_total{reason="length"} 10331
+# HELP insystem_http_responses_total Responses, by path and status.
+# TYPE insystem_http_responses_total counter
+insystem_http_responses_total{path="/metrics",code="200"} 15
+insystem_http_responses_total{path="/v1/completions",code="200"} 10331
+insystem_http_responses_total{path="/v1/models",code="200"} 1
+# HELP insystem_requests_in_flight Requests the server holds: queued, running or being answered.
+# TYPE insystem_requests_in_flight gauge
+insystem_requests_in_flight 0
+# HELP insystem_requests_running Requests being computed.
+# TYPE insystem_requests_running gauge
+insystem_requests_running 0
+# HELP insystem_requests_waiting Requests queued for admission.
+# TYPE insystem_requests_waiting gauge
+insystem_requests_waiting 0
+# HELP insystem_kv_cache_usage_ratio Share of KV cache blocks in use, over all groups.
+# TYPE insystem_kv_cache_usage_ratio gauge
+insystem_kv_cache_usage_ratio 0
+# HELP insystem_kv_cached_blocks KV cache blocks holding a cached prefix, over all groups.
+# TYPE insystem_kv_cached_blocks gauge
+insystem_kv_cached_blocks 304132
+# HELP insystem_steps_in_flight Engine steps submitted and not yet returned.
+# TYPE insystem_steps_in_flight gauge
+insystem_steps_in_flight 0
+# HELP insystem_kv_store_blocks Block store entries in memory.
+# TYPE insystem_kv_store_blocks gauge
+insystem_kv_store_blocks 0
+# HELP insystem_kv_disk_blocks Block store entries on disk.
+# TYPE insystem_kv_disk_blocks gauge
+insystem_kv_disk_blocks 0
+# HELP insystem_kv_disk_usage_ratio Share of the disk tier's entries in use.
+# TYPE insystem_kv_disk_usage_ratio gauge
+insystem_kv_disk_usage_ratio 0
+# HELP insystem_plan_version Plans applied since start.
+# TYPE insystem_plan_version gauge
+insystem_plan_version 2
+# HELP insystem_plan_speculative_tokens Draft tokens per step in the current plan.
+# TYPE insystem_plan_speculative_tokens gauge
+insystem_plan_speculative_tokens 8
+# HELP insystem_kv_group_usage_ratio Share of a KV group's blocks in use.
+# TYPE insystem_kv_group_usage_ratio gauge
+insystem_kv_group_usage_ratio{group="0"} 0
+insystem_kv_group_usage_ratio{group="1"} 0
+# HELP insystem_sessions_active Sessions with a request in flight.
+# TYPE insystem_sessions_active gauge
+insystem_sessions_active 0
+# HELP insystem_sessions_parked Sessions with nothing in flight whose last turn ended in the last 300s.
+# TYPE insystem_sessions_parked gauge
+insystem_sessions_parked 0
+# HELP insystem_time_to_first_token_seconds From request arrival to its first token.
+# TYPE insystem_time_to_first_token_seconds histogram
+insystem_time_to_first_token_seconds_bucket{le="0.001"} 0
+insystem_time_to_first_token_seconds_bucket{le="0.0025"} 0
+insystem_time_to_first_token_seconds_bucket{le="0.005"} 13
+insystem_time_to_first_token_seconds_bucket{le="0.01"} 29
+insystem_time_to_first_token_seconds_bucket{le="0.025"} 64
+insystem_time_to_first_token_seconds_bucket{le="0.05"} 167
+insystem_time_to_first_token_seconds_bucket{le="0.075"} 280
+insystem_time_to_first_token_seconds_bucket{le="0.1"} 360
+insystem_time_to_first_token_seconds_bucket{le="0.15"} 429
+insystem_time_to_first_token_seconds_bucket{le="0.2"} 512
+insystem_time_to_first_token_seconds_bucket{le="0.3"} 604
+insystem_time_to_first_token_seconds_bucket{le="0.5"} 703
+insystem_time_to_first_token_seconds_bucket{le="0.75"} 765
+insystem_time_to_first_token_seconds_bucket{le="1"} 839
+insystem_time_to_first_token_seconds_bucket{le="2.5"} 1608
+insystem_time_to_first_token_seconds_bucket{le="5"} 2024
+insystem_time_to_first_token_seconds_bucket{le="10"} 9349
+insystem_time_to_first_token_seconds_bucket{le="20"} 10331
+insystem_time_to_first_token_seconds_bucket{le="40"} 10331
+insystem_time_to_first_token_seconds_bucket{le="80"} 10331
+insystem_time_to_first_token_seconds_bucket{le="+Inf"} 10331
+insystem_time_to_first_token_seconds_sum 74167.51823652182
+insystem_time_to_first_token_seconds_count 10331
+# HELP insystem_inter_token_latency_seconds Between consecutive output tokens.
+# TYPE insystem_inter_token_latency_seconds histogram
+insystem_inter_token_latency_seconds_bucket{le="0.001"} 5263
+insystem_inter_token_latency_seconds_bucket{le="0.0025"} 3001775
+insystem_inter_token_latency_seconds_bucket{le="0.005"} 4555719
+insystem_inter_token_latency_seconds_bucket{le="0.01"} 5033178
+insystem_inter_token_latency_seconds_bucket{le="0.025"} 7253244
+insystem_inter_token_latency_seconds_bucket{le="0.05"} 7300476
+insystem_inter_token_latency_seconds_bucket{le="0.075"} 7300530
+insystem_inter_token_latency_seconds_bucket{le="0.1"} 7300531
+insystem_inter_token_latency_seconds_bucket{le="0.15"} 7300546
+insystem_inter_token_latency_seconds_bucket{le="0.2"} 7300551
+insystem_inter_token_latency_seconds_bucket{le="0.3"} 7300556
+insystem_inter_token_latency_seconds_bucket{le="0.5"} 7300559
+insystem_inter_token_latency_seconds_bucket{le="0.75"} 7300560
+insystem_inter_token_latency_seconds_bucket{le="1"} 7300565
+insystem_inter_token_latency_seconds_bucket{le="2.5"} 7300566
+insystem_inter_token_latency_seconds_bucket{le="5"} 7300566
+insystem_inter_token_latency_seconds_bucket{le="10"} 7300566
+insystem_inter_token_latency_seconds_bucket{le="20"} 7300566
+insystem_inter_token_latency_seconds_bucket{le="40"} 7300566
+insystem_inter_token_latency_seconds_bucket{le="80"} 7300566
+insystem_inter_token_latency_seconds_bucket{le="+Inf"} 7300566
+insystem_inter_token_latency_seconds_sum 59820.31534357088
+insystem_inter_token_latency_seconds_count 7300566
+# HELP insystem_request_latency_seconds From request arrival to its last token.
+# TYPE insystem_request_latency_seconds histogram
+insystem_request_latency_seconds_bucket{le="0.001"} 0
+insystem_request_latency_seconds_bucket{le="0.0025"} 0
+insystem_request_latency_seconds_bucket{le="0.005"} 0
+insystem_request_latency_seconds_bucket{le="0.01"} 0
+insystem_request_latency_seconds_bucket{le="0.025"} 42
+insystem_request_latency_seconds_bucket{le="0.05"} 47
+insystem_request_latency_seconds_bucket{le="0.075"} 47
+insystem_request_latency_seconds_bucket{le="0.1"} 47
+insystem_request_latency_seconds_bucket{le="0.15"} 51
+insystem_request_latency_seconds_bucket{le="0.2"} 57
+insystem_request_latency_seconds_bucket{le="0.3"} 79
+insystem_request_latency_seconds_bucket{le="0.5"} 136
+insystem_request_latency_seconds_bucket{le="0.75"} 230
+insystem_request_latency_seconds_bucket{le="1"} 248
+insystem_request_latency_seconds_bucket{le="2.5"} 553
+insystem_request_latency_seconds_bucket{le="5"} 1235
+insystem_request_latency_seconds_bucket{le="10"} 2737
+insystem_request_latency_seconds_bucket{le="20"} 9073
+insystem_request_latency_seconds_bucket{le="40"} 10331
+insystem_request_latency_seconds_bucket{le="80"} 10331
+insystem_request_latency_seconds_bucket{le="+Inf"} 10331
+insystem_request_latency_seconds_sum 133988.88141756543
+insystem_request_latency_seconds_count 10331
+# HELP insystem_session_turn_gap_seconds From a session's last request finishing to its next arriving, with none in flight.
+# TYPE insystem_session_turn_gap_seconds histogram
+insystem_session_turn_gap_seconds_bucket{le="0.1"} 0
+insystem_session_turn_gap_seconds_bucket{le="0.25"} 0
+insystem_session_turn_gap_seconds_bucket{le="0.5"} 0
+insystem_session_turn_gap_seconds_bucket{le="1"} 0
+insystem_session_turn_gap_seconds_bucket{le="2"} 0
+insystem_session_turn_gap_seconds_bucket{le="5"} 0
+insystem_session_turn_gap_seconds_bucket{le="10"} 0
+insystem_session_turn_gap_seconds_bucket{le="20"} 0
+insystem_session_turn_gap_seconds_bucket{le="30"} 0
+insystem_session_turn_gap_seconds_bucket{le="60"} 0
+insystem_session_turn_gap_seconds_bucket{le="120"} 0
+insystem_session_turn_gap_seconds_bucket{le="300"} 0
+insystem_session_turn_gap_seconds_bucket{le="600"} 0
+insystem_session_turn_gap_seconds_bucket{le="1800"} 0
+insystem_session_turn_gap_seconds_bucket{le="3600"} 0
+insystem_session_turn_gap_seconds_bucket{le="+Inf"} 0
+insystem_session_turn_gap_seconds_sum 0
+insystem_session_turn_gap_seconds_count 0
+# HELP insystem_prompt_uncached_tokens Prompt tokens of a finished request found in no cache.
+# TYPE insystem_prompt_uncached_tokens histogram
+insystem_prompt_uncached_tokens_bucket{le="16"} 76
+insystem_prompt_uncached_tokens_bucket{le="64"} 76
+insystem_prompt_uncached_tokens_bucket{le="256"} 856
+insystem_prompt_uncached_tokens_bucket{le="1024"} 9835
+insystem_prompt_uncached_tokens_bucket{le="4096"} 10003
+insystem_prompt_uncached_tokens_bucket{le="8192"} 10331
+insystem_prompt_uncached_tokens_bucket{le="16384"} 10331
+insystem_prompt_uncached_tokens_bucket{le="32768"} 10331
+insystem_prompt_uncached_tokens_bucket{le="65536"} 10331
+insystem_prompt_uncached_tokens_bucket{le="131072"} 10331
+insystem_prompt_uncached_tokens_bucket{le="262144"} 10331
+insystem_prompt_uncached_tokens_bucket{le="+Inf"} 10331
+insystem_prompt_uncached_tokens_sum 10604785
+insystem_prompt_uncached_tokens_count 10331
+# HELP insystem_session_prefix_kept_ratio Share of a session's previous prompt its next one starts with (below 1 when the context was compacted or edited).
+# TYPE insystem_session_prefix_kept_ratio histogram
+insystem_session_prefix_kept_ratio_bucket{le="0.1"} 0
+insystem_session_prefix_kept_ratio_bucket{le="0.25"} 0
+insystem_session_prefix_kept_ratio_bucket{le="0.5"} 0
+insystem_session_prefix_kept_ratio_bucket{le="0.75"} 0
+insystem_session_prefix_kept_ratio_bucket{le="0.9"} 0
+insystem_session_prefix_kept_ratio_bucket{le="0.99"} 0
+insystem_session_prefix_kept_ratio_bucket{le="1"} 0
+insystem_session_prefix_kept_ratio_bucket{le="+Inf"} 0
+insystem_session_prefix_kept_ratio_sum 0
+insystem_session_prefix_kept_ratio_count 0
+# HELP vllm:time_to_first_token_seconds From request arrival to its first token.
+# TYPE vllm:time_to_first_token_seconds histogram
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.001"} 0
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.0025"} 0
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.005"} 13
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.01"} 29
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.025"} 64
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.05"} 167
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.075"} 280
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.1"} 360
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.15"} 429
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.2"} 512
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.3"} 604
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.5"} 703
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.75"} 765
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="1"} 839
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="2.5"} 1608
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="5"} 2024
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="10"} 9349
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="20"} 10331
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="40"} 10331
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="80"} 10331
+vllm:time_to_first_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="+Inf"} 10331
+vllm:time_to_first_token_seconds_sum{model_name="openai/gpt-oss-20b",engine="0"} 74167.51823652182
+vllm:time_to_first_token_seconds_count{model_name="openai/gpt-oss-20b",engine="0"} 10331
+# HELP vllm:inter_token_latency_seconds Between consecutive output tokens.
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.001"} 5263
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.0025"} 3001775
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.005"} 4555719
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.01"} 5033178
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.025"} 7253244
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.05"} 7300476
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.075"} 7300530
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.1"} 7300531
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.15"} 7300546
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.2"} 7300551
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.3"} 7300556
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.5"} 7300559
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.75"} 7300560
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="1"} 7300565
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="2.5"} 7300566
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="5"} 7300566
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="10"} 7300566
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="20"} 7300566
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="40"} 7300566
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="80"} 7300566
+vllm:inter_token_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="+Inf"} 7300566
+vllm:inter_token_latency_seconds_sum{model_name="openai/gpt-oss-20b",engine="0"} 59820.31534357088
+vllm:inter_token_latency_seconds_count{model_name="openai/gpt-oss-20b",engine="0"} 7300566
+# HELP vllm:time_per_output_token_seconds Between consecutive output tokens.
+# TYPE vllm:time_per_output_token_seconds histogram
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.001"} 5263
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.0025"} 3001775
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.005"} 4555719
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.01"} 5033178
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.025"} 7253244
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.05"} 7300476
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.075"} 7300530
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.1"} 7300531
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.15"} 7300546
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.2"} 7300551
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.3"} 7300556
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.5"} 7300559
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.75"} 7300560
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="1"} 7300565
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="2.5"} 7300566
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="5"} 7300566
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="10"} 7300566
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="20"} 7300566
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="40"} 7300566
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="80"} 7300566
+vllm:time_per_output_token_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="+Inf"} 7300566
+vllm:time_per_output_token_seconds_sum{model_name="openai/gpt-oss-20b",engine="0"} 59820.31534357088
+vllm:time_per_output_token_seconds_count{model_name="openai/gpt-oss-20b",engine="0"} 7300566
+# HELP vllm:e2e_request_latency_seconds From request arrival to its last token.
+# TYPE vllm:e2e_request_latency_seconds histogram
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.001"} 0
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.0025"} 0
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.005"} 0
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.01"} 0
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.025"} 42
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.05"} 47
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.075"} 47
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.1"} 47
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.15"} 51
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.2"} 57
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.3"} 79
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.5"} 136
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="0.75"} 230
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="1"} 248
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="2.5"} 553
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="5"} 1235
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="10"} 2737
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="20"} 9073
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="40"} 10331
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="80"} 10331
+vllm:e2e_request_latency_seconds_bucket{model_name="openai/gpt-oss-20b",engine="0",le="+Inf"} 10331
+vllm:e2e_request_latency_seconds_sum{model_name="openai/gpt-oss-20b",engine="0"} 133988.88141756543
+vllm:e2e_request_latency_seconds_count{model_name="openai/gpt-oss-20b",engine="0"} 10331
+# HELP vllm:prompt_tokens_total Prompt tokens of finished requests.
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{model_name="openai/gpt-oss-20b",engine="0"} 13151025
+# HELP vllm:prefix_cache_queries_total Prompt tokens of finished requests.
+# TYPE vllm:prefix_cache_queries_total counter
+vllm:prefix_cache_queries_total{model_name="openai/gpt-oss-20b",engine="0"} 13151025
+# HELP vllm:prefix_cache_hits_total Prompt tokens of finished requests found in the prefix cache.
+# TYPE vllm:prefix_cache_hits_total counter
+vllm:prefix_cache_hits_total{model_name="openai/gpt-oss-20b",engine="0"} 2546240
+# HELP vllm:generation_tokens_total Tokens generated for finished requests.
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{model_name="openai/gpt-oss-20b",engine="0"} 7310897
+# HELP vllm:num_requests_running Requests being computed.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="openai/gpt-oss-20b",engine="0"} 0
+# HELP vllm:num_requests_waiting Requests queued for admission.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="openai/gpt-oss-20b",engine="0"} 0
+# HELP vllm:request_success_total Requests finished, by reason.
+# TYPE vllm:request_success_total counter
+vllm:request_success_total{model_name="openai/gpt-oss-20b",engine="0",finished_reason="length"} 10331
+# HELP vllm:num_preemptions_total Sequences preempted for KV room.
+# TYPE vllm:num_preemptions_total counter
+vllm:num_preemptions_total{model_name="openai/gpt-oss-20b",engine="0"} 0
+# HELP vllm:kv_cache_usage_perc Share of KV cache blocks in use, over all groups.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{model_name="openai/gpt-oss-20b",engine="0"} 0
+# HELP vllm:gpu_cache_usage_perc Share of KV cache blocks in use, over all groups.
+# TYPE vllm:gpu_cache_usage_perc gauge
+vllm:gpu_cache_usage_perc{model_name="openai/gpt-oss-20b",engine="0"} 0

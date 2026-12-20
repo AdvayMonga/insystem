@@ -305,6 +305,16 @@ flight a prompt sent again was prefilled again (64 of ~800 tokens cached), where
 in 20 ms. Equal counts halve the tokens the cache holds for a model whose layers alternate, and
 every one of them can be resumed.
 
+**D67. The step's token budget is 2,048 on a GPU and belongs to the plan.** At 512 every
+admission stall under load was the budget: on an H200 with gpt-oss-20b, 1,024 clients of 1K
+prompts waited 54 s for a first token. A sweep without speculation (512 / 2,048 / 4,096 / 8,192):
+output at 1,024 clients 6.9K / 9.7K / 10.0K / 10.1K tokens/s with time per token 36 / 74 / 81 /
+83 ms; 8K prompts at 32 clients reached their first token in 13.1 / 6.5 / 1.3 / 1.1 s; 64 clients
+and fewer did not change. 2,048 takes most of the short-prompt gain; long prompts want more and
+pay for it in time per token, so the plan carries `max_num_batched_tokens`
+(`POST /admin/plan`), bounded by the launch value because step buffers are sized for it (8,192
+costs 6.6% of the KV cache). The CPU keeps 512: a chunk there holds decode rows far longer.
+
 ## Agentic traffic, measured
 
 **D33. Levers are ranked by replaying real agent traces through the real scheduler and KV cache
@@ -388,6 +398,37 @@ landing on a different token in each layout: the largest of one sample is a nois
 so it cannot be a tight gate, while the mean is stable and measures precision. A fixed 0.05
 remains the tolerance for references without a bf16 measurement (the f32 CPU executor).
 
+**D68. Decode rows attend on tensor cores, and a step's decode rows never go through the
+prefill kernel.** Measured on an H200 with gpt-oss-20b against vLLM (AgentX, 32 clients: time
+between tokens 171 ms against 10.6 ms):
+- The split-K decode kernel did scalar multiply-adds, 16 partitions at most: 16 rows at 100K
+  context took 48 ms a step. `attention_decode_tc` gives one warp to each (row, kv head,
+  partition): its 16 mma rows are the kv head's 8 query heads in bf16 and their rounding
+  remainders (the softmax weights likewise), keys come 16 at a time straight from the paged
+  cache, and a row takes one partition per 80 keys up to what the partial buffers hold.
+  `attention_decode_merge` combines the partitions (a merge inside the last warp cost more than
+  the launch). Step times, old to new: 16 rows at 100K 47.7 to 21.1 ms, 16 at 33K 18.8 to 10.2,
+  128 at 1K 14.5 to 12.2, 1 row at 1K to 100K unchanged within 0.2 ms.
+  At 16 rows and 100K it reads the cache at about 2.8 TB/s, so memory now bounds it.
+- A step of 64 tokens or more ran every token through the prefill kernel, which makes one pass
+  over a sequence's keys per distinct sequence in a 16-token tile: a decode row cost a whole
+  tile's pass, and decode-only steps of 64 rows cost more than 48. The executor now lists a
+  step's tokens as those of sequences with under 8 tokens, then the rest (`StepIo::sel`); the
+  decode kernel takes the first list and the prefill kernel tiles the second.
+- The prefill kernel divided by the block size for every 16 bytes it fetched; with a shift for
+  power-of-two block sizes its attention is 13% faster (64K prompt: 15.0K to 16.2K tokens/s).
+  Trying it showed what does not bound that kernel: fetching chunks further ahead, sharing a
+  chunk among more warps, and fewer instructions around the mma each changed nothing.
+- AgentX with this, D67 and D69, total tokens/s before, after and vLLM's: 8 clients 8.2K, 13.2K,
+  13.8K; 16 clients 14.2K, 19.3K, 19.3K; 32 clients 10.9K, 39.2K, 47.7K (first token 7.7 to
+  0.40 s, time between tokens 171 to 23.8 ms; vLLM 0.42 s, 10.6 ms); 64 clients 2.7K, 14.4K,
+  72.3K, where cold prefill of ~80K-token prompts at about 16K tokens/s is what is left.
+- The two decode kernels agree to one bf16 unit of the output (relative RMS 1e-4). The
+  equivalence check passes in every layout, but its largest-difference gate (D40) turns on one
+  token of the reference (prompt 5, token 11) whose log-probability moves by 0.05 to 0.26 with
+  the order of summation in either kernel: partitions of 80 or 96 keys pass, 48, 64 and 128
+  exceed the 0.238 limit by up to 0.02 in one to four layouts, at the same mean (0.012 to 0.016).
+
 **D70. A drafting row is charged the drafts rows have been feeding, not the most it may feed.**
 The step budget charged every row that may draft its token plus the plan's speculation depth,
 so at depth 6 a 512-token step admitted 73 rows whether or not any of them had a draft to
@@ -411,6 +452,14 @@ a bitset over the vocabulary, applied in the sampler (CPU and CUDA) while log-pr
 stay those of the unmodified model. A constrained sequence takes no draft tokens and is not
 scheduled ahead of its last sample, since its next mask depends on that token; unconstrained
 sequences in the same batch keep both.
+
+**D69. A request ends in the engine when its client is gone, at any point.** A stream noticed
+a closed connection only when an event failed to send, and none is sent before the first token;
+a non-streamed request never noticed. On AgentX at 64 clients, 19 requests whose client had left
+were still prefilled one after another (first token after ~690 s, read by nobody). Each request
+now holds a guard that aborts it when its handler or stream task ends, and a stream waits on the
+connection as well as on the engine. On an H200: one prefilling and two queued 60K-token
+requests were gone within a second of their clients hanging up.
 
 **D42. Builds are portable and kernels are chosen at run time.** Binaries and images target
 x86-64-v3; AVX-512 and AMX kernels are registered with a support check and `auto` picks the
