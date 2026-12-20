@@ -5,6 +5,10 @@ Two workloads:
 * `fixed`: InferenceX's fixed-sequence method. For each concurrency C, 10*C requests of random
   token ids are sent with at most C in flight and no pacing; lengths are uniform in
   [range_ratio * len, len]; ignore_eos is set so every request makes its full output.
+* `trace`: replays a WekaTrace file (one session per line): C sessions at once, each
+  step sent after the one before it finishes plus its gap (capped by --max-gap), prompts as
+  token ids made per hash block, so equal blocks are equal tokens; --session-header sends
+  X-Session-ID.
 * `agentic`: a scaled-down AgentX-like load. C sessions run at once; each session is a chain of
   turns whose prompt is the whole history so far (a unique per-session prefix, then each turn's
   new user/tool tokens and the previous outputs), so the server's prefix cache decides most of
@@ -38,15 +42,16 @@ def pct(xs, p):
     return xs[f] + (xs[c] - xs[f]) * (k - f)
 
 
-async def one_request(session, url, model, prompt, max_tokens):
+async def one_request(session, url, model, prompt, max_tokens, headers=None):
     body = {"model": model, "prompt": prompt, "max_tokens": max_tokens, "temperature": 0.0, "stream": True,
-            "ignore_eos": True, "stream_options": {"include_usage": True}, "cache_prompt": True}
+            "ignore_eos": True, "stream_options": {"include_usage": True}, "cache_prompt": True, "return_token_ids": True}
     t0 = time.perf_counter()
     times = []
     out_ids = []
     cached = None
+    n_usage = None
     n_chunks = 0
-    async with session.post(url + "/v1/completions", json=body) as resp:
+    async with session.post(url + "/v1/completions", json=body, headers=headers) as resp:
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}: {await resp.text()}")
         buf = b""
@@ -63,6 +68,7 @@ async def one_request(session, url, model, prompt, max_tokens):
                     j = json.loads(data)
                     u = j.get("usage")
                     if u:
+                        n_usage = u.get("completion_tokens", n_usage)
                         d = u.get("prompt_tokens_details") or {}
                         cached = d.get("cached_tokens", cached)
                     for c in j.get("choices", []):
@@ -75,7 +81,8 @@ async def one_request(session, url, model, prompt, max_tokens):
                             times.append(time.perf_counter())
                         n_chunks += 1
     t1 = time.perf_counter()
-    n_out = len(out_ids) if out_ids else len(times)
+    # The server's count: a chunk may carry several tokens (vLLM's --stream-interval).
+    n_out = n_usage or (len(out_ids) if out_ids else len(times))
     ttft = times[0] - t0 if times else t1 - t0
     itl = [b - a for a, b in zip(times, times[1:])]
     return {"ttft": ttft, "e2e": t1 - t0, "itl": itl, "n_out": n_out, "out_ids": out_ids, "n_in": len(prompt), "cached": cached}
@@ -93,7 +100,7 @@ def summarize(label, workload, conc, results, wall, extra):
         "wall_s": wall, "input_tokens": n_in, "output_tokens": n_out,
         "total_tok_s": (n_in + n_out) / wall, "output_tok_s": n_out / wall,
         "interactivity_tok_s_user": 1 / mean_itl if mean_itl else None,
-        "interactivity_p90": 1 / pct(itl, 90) if itl else None,
+        "interactivity_p90": 1 / pct(itl, 90) if itl and pct(itl, 90) else None,
         "ttft_p50": pct([r["ttft"] for r in results], 50), "ttft_p90": pct([r["ttft"] for r in results], 90),
         "tpot_p50": pct(tpot, 50), "e2e_p50": pct([r["e2e"] for r in results], 50),
         "cached_prompt_tokens": sum(cached) if cached else None,
@@ -101,12 +108,17 @@ def summarize(label, workload, conc, results, wall, extra):
     }
 
 
+def unlimited():
+    """A connector without aiohttp's default cap of 100 open connections."""
+    return aiohttp.TCPConnector(limit=0)
+
+
 async def run_fixed(a, conc, rng):
     lo = lambda n: max(1, round(n * a.range_ratio))
     n = a.prompts_per_conc * conc
     reqs = [([rng.randrange(a.vocab) for _ in range(rng.randint(lo(a.isl), a.isl))], rng.randint(lo(a.osl), a.osl)) for _ in range(n)]
     sem = asyncio.Semaphore(conc)
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as s:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None), connector=unlimited()) as s:
         async def go(p, o):
             async with sem:
                 return await one_request(s, a.base_url, a.model, p, o)
@@ -120,7 +132,7 @@ async def run_fixed(a, conc, rng):
 
 async def run_agentic(a, conc, rng):
     results = []
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as s:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None), connector=unlimited()) as s:
         async def session_task(sid):
             hist = [rng.randrange(a.vocab) for _ in range(a.prefix)]
             for turn in range(a.turns):
@@ -136,12 +148,46 @@ async def run_agentic(a, conc, rng):
     return summarize(a.label, "agentic", conc, results, wall, {"prefix": a.prefix, "turns": a.turns, "turn_tokens": a.turn_tokens, "osl": a.osl})
 
 
+def block_tokens(sid, bid, size, vocab, cache):
+    """Deterministic token ids for one hash block of one session."""
+    t = cache.get(bid)
+    if t is None:
+        r = random.Random((sid << 32) ^ bid)
+        t = cache[bid] = [1 + r.randrange(vocab - 1) for _ in range(size)]
+    return t
+
+
+async def run_trace(a, conc, rng):
+    sessions = [json.loads(l) for l in open(a.trace)][: a.sessions or None]
+    results, queue = [], list(range(len(sessions)))
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as s:
+        async def worker():
+            while queue:
+                sid = queue.pop(0)
+                cache, prev_end, size = {}, None, sessions[sid].get("block_size", 64)
+                hdr = {"X-Session-ID": f"s{sid}"} if a.session_header else None
+                for r in sessions[sid]["requests"]:
+                    if prev_end is not None:
+                        await asyncio.sleep(min(a.max_gap, max(0.0, r["t"] - prev_end)))
+                    prompt = [x for b in r["hash_ids"] for x in block_tokens(sid, b, size, a.vocab, cache)][: r.get("input_length")]
+                    res = await one_request(s, a.base_url, a.model, prompt, max(1, r["out"]), hdr)
+                    res["session"] = sid
+                    results.append(res)
+                    prev_end = r["t"] + r.get("api_time", 0)
+        t0 = time.perf_counter()
+        await asyncio.gather(*[worker() for _ in range(conc)])
+        wall = time.perf_counter() - t0
+    for r in results:
+        r.pop("out_ids", None)
+    return summarize(a.label, "trace", conc, results, wall, {"trace": a.trace, "sessions": len(sessions), "max_gap": a.max_gap})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
     ap.add_argument("--model", default="model")
     ap.add_argument("--label", default="server")
-    ap.add_argument("--workload", choices=["fixed", "agentic"], default="fixed")
+    ap.add_argument("--workload", choices=["fixed", "agentic", "trace"], default="fixed")
     ap.add_argument("--concurrency", type=int, nargs="+", default=[1, 4, 16])
     ap.add_argument("--isl", type=int, default=256)
     ap.add_argument("--osl", type=int, default=128)
@@ -152,12 +198,17 @@ def main():
     ap.add_argument("--turn-tokens", type=int, default=128)
     ap.add_argument("--think-ms", type=int, default=0)
     ap.add_argument("--vocab", type=int, default=150000)
+    ap.add_argument("--trace", help="trace: WekaTrace JSON lines")
+    ap.add_argument("--sessions", type=int, default=0, help="trace: sessions replayed; 0 means all")
+    ap.add_argument("--max-gap", type=float, default=60.0, help="trace: longest pause between steps, s")
+    ap.add_argument("--session-header", action="store_true", help="trace: send X-Session-ID")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out")
     a = ap.parse_args()
     for conc in a.concurrency:
         rng = random.Random(a.seed * 1000 + conc)
-        r = asyncio.run(run_fixed(a, conc, rng) if a.workload == "fixed" else run_agentic(a, conc, rng))
+        run = {"fixed": run_fixed, "agentic": run_agentic, "trace": run_trace}[a.workload]
+        r = asyncio.run(run(a, conc, rng))
         print(json.dumps(r), flush=True)
         if a.out:
             with open(a.out, "a") as f:

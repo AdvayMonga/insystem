@@ -11,6 +11,7 @@ in them is there because the grammar put it there.
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -117,6 +118,20 @@ def wait_ready(url, proc, secs=120):
 
 
 FAILED = []
+TRACEPARENT = re.compile(r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$")
+
+
+def traceparent_of(url, body, headers=None):
+    """The `traceparent` a POST's response carries."""
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        r.read()
+        return r.headers.get("traceparent")
+
+
+def lines_with(log_path, needle):
+    time.sleep(0.2)
+    return [l.strip() for l in open(log_path) if needle in l]
 
 
 def check(name, ok, detail=""):
@@ -130,6 +145,21 @@ SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}, "color": {
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "Weather in a city",
           "parameters": {"type": "object", "properties": {"unit": {"enum": ["c", "f"]}}, "required": ["unit"], "additionalProperties": False}}},
          {"type": "function", "function": {"name": "noop", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}]
+
+
+def tracing(engine, router, log_path):
+    """A caller's traceparent goes through the router to the engine and back, and both log its
+    trace id; a malformed or missing one is replaced by a new one."""
+    tid = "4bf92f3577b34da6a3ce929d0e0e4736"
+    tp = f"00-{tid}-00f067aa0ba902b7-01"
+    got = traceparent_of(router + "/v1/completions", {"prompt": "Hi", "max_tokens": 2}, {"traceparent": tp})
+    check("traceparent echoed", got == tp, got)
+    lines = lines_with(log_path, f"trace_id={tid}")
+    check("trace id in router and engine logs", any(l.startswith("routed ") for l in lines) and any(l.startswith("request ") for l in lines), lines)
+    got = traceparent_of(router + "/v1/completions", {"prompt": "Hi", "max_tokens": 1}, {"traceparent": "00-bad-01"})
+    check("malformed traceparent replaced", bool(got and TRACEPARENT.match(got)), got)
+    got = traceparent_of(engine + "/v1/completions", {"prompt": "Hi", "max_tokens": 1})
+    check("engine called directly starts a trace", bool(got and TRACEPARENT.match(got)) and lines_with(log_path, f"trace_id={got[3:35]}"), got)
 
 
 def run_checks(engine, router):
@@ -256,10 +286,14 @@ def run_checks(engine, router):
     check("get setup", status == 200 and r["version"] == 1 and r["setup"]["values"]["drafts"] == 2, r)
     status, r = call(engine + "/stats")
     check("stats", status == 200 and r["steps"] > 0, str(r)[:200])
+    full = r.get("attention", {}).get("full", {})
+    probes, mass = full.get("probes", 0), sum(full.get("mass_by_distance", []))
+    check("attention probes", probes > 0 and abs(mass - probes) < 1e-3 * probes and len(full["cover"]) == 3, str(r.get("attention"))[:300])
     status, r = call(engine + "/metrics")
     series = {line.split(" ")[0]: float(line.split(" ")[1]) for line in str(r).splitlines() if line and not line.startswith("#")}
     ok = status == 200 and series.get("insystem_time_to_first_token_seconds_count", 0) > 0 and series.get("insystem_generation_tokens_total", 0) > 0 \
-        and series.get('insystem_http_responses_total{path="/v1/chat/completions",code="400"}', 0) >= 3 and "insystem_kv_cache_usage_ratio" in series
+        and series.get('insystem_http_responses_total{path="/v1/chat/completions",code="400"}', 0) >= 3 and "insystem_kv_cache_usage_ratio" in series \
+        and series.get('insystem_attention_probes_total{kind="full"}', 0) > 0
     check("prometheus metrics", ok, str(r)[:500])
     status, r = call(engine + "/kv/info")
     check("kv info", status == 200 and r["block_size"] > 0, r)
@@ -356,6 +390,15 @@ def disagg(prefill, decode, router, prefill_proc, log_path):
     raw = urllib.request.urlopen(req, timeout=30).read()
     entries = len(located.get("located", [])) if status == 200 else -1
     check("store located and served as bytes", entries > 0 and len(raw) > 24 * entries, (status, entries, len(raw), hashes))
+    # One trace across router (JSON log), prefill engine, and decode engine with its KV fetch.
+    tid = "0af7651916cd43dd8448eb211c80319c"
+    traced = {**body, "messages": [{"role": "user", "content": "traced " + prompt}]}
+    got = traceparent_of(router + "/v1/chat/completions", traced, {"traceparent": f"00-{tid}-b7ad6b7169203331-01"})
+    lines = lines_with(log_path, tid)
+    routed = [json.loads(l) for l in lines if l.startswith("{") and json.loads(l)["msg"] == "routed"]
+    ok = got and got[3:35] == tid and len(routed) == 1 and routed[0]["prefill"] == prefill and routed[0]["engine"] == decode \
+        and sum(l.startswith("request ") for l in lines) == 2 and any(l.startswith("kv fetched ") for l in lines)
+    check("one trace across router, prefill and decode", bool(ok), lines)
     status, r = call(decode + "/v1/completions", {"prompt": "x", "max_tokens": 1}, headers={"x-kv-source": "http://127.0.0.1:1"})
     check("unlisted kv source ignored", status == 200, (status, r))
     prefill_proc.kill()
@@ -363,6 +406,42 @@ def disagg(prefill, decode, router, prefill_proc, log_path):
     body2 = {**body, "messages": [{"role": "user", "content": prompt + " again"}]}
     status, r = call(router + "/v1/chat/completions", body2)
     check("decode computes when prefill is down", status == 200 and r["usage"]["completion_tokens"] == 12, (status, r))
+
+
+def handoff(a, b, router, a_proc, log_path):
+    """Scale-down: SIGTERM the engine holding a session, whose next turn then runs on the other
+    engine from the KV it fetched there, with the answer computing gives; with the old engine
+    killed hard, a moved session's prompt is computed."""
+    def turn1(session, topic):
+        msgs = [{"role": "user", "content": " ".join(f"{topic} step {i}: read the file, run the tests, fix the failure." for i in range(12))}]
+        body = {"messages": msgs, "max_tokens": 8, "temperature": 0, "ignore_eos": True, "chat_template_kwargs": {"enable_thinking": False}}
+        status, r = call(router + "/v1/chat/completions", body, headers={"x-session-id": session})
+        if status != 200:
+            return status, 0, body
+        msgs = msgs + [r["choices"][0]["message"], {"role": "user", "content": "now run them again"}]
+        return status, r["usage"]["prompt_tokens"], {**body, "messages": msgs}
+
+    # Least-loaded placement: s1 and s3 on the first engine, s2 on the second.
+    turns = {s: turn1(s, s) for s in ("s1", "s2", "s3")}
+    check("sessions placed", all(t[0] == 200 for t in turns.values()), turns)
+    a_proc.send_signal(signal.SIGTERM)
+    time.sleep(1.0)
+    _, first, body = turns["s1"]
+    status, got = call(router + "/v1/chat/completions", body, headers={"x-session-id": "s1"})
+    cached = got.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0) if status == 200 else 0
+    check("moved session resumes from the drained engine's KV", status == 200 and cached >= first - 16, (status, cached, first, got))
+    fetched = [l.strip() for l in open(log_path) if l.startswith("kv fetched") and a in l]
+    check("kv fetched from the drained engine", fetched, fetched)
+    status, ready = call(a + "/ready")
+    check("drained engine serves kv while not ready", status == 503 and call(a + "/kv/info")[0] == 200, (status, ready))
+    status, want = call(b + "/v1/chat/completions", {**body, "cache_salt": "fresh"})
+    computed = status == 200 and want["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+    check("same answer as computing", computed and got["choices"][0]["message"] == want["choices"][0]["message"], (got, want))
+    a_proc.kill()
+    a_proc.wait()
+    _, _, body = turns["s3"]
+    status, r = call(router + "/v1/chat/completions", body, headers={"x-session-id": "s3"})
+    check("drained engine gone: the moved session computes", status == 200 and r["usage"]["completion_tokens"] == 8, (status, r))
 
 
 def main():
@@ -387,7 +466,13 @@ def main():
     common = ["--model", model, "--max-model-len", "2048", "--kv-cache-gb", "0.25", "--kv-store-gb", "0.1"]
     prep = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{pp}", "--role", "prefill"], stdout=log, stderr=log)
     decp = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{dp}", "--kv-peer", pre], stdout=log, stderr=log)
-    drtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{drp}", "--engine", dec, "--prefill", pre], stdout=log, stderr=log)
+    drtr = subprocess.Popen([a.bin, "router", "--log-json", "--addr", f"127.0.0.1:{drp}", "--engine", dec, "--prefill", pre], stdout=log, stderr=log)
+    hap, hbp, hrp = free_port(), free_port(), free_port()
+    ha, hb, hrouter = f"http://127.0.0.1:{hap}", f"http://127.0.0.1:{hbp}", f"http://127.0.0.1:{hrp}"
+    # Each trusts the other through DNS (localhost), as the chart's peers service does.
+    hap_proc = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{hap}", "--kv-peer-dns", f"localhost:{hbp}", "--drain-grace-s", "60"], stdout=log, stderr=log)
+    hbp_proc = subprocess.Popen([a.bin, "serve", *common, "--addr", f"127.0.0.1:{hbp}", "--kv-peer-dns", f"localhost:{hap}", "--drain-grace-s", "60"], stdout=log, stderr=log)
+    hrtr = subprocess.Popen([a.bin, "router", "--addr", f"127.0.0.1:{hrp}", "--engine", ha, "--engine", hb], stdout=log, stderr=log)
     try:
         wait_ready(engine, eng)
         for _ in range(100):
@@ -397,6 +482,7 @@ def main():
             except OSError:
                 time.sleep(0.1)
         run_checks(engine, router)
+        tracing(engine, router, os.path.join(work, "engine.log"))
         drain(engine, eng)
         wait_ready(small, sml)
         overload(small, small_router)
@@ -404,8 +490,11 @@ def main():
         wait_ready(dec, decp)
         log.flush()
         disagg(pre, dec, drouter, prep, os.path.join(work, "engine.log"))
+        wait_ready(ha, hap_proc)
+        wait_ready(hb, hbp_proc)
+        handoff(ha, hb, hrouter, hap_proc, os.path.join(work, "engine.log"))
     finally:
-        for p in (eng, rtr, sml, srtr, prep, decp, drtr):
+        for p in (eng, rtr, sml, srtr, prep, decp, drtr, hap_proc, hbp_proc, hrtr):
             if p.poll() is None:
                 p.kill()
         log.close()

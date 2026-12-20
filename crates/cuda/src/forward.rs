@@ -18,6 +18,10 @@ pub(crate) struct StepIo {
     pub(crate) slots: Vec<CudaSlice<i32>>,
     pub(crate) tables: Vec<CudaSlice<i32>>,
     pub(crate) tok_bt: CudaSlice<i32>,
+    /// The step's token indices: those of sequences with under 8 tokens (and padding), then the rest.
+    pub(crate) sel: CudaSlice<i32>,
+    /// How many of `sel` come before the rest.
+    pub(crate) n_short: usize,
     pub(crate) sample_rows: CudaSlice<i32>,
     pub(crate) temperature: CudaSlice<f32>,
     pub(crate) seeds: CudaSlice<u64>,

@@ -15,7 +15,7 @@ FROM nvidia/cuda:${CUDA}-devel-ubuntu24.04 AS kernels
 WORKDIR /src
 COPY tools/build-kernels.sh tools/
 COPY models models
-RUN for a in sm_90a sm_100a; do tools/build-kernels.sh $a /kernels/$a; done
+RUN set -e; for a in sm_90a sm_100a; do tools/build-kernels.sh $a /kernels/$a; done
 
 FROM ubuntu:26.04 AS cpu
 RUN useradd --system --uid 10001 insystem

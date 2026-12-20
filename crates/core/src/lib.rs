@@ -6,10 +6,13 @@
 //! executor-side half: the sequence state every executor keeps, and the flat
 //! [`plan::BatchPlan`] it builds for kernels.
 
+pub mod attnstats;
 pub mod blockstore;
+pub mod disk;
 pub mod engine;
 pub mod kv;
 pub mod kvcache;
+pub mod kvstats;
 pub mod optimes;
 pub mod plan;
 pub mod profile;
@@ -28,6 +31,7 @@ pub use setup::{Keep, Layout, PartFacts, Policy, RequestFacts, Setup, StepChoice
 pub use plan::{BatchPlan, Fill, Sampled, SamplerSpec, SeqSlice};
 pub use request::{Constraint, FinishReason, Grammar, Request, RequestId, RequestOutput, SamplingParams};
 pub use blockstore::{BlockStore, Located, SharedStore, SlotPool, StoreKind};
+pub use disk::DiskTier;
 pub use rows::{Rows, PLACEHOLDER};
 pub use step::{CacheSpec, Executor, Load, NewSeq, Sampling, SeqResult, SeqStep, StepDelta, StepResult};
-pub use store::{BlockCopy, KvEvent, Medium, StoreHandle, StoreIndex};
+pub use store::{BlockCopy, KvEvent, Medium, Moves, StoreHandle, StoreIndex};

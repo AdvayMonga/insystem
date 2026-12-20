@@ -132,18 +132,24 @@ impl EngineHandle {
     }
 
     /// Writes and indexes entries another engine exported.
-    pub async fn import(&self, blocks: Vec<ExportedBlock>) -> Result<anyhow::Result<()>, Stopped> {
-        self.ask(|reply| Cmd::Import { blocks, reply }).await
+    pub async fn import(&self, blocks: Vec<ExportedBlock>, parent: Option<BlockHash>) -> Result<anyhow::Result<()>, Stopped> {
+        self.ask(|reply| Cmd::Import { blocks, parent, reply }).await
     }
 
-    /// Copies a same-machine peer's entries into the store, unindexed until `commit`.
-    pub async fn copy_from(&self, peer: SharedStore, entries: Vec<Located>) -> Result<anyhow::Result<()>, Stopped> {
+    /// Saves the cache's blocks, and from now on finished requests', to the store for peers.
+    pub async fn save_cached(&self) -> Result<anyhow::Result<()>, Stopped> {
+        self.ask(Cmd::SaveCached).await
+    }
+
+    /// Copies the leading entries that fit memory from a same-machine peer's store, unindexed until
+    /// `commit`; returns how many.
+    pub async fn copy_from(&self, peer: SharedStore, entries: Vec<Located>) -> Result<anyhow::Result<usize>, Stopped> {
         self.ask(|reply| Cmd::CopyFrom { peer, entries, reply }).await
     }
 
     /// Indexes the first `keep` of `entries` and drops the rest from the store.
-    pub async fn commit(&self, entries: Vec<(BlockHash, u32)>, keep: usize) -> Result<(), Stopped> {
-        self.ask(|reply| Cmd::Commit { entries, keep, reply }).await
+    pub async fn commit(&self, entries: Vec<(BlockHash, u32)>, keep: usize, parent: Option<BlockHash>) -> Result<(), Stopped> {
+        self.ask(|reply| Cmd::Commit { entries, keep, parent, reply }).await
     }
 }
 
@@ -160,9 +166,10 @@ enum Cmd {
     Held { prompt: Vec<u32>, salt: Option<String>, reply: oneshot::Sender<(Vec<BlockHash>, usize)> },
     Export { hashes: Vec<BlockHash>, reply: oneshot::Sender<anyhow::Result<Vec<ExportedBlock>>> },
     Locate { hashes: Vec<BlockHash>, reply: oneshot::Sender<anyhow::Result<Vec<Located>>> },
-    Import { blocks: Vec<ExportedBlock>, reply: oneshot::Sender<anyhow::Result<()>> },
-    CopyFrom { peer: SharedStore, entries: Vec<Located>, reply: oneshot::Sender<anyhow::Result<()>> },
-    Commit { entries: Vec<(BlockHash, u32)>, keep: usize, reply: oneshot::Sender<()> },
+    Import { blocks: Vec<ExportedBlock>, parent: Option<BlockHash>, reply: oneshot::Sender<anyhow::Result<()>> },
+    SaveCached(oneshot::Sender<anyhow::Result<()>>),
+    CopyFrom { peer: SharedStore, entries: Vec<Located>, reply: oneshot::Sender<anyhow::Result<usize>> },
+    Commit { entries: Vec<(BlockHash, u32)>, keep: usize, parent: Option<BlockHash>, reply: oneshot::Sender<()> },
 }
 
 /// The engine's fixed sizes, as a replay of its traffic needs them.
@@ -396,6 +403,8 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
     let mut version = 0u64;
     let now = Instant::now();
     let mut live = Live { on: record, start: now, since: now, tracks: HashMap::new(), measured: Measured::default(), done: Vec::new(), ids: 0 };
+    // Fixed at start: a drain also saves finished requests, without becoming a prefill engine.
+    let role = if engine.sched.cfg.save_finished { KvRole::Prefill } else { KvRole::PrefillAndDecode };
     loop {
         let mut cmds = Vec::new();
         if !engine.has_work() {
@@ -441,14 +450,17 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                 Cmd::Locate { hashes, reply } => {
                     let _ = reply.send(engine.locate(&hashes));
                 }
-                Cmd::Import { blocks, reply } => {
-                    let _ = reply.send(engine.import(&blocks));
+                Cmd::Import { blocks, parent, reply } => {
+                    let _ = reply.send(engine.import(&blocks, parent));
+                }
+                Cmd::SaveCached(reply) => {
+                    let _ = reply.send(engine.save_cached());
                 }
                 Cmd::CopyFrom { peer, entries, reply } => {
                     let _ = reply.send(engine.copy_from(&peer, &entries));
                 }
-                Cmd::Commit { entries, keep, reply } => {
-                    engine.commit(&entries, keep);
+                Cmd::Commit { entries, keep, parent, reply } => {
+                    engine.commit(&entries, keep, parent);
                     let _ = reply.send(());
                 }
                 Cmd::SwapKernels { matmul, attention, tol, reply } => {
@@ -491,7 +503,7 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                         block_size: spec.block_size,
                         groups: spec.groups,
                         store_blocks: spec.store_blocks,
-                        role: if engine.sched.cfg.save_finished { KvRole::Prefill } else { KvRole::PrefillAndDecode },
+                        role,
                         fingerprint: spec.fingerprint,
                         shared_store: engine.shared_store(),
                     });
@@ -516,7 +528,17 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                         "spec_accepted": engine.sched.spec_accepted,
                         "setup": {"version": version, "name": engine.sched.policy().setup().name, "values": engine.sched.policy().setup().values, "script": engine.sched.policy().setup().script.is_some(), "script_errors": engine.sched.policy().errors},
                         "kv_cached_blocks": engine.sched.kv.num_cached(),
-                        "kv_store_entries": engine.sched.store.lock().map(|s| s.len()).unwrap_or(0),
+                        "kv_store_entries": engine.sched.store.lock().map(|s| s.len() - s.disk_len()).unwrap_or(0),
+                        "kv_disk_entries": engine.sched.store.lock().map(|s| s.disk_len()).unwrap_or(0),
+                        "kv_disk_capacity": engine.sched.store.lock().map(|s| s.disk_capacity()).unwrap_or(0),
+                        "kv_store_loads": engine.sched.store_loads,
+                        "kv_disk_loads": engine.sched.disk_loads,
+                        "kv_stats": engine.sched.kv_stats,
+                        "queue_wait": s.queue_wait,
+                        "step_tokens": {"decode": s.step_tokens_decode, "mixed": s.step_tokens_mixed},
+                        "admission_stalls": engine.sched.stalls,
+                        "attention": engine.exec.attention(),
+                        "kv_evicted_blocks": engine.sched.kv.evicted_blocks,
                         "inflight_steps": engine.sched.num_inflight(),
                         "kernels": engine.exec.kernels(),
                         "profile": engine.exec.profile().map(|p| p.to_json()),

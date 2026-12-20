@@ -33,6 +33,8 @@ pub(crate) struct Queued {
     pub(crate) top: Vec<Vec<(u32, f32)>>,
     pub(crate) failed_loads: Vec<u64>,
     pub(crate) timing: Option<Timing>,
+    /// The probed token's position, when the step was probed.
+    pub(crate) probe: Option<usize>,
 }
 
 /// GPU events of a timed step.
@@ -55,13 +57,9 @@ fn ms(d: f32) -> Duration {
     Duration::from_secs_f64(f64::from(d.max(0.0)) / 1e3)
 }
 
-/// Batch sizes decode graphs are captured for, up to `max`: the menu's, or 1, 2, 4, 8, then every
-/// 16 when it is empty; `max` is always one.
-fn graph_sizes(max: usize, menu: &[usize]) -> Vec<usize> {
-    let mut v: Vec<usize> = if menu.is_empty() { [1, 2, 4, 8].into_iter().chain((16..=max).step_by(16)).collect() } else { menu.to_vec() };
-    v.retain(|&b| b > 0 && b <= max);
-    v.sort_unstable();
-    v.dedup();
+/// Batch sizes decode graphs are captured for, up to `max`.
+fn graph_sizes(max: usize) -> Vec<usize> {
+    let mut v: Vec<usize> = [1, 2, 4, 8].into_iter().chain((16..=max).step_by(16)).filter(|&b| b <= max).collect();
     if v.last() != Some(&max) && max > 0 {
         v.push(max);
     }
@@ -73,7 +71,7 @@ impl CudaExecutor {
     /// inputs that write no KV.
     pub(crate) fn capture_graphs(&mut self) -> anyhow::Result<()> {
         let max = self.cfg.max_num_seqs.min(self.max_tokens);
-        let sizes = graph_sizes(max, &self.cfg.decode_menu);
+        let sizes = graph_sizes(max);
         self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.io.fill_src)?;
         for g in 0..self.groups.len() {
             self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.io.slots[g])?;
@@ -116,8 +114,8 @@ impl CudaExecutor {
 
     /// Writes the step's inputs to staging slot `k`, padded to `t_run` tokens and `ns_run`
     /// sampled rows, and queues their copies to the GPU. Returns the top-logprob count of each
-    /// sampled row.
-    pub(crate) fn stage(&mut self, plan: &BatchPlan, k: usize, t_run: usize, ns_run: usize) -> anyhow::Result<Vec<u32>> {
+    /// sampled row, and the slot's ranges of the step's fill sources and of sources that fill nothing.
+    pub(crate) fn stage(&mut self, plan: &BatchPlan, k: usize, t_run: usize, ns_run: usize) -> anyhow::Result<(Vec<u32>, [std::ops::Range<usize>; 2])> {
         fn put<T: Copy>(buf: &mut [T], at: &mut usize, vals: impl IntoIterator<Item = T>) -> std::ops::Range<usize> {
             let start = *at;
             for v in vals {
@@ -130,7 +128,9 @@ impl CudaExecutor {
         let pad = t_run - n;
         let mut tok_bt = vec![0i32; n];
         let mut sampled = Vec::new();
+        let (mut short, mut long) = (Vec::new(), Vec::new());
         for q in &plan.seqs {
+            if q.q_len < 8 { &mut short } else { &mut long }.extend(q.q_start as i32..(q.q_start + q.q_len) as i32);
             for i in 0..q.q_len {
                 tok_bt[(q.q_start + i) as usize] = q.bt_start as i32;
             }
@@ -157,6 +157,9 @@ impl CudaExecutor {
         let r_fill = put(b, &mut at, fill_src.into_iter().chain(std::iter::repeat_n(-1, pad)));
         let r_pos = put(b, &mut at, plan.positions.iter().map(|&x| x as i32).chain(std::iter::repeat_n(0, pad)));
         let r_bt = put(b, &mut at, tok_bt.into_iter().chain(std::iter::repeat_n(0, pad)));
+        let r_nofill = put(b, &mut at, std::iter::repeat_n(-1, t_run));
+        self.io.n_short = short.len() + pad;
+        let r_sel = put(b, &mut at, short.into_iter().chain(n as i32..t_run as i32).chain(long));
         let mut r_slots = Vec::new();
         let mut r_tables = Vec::new();
         for g in 0..self.groups.len() {
@@ -174,9 +177,10 @@ impl CudaExecutor {
         let r_top_p = put(f, &mut f_at, sampled.iter().map(|s| s.6).chain(std::iter::repeat_n(1.0, extra)));
         let r_seed = put(sl.u64s.host(), &mut 0, sampled.iter().map(|s| s.2).chain(std::iter::repeat_n(0, extra)));
         sl.i32s.to_device(st, r_ids, &mut self.io.token_ids)?;
-        sl.i32s.to_device(st, r_fill, &mut self.io.fill_src)?;
+        sl.i32s.to_device(st, r_fill.clone(), &mut self.io.fill_src)?;
         sl.i32s.to_device(st, r_pos, &mut self.io.positions)?;
         sl.i32s.to_device(st, r_bt, &mut self.io.tok_bt)?;
+        sl.i32s.to_device(st, r_sel, &mut self.io.sel)?;
         for g in 0..self.groups.len() {
             sl.i32s.to_device(st, r_slots[g].clone(), &mut self.io.slots[g])?;
             sl.i32s.to_device(st, r_tables[g].clone(), &mut self.io.tables[g])?;
@@ -200,7 +204,7 @@ impl CudaExecutor {
             }
             sl.allow.to_device(st, 0..sampled.len() * words, &mut self.io.allow)?;
         }
-        Ok(sampled.into_iter().map(|s| s.4).collect())
+        Ok((sampled.into_iter().map(|s| s.4).collect(), [r_fill, r_nofill]))
     }
 
     /// Queues `plan`: inputs, the forward pass (a graph replay for decode steps) and the copy of
@@ -211,6 +215,10 @@ impl CudaExecutor {
         let n = plan.num_tokens();
         let decode = n > 0 && plan.seqs.iter().all(|q| q.q_len == 1 && q.n_sample == 1);
         let graph = if decode { self.plan.graphs.iter().position(|(b, _)| *b >= n) } else { None };
+        // Probed steps run eagerly (at the graph's padded size, so the same kernels run) and
+        // untimed, and never under a base plan.
+        let has_kernel = self.base.is_none() && self.plan.pkg.get("attention_block_mass").is_ok();
+        let probe = if n > 0 { self.probe.due(&plan, has_kernel) } else { None };
         let (t_run, ns_run) = match graph {
             Some(i) => (self.plan.graphs[i].0, self.plan.graphs[i].0),
             None => (n, plan.num_sampled()),
@@ -218,32 +226,43 @@ impl CudaExecutor {
         let mut top = Vec::new();
         let mut timing = None;
         if n > 0 {
-            let tops = self.stage(&plan, k, t_run, ns_run)?;
+            let (tops, fills) = self.stage(&plan, k, t_run, ns_run)?;
             let phase = if decode { "decode" } else { "mixed" };
             let event = |x: &Self| x.stream.record_event(Some(TIMED));
+            // A/B replays: the first fills the input ids in place from the last step's samples,
+            // which its own sampling then overwrites, so the others fill nothing. Each replay
+            // copies its sources, so each is timed with the same copy.
+            let fill = |x: &mut Self, i: usize| x.slots[k].i32s.to_device(&x.stream, fills[(i > 0) as usize].clone(), &mut x.io.fill_src);
             timing = match (&self.base, graph) {
-                (Some(base), Some(i)) => {
-                    let (a, b) = (&base.graphs[i].1 .0, &self.plan.graphs[i].1 .0);
-                    let e0 = event(self)?;
-                    a.launch()?;
-                    let e1 = event(self)?;
-                    b.launch()?;
-                    let e2 = event(self)?;
-                    b.launch()?;
-                    let e3 = event(self)?;
-                    a.launch()?;
-                    Some(Timing::Ab { bucket: t_run, decode: true, events: [e0, e1, e2, e3, event(self)?] })
+                _ if probe.is_some() => {
+                    let st = std::sync::Arc::clone(&self.stream);
+                    self.probe.start(&st, probe.map_or(0, |p| p.0))?;
+                    let ran = self.forward(false, t_run, ns_run);
+                    self.probe.row = None;
+                    ran?;
+                    self.probe.queued(&st)?;
+                    None
+                }
+                (Some(_), Some(i)) => {
+                    let mut e = Vec::with_capacity(5);
+                    for (r, base) in [true, false, false, true].into_iter().enumerate() {
+                        e.push(event(self)?);
+                        fill(self, r)?;
+                        let plan = if base { self.base.as_ref().context("no base plan")? } else { &self.plan };
+                        plan.graphs[i].1 .0.launch()?;
+                    }
+                    e.push(event(self)?);
+                    Some(Timing::Ab { bucket: t_run, decode: true, events: e.try_into().ok().context("five events")? })
                 }
                 (Some(_), None) => {
-                    let e0 = event(self)?;
-                    self.forward(true, t_run, ns_run)?;
-                    let e1 = event(self)?;
-                    self.forward(false, t_run, ns_run)?;
-                    let e2 = event(self)?;
-                    self.forward(false, t_run, ns_run)?;
-                    let e3 = event(self)?;
-                    self.forward(true, t_run, ns_run)?;
-                    Some(Timing::Ab { bucket: t_run, decode: false, events: [e0, e1, e2, e3, event(self)?] })
+                    let mut e = Vec::with_capacity(5);
+                    for (r, base) in [true, false, false, true].into_iter().enumerate() {
+                        e.push(event(self)?);
+                        fill(self, r)?;
+                        self.forward(base, t_run, ns_run)?;
+                    }
+                    e.push(event(self)?);
+                    Some(Timing::Ab { bucket: t_run, decode: false, events: e.try_into().ok().context("five events")? })
                 }
                 (None, _) if self.times.is_none() => {
                     match graph {
@@ -300,7 +319,7 @@ impl CudaExecutor {
             }
             self.slots[k].done = Some(self.stream.record_event(None)?);
         }
-        self.queued.push_back(Queued { plan, slot: k, top, failed_loads, timing });
+        self.queued.push_back(Queued { plan, slot: k, top, failed_loads, timing, probe: probe.map(|p| p.1) });
         Ok(())
     }
 
@@ -317,6 +336,12 @@ impl CudaExecutor {
             for i in 0..ns {
                 sampled.push(Sampled { token: sl.tokens.view()[i] as u32, logprob: sl.logprobs.view()[i], top: q.top.get(i).cloned().unwrap_or_default() });
             }
+        }
+        if let Some(pos) = q.probe {
+            if let Some(e) = &self.slots[q.slot].done {
+                e.synchronize()?;
+            }
+            self.probe.finish(&mut self.attention, &self.spec, pos, self.cfg.block_size);
         }
         if let (Some(t), Some(times)) = (&q.timing, self.times.as_mut()) {
             match t {
@@ -340,17 +365,5 @@ impl CudaExecutor {
         let mut res = self.rows.finish(&q.plan, &sampled)?;
         res.failed_loads = q.failed_loads;
         Ok(res)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::graph_sizes;
-
-    #[test]
-    fn graph_sizes_are_the_menu_and_the_largest_batch() {
-        assert_eq!(graph_sizes(40, &[]), [1, 2, 4, 8, 16, 32, 40]);
-        assert_eq!(graph_sizes(64, &[64, 16, 16, 0, 256]), [16, 64]);
-        assert_eq!(graph_sizes(100, &[16, 64]), [16, 64, 100]);
     }
 }

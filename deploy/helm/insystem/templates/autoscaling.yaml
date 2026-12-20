@@ -1,0 +1,33 @@
+{{- with .Values.autoscaling }}
+{{- if .enabled }}
+{{- if not $.Values.router.enabled }}
+{{- fail "autoscaling needs router.enabled: the router follows engines through DNS as they scale" }}
+{{- end }}
+{{- if lt (int .minReplicas) 1 }}
+{{- fail "autoscaling.minReplicas must be at least 1: with no engine there is no load to scale up on" }}
+{{- end }}
+{{- if lt (int .maxReplicas) (int .minReplicas) }}
+{{- fail "autoscaling.maxReplicas must be at least autoscaling.minReplicas" }}
+{{- end }}
+{{- $name := include "insystem.name" $ }}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $name }}-engine
+  labels: {{- include "insystem.labels" $ | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: {{ $name }}-engine
+  minReplicaCount: {{ .minReplicas }}
+  maxReplicaCount: {{ .maxReplicas }}
+  triggers:
+    - type: prometheus
+      metricType: AverageValue
+      metadata:
+        serverAddress: {{ .prometheus.serverAddress | quote }}
+        query: {{ .prometheus.query | default (printf "sum(insystem_requests_in_flight{namespace=%q,pod=~%q})" $.Release.Namespace (printf "%s-engine-[0-9]+" $name)) | quote }}
+        threshold: {{ .targetInFlightPerEngine | quote }}
+{{- end }}
+{{- end }}

@@ -6,8 +6,8 @@
 //! inputs itself. Decode steps carry no token ids: the executor feeds each sequence the token it
 //! sampled last, so the core can schedule step N+1 before step N's tokens are known.
 //!
-//! The executor applies a delta in this order: `evicts`, `saves` and `loads` (block store
-//! traffic), `finished`, `new_seqs`, then computes `seqs`. Every submitted delta yields exactly
+//! The executor applies a delta in this order: `evicts`, `spills`, `saves` and `loads` (block
+//! store traffic), `finished`, `new_seqs`, then computes `seqs`. Every submitted delta yields exactly
 //! one [`StepResult`], in submission order.
 
 use serde::{Deserialize, Serialize};
@@ -64,11 +64,14 @@ pub struct SeqStep {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StepDelta {
     pub step: u64,
-    /// Store entries to drop.
+    /// Store entries to drop, from memory or disk.
     pub evicts: Vec<BlockHash>,
+    /// Store entries to move from memory to the disk tier; a save of one goes to disk directly.
+    pub spills: Vec<BlockHash>,
     /// Cache blocks to copy into the store.
     pub saves: Vec<BlockCopy>,
-    /// Store entries to copy into cache blocks, for the sequence that will use them.
+    /// Store entries, in memory or on disk, to copy into cache blocks, for the sequence that
+    /// will use them.
     pub loads: Vec<Load>,
     /// Sequences whose state the executor drops, before anything else in this delta.
     pub finished: Vec<RequestId>,
@@ -111,6 +114,8 @@ pub struct CacheSpec {
     pub groups: Vec<GroupSpec>,
     /// Entries the block store holds (0: no store). An entry is one block hash in every group.
     pub store_blocks: usize,
+    /// Entries the store's disk tier holds beyond `store_blocks` (0: none).
+    pub disk_blocks: usize,
     /// Names the model and everything that determines the KV bytes (dtype, layout, sharding).
     /// Block hashes are rooted at it, so caches with different fingerprints never share blocks.
     pub fingerprint: String,

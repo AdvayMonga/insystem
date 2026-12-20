@@ -50,7 +50,8 @@ pub struct KvCache {
     events: Vec<KvEvent>,
     /// Cached blocks of every group taken for reuse, with their parents.
     evicted: Vec<(BlockCopy, Option<BlockHash>)>,
-    evictions: u64,
+    /// Cached blocks taken for reuse in each group, since start.
+    pub evicted_blocks: Vec<u64>,
 }
 
 /// A prefix taken from the cache: its tables, and the entries to fill from the block store.
@@ -77,7 +78,7 @@ impl KvCache {
             publish_events: false,
             events: Vec::new(),
             evicted: Vec::new(),
-            evictions: 0,
+            evicted_blocks: vec![0; groups.len()],
         }
     }
 
@@ -101,14 +102,21 @@ impl KvCache {
             if gone.is_empty() {
                 continue;
             }
-            if g == self.primary {
-                self.evictions += gone.len() as u64;
-            }
+            self.evicted_blocks[g] += gone.len() as u64;
             if g == self.primary && self.publish_events {
                 self.events.push(KvEvent::BlockRemoved { block_hashes: gone.iter().map(|e| e.hash).collect(), medium: Medium::Device });
             }
             self.evicted.extend(gone.iter().filter(|e| !e.discard).map(|e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent)));
         }
+    }
+
+    /// The first full-attention group, which decides how far a prefix reaches.
+    pub fn primary(&self) -> usize {
+        self.primary
+    }
+
+    pub fn primary_blocks(&self) -> usize {
+        self.pools[self.primary].num_blocks()
     }
 
     pub fn num_groups(&self) -> usize {
@@ -131,6 +139,11 @@ impl KvCache {
     /// Blocks holding a cached prefix in each group.
     pub fn num_cached(&self) -> Vec<usize> {
         self.pools.iter().map(BlockPool::num_cached).collect()
+    }
+
+    /// Every cached block of every group, with its parent.
+    pub fn cached(&self) -> Vec<(BlockCopy, Option<BlockHash>)> {
+        self.pools.iter().enumerate().flat_map(|(g, p)| p.cached_blocks().into_iter().map(move |e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent))).collect()
     }
 
     pub fn reset_prefix_cache(&mut self) {
@@ -278,7 +291,7 @@ impl KvCache {
 
     /// Cached blocks of the primary group reused for something else so far.
     pub fn evictions(&self) -> u64 {
-        self.evictions
+        self.evicted_blocks[self.primary]
     }
 
     /// Takes the blocks no query at `pos` or later needs out of `tables` and returns them for

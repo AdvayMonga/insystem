@@ -53,6 +53,9 @@ pub struct ReplayArgs {
     /// Block store capacity in tokens (0: no store).
     #[arg(long, default_value_t = 0)]
     pub store_tokens: usize,
+    /// Capacity in tokens of the store's disk tier, behind its memory (0: none).
+    #[arg(long, default_value_t = 0)]
+    pub disk_tokens: usize,
     #[arg(long, default_value_t = 64)]
     pub max_num_seqs: usize,
     #[arg(long, default_value_t = 8192)]
@@ -69,6 +72,9 @@ pub struct ReplayArgs {
     pub router: Router,
     #[arg(long, value_enum, default_value_t = StoreScope::Engine)]
     pub store_scope: StoreScope,
+    /// Turn prefix caching off (vLLM's `--no-enable-prefix-caching`).
+    #[arg(long)]
+    pub no_prefix_caching: bool,
     /// Simulated time at which engine 0 fails: its cache and its own store are lost and its
     /// requests are sent again through the router.
     #[arg(long)]
@@ -460,6 +466,13 @@ pub struct SimReport {
     /// Output tokens in each simulated second, and each first token's time and wait.
     pub per_second: Vec<u64>,
     pub ttft_at: Vec<(f64, f64)>,
+    /// Blocks loaded from the store's memory and from its disk.
+    pub store_loads: u64,
+    pub disk_loads: u64,
+    /// Prompt blocks found in the cache, the store's memory, its disk, and nowhere.
+    pub lookups: [u64; 4],
+    /// Prompt tokens computed again after their cached copy was evicted.
+    pub recomputed_tokens: u64,
     /// Calls the setup's script failed, and the last failure.
     pub script_errors: u64,
     pub last_script_error: Option<String>,
@@ -497,8 +510,10 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             "store_scope": format!("{:?}", a.store_scope),
             "fail_at": a.fail_at,
             "concurrency": a.concurrency,
+            "prefix_caching": !a.no_prefix_caching,
             "kv_tokens": a.kv_tokens,
             "store_tokens": a.store_tokens,
+            "disk_tokens": a.disk_tokens,
             "max_gap_s": a.max_gap,
             "decode_reserve_tokens": a.decode_reserve_tokens,
             "setup": setup,
@@ -507,6 +522,10 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             "prompt_tokens": r.prompt_tokens,
             "cached_prompt_tokens": r.cached_tokens,
             "hit_rate": r.cached_tokens as f64 / r.prompt_tokens.max(1) as f64,
+            "store_loaded_blocks": r.store_loads,
+            "disk_loaded_blocks": r.disk_loads,
+            "lookup_blocks": {"device": r.lookups[0], "store": r.lookups[1], "disk": r.lookups[2], "miss": r.lookups[3]},
+            "recomputed_tokens": r.recomputed_tokens,
             "prefill_tokens_computed": r.prefill_tokens,
             "output_tokens": r.output_tokens,
             "preemptions": r.preemptions,
@@ -556,13 +575,14 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
         block_size,
         groups: vec![GroupSpec { kind: KvKind::Full, num_blocks: a.kv_tokens / block_size }],
         store_blocks: a.store_tokens / block_size,
+        disk_blocks: a.disk_tokens / block_size,
         fingerprint: "replay".into(),
     };
     let cfg = EngineConfig {
         max_num_seqs: a.max_num_seqs,
         max_num_batched_tokens: a.max_num_batched_tokens,
         max_model_len: a.max_model_len,
-        enable_prefix_caching: true,
+        enable_prefix_caching: !a.no_prefix_caching,
         eos_token_ids: vec![],
         num_speculative_tokens: 0,
         pipeline_depth: a.pipeline_depth.max(1),
@@ -570,14 +590,14 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
         decode_reserve_tokens: a.decode_reserve_tokens,
         save_finished: false,
     };
-    let shared = StoreIndex::handle(spec.store_blocks);
+    let shared = StoreIndex::handle(spec.store_blocks, spec.disk_blocks);
     let mut engines = Vec::with_capacity(a.engines);
     for _ in 0..a.engines.max(1) {
         let mut rows = Rows::new(block_size, 1);
         rows.drafter = Some(drafter(&a.cost.draft_shapes));
         let exec = SimExecutor { rows, spec: spec.clone(), cost: a.cost.clone(), clock: 0.0, busy: 0.0, last: 0.0, results: VecDeque::new(), finished_at: 0.0 };
         let store = match a.store_scope {
-            StoreScope::Engine => StoreIndex::handle(spec.store_blocks),
+            StoreScope::Engine => StoreIndex::handle(spec.store_blocks, spec.disk_blocks),
             StoreScope::Shared => shared.clone(),
         };
         let mut engine = Engine::with_store(cfg.clone(), exec, store)?;
@@ -773,6 +793,13 @@ pub fn simulate(sessions: &[Session], trace_block: usize, a: &ReplayArgs, setup:
         e2e,
         per_second,
         ttft_at,
+        store_loads: engines.iter().map(|e| e.sched.store_loads).sum(),
+        disk_loads: engines.iter().map(|e| e.sched.disk_loads).sum(),
+        lookups: {
+            let n = |f: fn(&insystem_core::kvstats::KvStats) -> u64| engines.iter().map(|e| f(&e.sched.kv_stats)).sum::<u64>();
+            [n(|k| k.lookup_device), n(|k| k.lookup_store), n(|k| k.lookup_disk), n(|k| k.lookup_miss)]
+        },
+        recomputed_tokens: engines.iter().map(|e| e.sched.kv_stats.recomputed_tokens).sum(),
         script_errors: engines.iter().map(|e| e.sched.policy().errors).sum(),
         last_script_error: engines.iter().find_map(|e| e.sched.policy().last_error.clone()),
     })
@@ -850,5 +877,29 @@ mod tests {
         a.cost.draft_shapes[side * (side - 1)] = 1;
         let wrong = simulate(&sessions, 16, &a, &setup).unwrap();
         assert_eq!(wrong.steps, none.steps);
+    }
+
+
+    /// With one sequence at a time each request waits for the one before; every wait and
+    /// step is recorded, and a prompt sent again computes one token in a mixed step.
+    #[test]
+    fn engine_records_queue_wait_and_step_tokens() {
+        let cost = Cli::parse_from(["x"]).cost;
+        let spec = CacheSpec { block_size: 4, groups: vec![GroupSpec { kind: KvKind::Full, num_blocks: 64 }], store_blocks: 0, disk_blocks: 0, fingerprint: "t".into() };
+        let exec = SimExecutor { rows: Rows::new(4, 1), spec: spec.clone(), cost, clock: 0.0, busy: 0.0, last: 0.0, results: VecDeque::new(), finished_at: 0.0 };
+        let cfg = EngineConfig { max_num_seqs: 1, max_num_batched_tokens: 64, max_model_len: 128, enable_prefix_caching: true, eos_token_ids: vec![], num_speculative_tokens: 0, pipeline_depth: 1, publish_kv_events: false, decode_reserve_tokens: 0, save_finished: false };
+        let mut e = Engine::new(cfg, exec).unwrap();
+        for id in 1..=3u64 {
+            e.add_request(Request { id, prompt: (1..=17).map(|t| t + id.min(2) as u32 * 100).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 3, ignore_eos: true, ..Default::default() } }).unwrap();
+        }
+        while e.has_work() {
+            e.step().unwrap();
+        }
+        let s = &e.stats;
+        assert_eq!(s.queue_wait.counts.iter().sum::<u64>(), 3);
+        // Per request a prefill (17, 17, then 1 token past request 2's cached 16), then two decodes.
+        assert_eq!((s.step_tokens_mixed.counts.iter().sum::<u64>(), s.step_tokens_mixed.sum), (3, 35.0));
+        assert_eq!((s.step_tokens_decode.counts.iter().sum::<u64>(), s.step_tokens_decode.sum), (6, 6.0));
+        assert!(e.sched.stalls.seqs > 0);
     }
 }

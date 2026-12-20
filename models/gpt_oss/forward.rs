@@ -56,13 +56,23 @@ pub struct Scratch {
 
 // KV partitions per (token, head) for split-K attention: enough blocks to fill the GPU at small
 // batches, one partition when the batch alone fills it.
-// Largest pure-decode batch routed to attention_dec_mma8.
-const MMA8_MAX_T: usize = 16;
-const MMA8_MIN_T: usize = 8;
-const PART_CAP: usize = 128 * 64 * 32;
 fn attn_parts(t: usize, nh: usize) -> usize {
     (8192 / (t * nh).max(1)).clamp(1, 16)
 }
+
+// Partitions launched for attention_fused4_bf16: as many as the partial buffers hold. The kernel
+// uses fewer of them on short contexts.
+fn fused_parts(t: usize, nh: usize) -> usize {
+    (8192 / (t * nh).max(1)).clamp(1, 128)
+}
+
+// Partitions launched for attention_decode_tc, one warp each.
+fn decode_parts(t: usize, nh: usize) -> usize {
+    (PARTIALS / (t * nh).max(1)).clamp(1, 128)
+}
+
+// Partitions the partial buffers hold when a step's rows are few.
+const PARTIALS: usize = 32768;
 
 // Buffers for steps of up to `t` tokens with up to `ns` sampled rows.
 pub fn scratch(st: &Arc<CudaStream>, spec: &ModelSpec, w: &Weights, t: usize, ns: usize) -> anyhow::Result<Scratch> {
@@ -92,9 +102,9 @@ pub fn scratch(st: &Arc<CudaStream>, spec: &ModelSpec, w: &Weights, t: usize, ns
         gsorted: st.alloc_zeros(t * top_k)?,
         gtiles: st.alloc_zeros(4 + 3 * ((t * top_k).div_ceil(64) + n_experts))?,
         gact: st.alloc_zeros(t * top_k * inter)?,
-        part_m: st.alloc_zeros((t * a.n_heads).max(PART_CAP))?,
-        part_l: st.alloc_zeros((t * a.n_heads).max(PART_CAP))?,
-        part_o: st.alloc_zeros((t * a.n_heads).max(PART_CAP) * a.head_dim)?,
+        part_m: st.alloc_zeros((t * a.n_heads).max(PARTIALS))?,
+        part_l: st.alloc_zeros((t * a.n_heads).max(PARTIALS))?,
+        part_o: st.alloc_zeros((t * a.n_heads).max(PARTIALS) * a.head_dim)?,
         tick: st.alloc_zeros(t * a.n_heads)?,
         inv_freq: st.clone_htod(&inv)?,
         rope_scale,
@@ -188,40 +198,44 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         let parts = attn_parts(t, nh as usize) as u32;
         let use4 = d == 64 && nh % nkv == 0 && (nh / nkv) % 4 == 0;
         let pw = if (nh / nkv) % 4 == 0 { 4 } else { nh / nkv };
-        if t >= 64 && !(ns == t && nh == nkv * 8) && d == 64 && nh % nkv == 0 && (1..=16).contains(&(nh / nkv)) {
+        // The prefill kernel shares each sequence's keys across a tile of its tokens, so it takes
+        // the sequences with 8 tokens or more and the split-K kernel the rest (decode rows).
+        let tc = t >= 64 && ns < t && d == 64 && use4 && (nh / nkv) <= 16;
+        let short = if tc { x.io.n_short.min(t) } else { t };
+        if short < t {
             let k = kernel(&st, pkg.get("attention_prefill_tc")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]).ptr(&x.v_cache[layer]);
             let k = match &lw.sinks {
                 Some(sinks) => k.ptr(sinks),
                 None => k.null(),
             };
-            unsafe { k.ptr_mut(&mut s.attn).int(t as i32).int(nh).int(nkv).int(bs).int(window).float(scale).run(Shape { grid: (tn.div_ceil(16), (nh / pw) as u32, 1), block: 32 * pw as u32, pdl: true }) }?;
-        } else if d == 64 && nh == nkv * 8 && ns == t && (MMA8_MIN_T..=MMA8_MAX_T).contains(&t) {
-            // small pure-decode batches: a3's attention_dec_mma8 (faster at <= 16 tokens)
-            let p8 = (32768 / (t * nh as usize).max(1)).clamp(1, 64).min((PART_CAP / (t.max(1) * nh as usize)).max(1)) as u32;
-            let k = kernel(&st, pkg.get("attention_dec_mma8")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]).ptr(&x.v_cache[layer]);
-            let k = match &lw.sinks {
-                Some(sinks) => k.ptr(sinks),
-                None => k.null(),
-            };
-            unsafe { k.ptr_mut(&mut s.part_m).ptr_mut(&mut s.part_l).ptr_mut(&mut s.part_o).ptr_mut(&mut s.attn).ptr_mut(&mut s.tick).int(nh).int(nkv).int(bs).int(window).float(scale).int(p8 as i32).run(Shape { grid: (tn, nkv as u32, p8), block: 128, pdl: true }) }?;
-        } else if d == 64 && nh == nkv * 8 {
-            let tt = t.max(1);
-            let mut dp = (4224 / (tt * nkv as usize)).clamp(1, 32);
-            if window > 0 { dp = dp.min(1); }
-            let dp = dp.min((PART_CAP / (tt * nh as usize)).max(1)) as u32;
+            unsafe { k.ptr_mut(&mut s.attn).int((t - short) as i32).int(nh).int(nkv).int(bs).int(window).float(scale).ptr(&x.io.sel).int(short as i32).run(Shape { grid: ((t - short).div_ceil(16) as u32, (nh / pw) as u32, 1), block: 32 * pw as u32, pdl: true }) }?;
+        }
+        if short == 0 {
+            // every token went to the prefill kernel
+        } else if d == 64 && nh == 8 * nkv && bs % 16 == 0 {
+            let parts = decode_parts(short, nh as usize) as u32;
             let k = kernel(&st, pkg.get("attention_decode_tc")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]).ptr(&x.v_cache[layer]);
+            let k = k.ptr_mut(&mut s.part_m).ptr_mut(&mut s.part_l).ptr_mut(&mut s.part_o).int(nh).int(nkv).int(bs).int(window).float(scale).int(parts as i32);
+            let k = if tc { k.ptr(&x.io.sel) } else { k.null() };
+            unsafe { k.run(Shape { grid: (short as u32, nkv as u32, parts), block: 32, pdl: true }) }?;
+            let k = kernel(&st, pkg.get("attention_decode_merge")?).ptr(&x.io.positions);
             let k = match &lw.sinks {
                 Some(sinks) => k.ptr(sinks),
                 None => k.null(),
             };
-            unsafe { k.ptr_mut(&mut s.part_m).ptr_mut(&mut s.part_l).ptr_mut(&mut s.part_o).ptr_mut(&mut s.attn).ptr_mut(&mut s.tick).int(nh).int(nkv).int(bs).int(window).float(scale).int(dp as i32).run(Shape { grid: (tn, nkv as u32, dp), block: 128, pdl: true }) }?;
+            let k = k.ptr(&s.part_m).ptr(&s.part_l).ptr(&s.part_o).ptr_mut(&mut s.attn).int(nh).int(window).int(parts as i32);
+            let k = if tc { k.ptr(&x.io.sel) } else { k.null() };
+            unsafe { k.run(Shape { grid: (short as u32, nh as u32, 1), block: 64, pdl: true }) }?;
         } else if use4 {
+            let fused = fused_parts(short, nh as usize) as u32;
             let k = kernel(&st, pkg.get("attention_fused4_bf16")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]).ptr(&x.v_cache[layer]);
             let k = match &lw.sinks {
                 Some(sinks) => k.ptr(sinks),
                 None => k.null(),
             };
-            unsafe { k.ptr_mut(&mut s.part_m).ptr_mut(&mut s.part_l).ptr_mut(&mut s.part_o).ptr_mut(&mut s.attn).ptr_mut(&mut s.tick).int(nh).int(nkv).int(bs).int(window).float(scale).int(parts as i32).run(Shape { grid: (tn, (nh / 4) as u32, parts), block: 128, pdl: true }) }?;
+            let k = k.ptr_mut(&mut s.part_m).ptr_mut(&mut s.part_l).ptr_mut(&mut s.part_o).ptr_mut(&mut s.attn).ptr_mut(&mut s.tick).int(nh).int(nkv).int(bs).int(window).float(scale).int(fused as i32);
+            let k = if tc { k.ptr(&x.io.sel) } else { k.null() };
+            unsafe { k.run(Shape { grid: (short as u32, (nh / 4) as u32, fused), block: 128, pdl: true }) }?;
         } else {
         unsafe {
             kernel(&st, pkg.get("attention_part_bf16")?)
@@ -251,6 +265,16 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         unsafe { k.ptr_mut(&mut s.attn).int(nh).int(d).int(parts as i32).run(Shape { grid: (tn, nh as u32, 1), block: 128, pdl: true }) }?;
         }
 
+        if let Some(row) = x.probe.row {
+            let at = (layer * x.probe.max_blocks) as i32;
+            let k = kernel(&st, pkg.get("attention_block_mass")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]);
+            let k = match &lw.sinks {
+                Some(sinks) => k.ptr(sinks),
+                None => k.null(),
+            };
+            unsafe { k.ptr_mut(&mut x.probe.mass).ptr_mut(&mut x.probe.sink).int(row).int(at).int(layer as i32).int(nh).int(nkv).int(d).int(bs).int(window).float(scale).run(Shape { grid: (nh as u32, 1, 1), block: 256, pdl: false }) }?;
+        }
+
         x.marks.op(&st, "o")?;
         if gemv_ok(t, x.spec.hidden, (nh * d) as usize) {
             unsafe { kernel(&st, pkg.get("gemv_bf16_mma")?).ptr(&s.attn).ptr(&lw.o).ptr_mut(&mut s.delta).int(t as i32).int(h).int(nh * d).int(1).run(Shape { grid: ((x.spec.hidden / 16) as u32, 1, 1), block: 256, pdl: true }) }?;
@@ -265,7 +289,7 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         let tc = {
             let Ffn::Moe { top_k, inter, .. } = &lw.ffn;
             let (pairs, i) = ((t * *top_k) as u32, *inter as i32);
-            (16..=256).contains(&pairs) && i % 64 == 0 && h % 64 == 0 && i / 32 <= 96 && h / 32 <= 96 && (h / 32) % 10 == 0 && (i / 32) % 10 == 0
+            (16..=128).contains(&pairs) && i % 64 == 0 && h % 64 == 0 && i / 32 <= 96 && h / 32 <= 96 && (h / 32) % 10 == 0 && (i / 32) % 10 == 0
         };
         if fast {
             unsafe { kernel(&st, pkg.get("add_bias_rmsnorm_q8_bf16")?).ptr_mut(&mut s.resid).ptr(&s.delta).ptr(obias).ptr(&lw.ffn_norm).ptr_mut(&mut s.normed).ptr_mut(&mut s.xq).ptr_mut(&mut s.xd).int(h).float(eps).int(tc as i32).run(rows1k) }?;
@@ -309,7 +333,7 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         } else if tc {
             let shape = Shape { grid: ((*inter as u32) / 32, *n_experts as u32, 1), block: 128, pdl: true };
             unsafe {
-                kernel(&st, pkg.get(if pairs > 64 { "moe_gate_up_swiglu_q8_tc_ord" } else { "moe_gate_up_swiglu_q8_tc" })?)
+                kernel(&st, pkg.get("moe_gate_up_swiglu_q8_tc")?)
                     .ptr(&s.xq)
                     .ptr(&s.xq2)
                     .ptr(&s.xd)
@@ -373,7 +397,7 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         if gg {
         } else if tc {
             let shape = Shape { grid: ((h as u32) / 64, *n_experts as u32, 1), block: 128, pdl: true };
-            unsafe { kernel(&st, pkg.get(if pairs > 64 { "moe_down_q8_tc_ord" } else { "moe_down_q8_tc" })?).ptr(&s.aq).ptr(&s.aq2).ptr(&s.ad).ptr(&s.topk_idx).ptr(down_blocks).ptr(down_scales).ptr(down_bias).ptr_mut(&mut s.expert_out).int(h).int(i).int(pairs as i32).run(shape) }?;
+            unsafe { kernel(&st, pkg.get("moe_down_q8_tc")?).ptr(&s.aq).ptr(&s.aq2).ptr(&s.ad).ptr(&s.topk_idx).ptr(down_blocks).ptr(down_scales).ptr(down_bias).ptr_mut(&mut s.expert_out).int(h).int(i).int(pairs as i32).run(shape) }?;
         } else if em {
             let shape = Shape { grid: ((h as u32).div_ceil(16), *n_experts as u32, 1), block: 256, pdl: true };
             unsafe { kernel(&st, pkg.get("moe_down_q8_em")?).ptr(&s.aq).ptr(&s.ad).ptr(&s.topk_idx).ptr(down_blocks).ptr(down_scales).ptr(down_bias).ptr_mut(&mut s.expert_out).int(h).int(i).int(pairs as i32).run(shape) }?;

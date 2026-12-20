@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, ensure};
 use insystem_gpu::cudarc::driver::{CudaSlice, CudaStream};
-use insystem_model::{mxfp4_pack, Activation, DType, FfnSpec, ModelSpec, Routing, WeightStore};
+use insystem_model::{mxfp4_pack, startup, Activation, DType, FfnSpec, ModelSpec, Routing, WeightStore};
 use rayon::prelude::*;
 
 pub enum Ffn {
@@ -70,13 +70,14 @@ fn mxfp4(st: &Arc<CudaStream>, store: &WeightStore, name: &str) -> anyhow::Resul
     let (w, shape) = store.f32(name)?;
     ensure!(shape.len() == 3 && shape[1] % 32 == 0, "`{name}` has shape {shape:?}, not [experts, in, out] with `in` a multiple of 32");
     let (n_in, n_out) = (shape[1], shape[2]);
-    let packed: Vec<_> = w
-        .par_chunks(n_in * n_out)
-        .map(|e| {
-            let rows: Vec<f32> = (0..n_out).flat_map(|o| (0..n_in).map(move |i| e[i * n_out + o])).collect();
-            mxfp4_pack(&rows)
-        })
-        .collect();
+    let packed: Vec<_> = startup::time("mxfp4_pack", || {
+        w.par_chunks(n_in * n_out)
+            .map(|e| {
+                let rows: Vec<f32> = (0..n_out).flat_map(|o| (0..n_in).map(move |i| e[i * n_out + o])).collect();
+                mxfp4_pack(&rows)
+            })
+            .collect()
+    });
     let (blocks, scales): (Vec<_>, Vec<_>) = packed.into_iter().unzip();
     Ok((st.clone_htod(&blocks.concat())?, st.clone_htod(&scales.concat())?))
 }

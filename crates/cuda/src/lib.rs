@@ -18,6 +18,7 @@
 
 mod forward;
 mod plan;
+mod probe;
 mod staging;
 mod store;
 
@@ -26,16 +27,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context};
+use insystem_core::attnstats::AttnStats;
 use insystem_core::kvcache::{plan_groups, KvBudget};
 use insystem_core::{BlockCopy, BlockStore, CacheSpec, Executor, GroupSpec, KvKind, OpTimes, Rows, StepDelta, StepResult};
 use insystem_gpu::cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use insystem_gpu::cudarc::driver::{result as cu, DevicePtr, DevicePtrMut};
 use insystem_gpu::{Gemm, HostBuf, KernelPackage};
-use insystem_model::{ModelSpec, WeightStore};
+use insystem_model::{startup, ModelSpec, WeightStore};
 
 use forward::StepIo;
 use plan::{Marks, Plan};
 use plan::Source;
+use probe::Probe;
 pub use plan::{BASE_MODEL_ID, GIT_SHA, MODEL_ID};
 use staging::{Queued, Slot, SLOTS};
 use store::DeviceStore;
@@ -52,11 +55,12 @@ pub struct CudaConfig {
     /// Device memory for the block store, which other processes on this machine can map (0: no
     /// store).
     pub kv_store_bytes: usize,
+    /// Disk for the block store's disk tier, behind its memory, and the directory it uses.
+    pub kv_disk_bytes: usize,
+    pub kv_disk_dir: Option<PathBuf>,
     pub block_size: usize,
     pub max_num_batched_tokens: usize,
     pub max_num_seqs: usize,
-    /// Batch sizes decode graphs are captured for; empty: 1, 2, 4, 8, then every 16.
-    pub decode_menu: Vec<usize>,
     pub max_model_len: usize,
     /// Time whole steps on the GPU, and every op of one step in eight.
     pub profile: bool,
@@ -87,6 +91,7 @@ pub struct CudaExecutor {
     /// The block store: a block's K and V for every layer of its group.
     block_store: Option<DeviceStore>,
     store_blocks: usize,
+    disk_blocks: usize,
     slots: Vec<Slot>,
     next_slot: usize,
     queued: VecDeque<Queued>,
@@ -99,6 +104,9 @@ pub struct CudaExecutor {
     /// Steps timed so far.
     steps_timed: u64,
     marks: Marks,
+    /// Where attention went, from periodic probes.
+    pub attention: AttnStats,
+    probe: Probe,
 }
 
 impl CudaExecutor {
@@ -110,7 +118,7 @@ impl CudaExecutor {
 
     pub fn load(dir: &Path, cfg: CudaConfig) -> anyhow::Result<Self> {
         let spec = insystem_model::hf::load_spec(dir)?;
-        let store = WeightStore::open_with(dir, cfg.lora.as_deref())?;
+        let store = startup::time("open", || WeightStore::open_with(dir, cfg.lora.as_deref()))?;
         let ctx = CudaContext::new(0).context("CUDA device 0")?;
         // One stream orders every copy and launch, so slices need no events of their own.
         unsafe { ctx.disable_event_tracking() };
@@ -124,9 +132,13 @@ impl CudaExecutor {
         // Every row of a step can be sampled: drafts are verified by sampling each of them.
         let max_sampled = t;
         let src = Source { stream: &stream, store: &store, spec: &spec, max_tokens: t, max_sampled };
-        let plan = Plan::current(&src, KernelPackage::load(&ctx, &cfg.kernels)?)?;
+        let pkg = KernelPackage::load(&ctx, &cfg.kernels)?;
+        let plan = startup::time("weights", || Plan::current(&src, pkg))?;
         let base = match &cfg.base_kernels {
-            Some(dir) => Some(Plan::base(&src, KernelPackage::load(&ctx, dir)?, &plan)?),
+            Some(dir) => {
+                let pkg = KernelPackage::load(&ctx, dir)?;
+                Some(startup::time("weights", || Plan::base(&src, pkg, &plan))?)
+            }
             None => None,
         };
         let max_blocks_per_seq = cfg.max_model_len.div_ceil(cfg.block_size) + 1;
@@ -140,6 +152,8 @@ impl CudaExecutor {
             slots: (0..num_groups).map(|_| stream.alloc_zeros(t)).collect::<Result<_, _>>()?,
             tables: (0..num_groups).map(|_| stream.alloc_zeros(cfg.max_num_seqs * max_blocks_per_seq)).collect::<Result<_, _>>()?,
             tok_bt: stream.alloc_zeros(t)?,
+            sel: stream.alloc_zeros(t)?,
+            n_short: 0,
             sample_rows: stream.alloc_zeros(max_sampled)?,
             temperature: stream.alloc_zeros(max_sampled)?,
             seeds: stream.alloc_zeros(max_sampled)?,
@@ -151,7 +165,7 @@ impl CudaExecutor {
             tokens_out: stream.alloc_zeros(max_sampled)?,
             logprobs_out: stream.alloc_zeros(max_sampled)?,
         };
-        let i32_len = 5 * t + num_groups * (t + cfg.max_num_seqs * max_blocks_per_seq) + 3 * max_sampled;
+        let i32_len = 6 * t + num_groups * (t + cfg.max_num_seqs * max_blocks_per_seq) + 3 * max_sampled;
         let slots = (0..SLOTS)
             .map(|_| -> anyhow::Result<Slot> {
                 Ok(Slot {
@@ -173,19 +187,26 @@ impl CudaExecutor {
             v
         });
         let entry_len: Vec<usize> = kinds.iter().map(|k| layers.iter().filter(|l| l.0 == *k).map(|l| l.1 / 2 * cfg.block_size).sum()).collect();
-        let store_blocks = cfg.kv_store_bytes / (2 * entry_len.iter().sum::<usize>());
-        let block_store = if store_blocks > 0 { Some(DeviceStore::new(&stream, store_blocks, entry_len)?) } else { None };
+        let entry_bytes = 2 * entry_len.iter().sum::<usize>();
+        let store_blocks = cfg.kv_store_bytes / entry_bytes;
+        let disk_blocks = if store_blocks > 0 && cfg.kv_disk_dir.is_some() { cfg.kv_disk_bytes / entry_bytes } else { 0 };
+        let disk = match &cfg.kv_disk_dir {
+            Some(d) if disk_blocks > 0 => Some(insystem_core::DiskTier::new(d)?),
+            _ => None,
+        };
+        let block_store = if store_blocks > 0 { Some(DeviceStore::new(&stream, store_blocks, entry_len, disk)?) } else { None };
+        let kv_start = std::time::Instant::now();
         let kv_cache_bytes = match cfg.kv_cache_bytes {
             Some(b) => b,
             None => {
-                // Room kept for cuBLAS workspaces and the decode graphs. The share counts this
-                // process's memory only, so engines can split a GPU.
+                // Room kept for cuBLAS workspaces and the decode graphs. The share counts the drop
+                // in free memory since load began, so engines splitting a GPU must start in turn.
                 const RESERVE: usize = 1 << 30;
                 let (free, total) = ctx.mem_get_info()?;
                 let budget = (total as f64 * cfg.gpu_memory_utilization) as usize;
                 let used = free_at_start.saturating_sub(free);
                 let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
-                ensure!(budget > used + RESERVE && free > 2 * RESERVE, "--gpu-memory-utilization {} leaves no room for the KV cache: this engine uses {:.1} GiB, {:.1} GiB of {:.1} GiB free", cfg.gpu_memory_utilization, gib(used), gib(free), gib(total));
+                ensure!(budget > used + RESERVE && free > 2 * RESERVE, "--gpu-memory-utilization {} leaves no room for the KV cache: this engine uses {:.1} GiB, {:.1} GiB of {:.1} GiB free (engines sharing a GPU must start one at a time)", cfg.gpu_memory_utilization, gib(used), gib(free), gib(total));
                 (budget - used - RESERVE).min(free - 2 * RESERVE)
             }
         };
@@ -198,10 +219,13 @@ impl CudaExecutor {
             k_cache.push(stream.alloc_zeros::<u16>(n)?);
             v_cache.push(stream.alloc_zeros::<u16>(n)?);
         }
+        startup::add("kv_cache", kv_start.elapsed());
         let fingerprint = format!("{}|{}|kv=bf16|layout=block,kv_head,slot,dim|block={}|shard=1", spec.name, store.content_id(), cfg.block_size);
-        let rows = Rows::new(cfg.block_size, groups.len());
+        let mut rows = Rows::new(cfg.block_size, groups.len());
+        rows.max_step_tokens = cfg.max_num_batched_tokens;
         let cuda_graphs = cfg.cuda_graphs;
         let times = (cfg.profile || cfg.base_kernels.is_some()).then(OpTimes::default);
+        let probe = Probe::new(&ctx, &stream, spec.layers.len(), max_blocks_per_seq)?;
         let mut x = Self {
             spec,
             stream,
@@ -220,6 +244,7 @@ impl CudaExecutor {
             rows,
             block_store,
             store_blocks,
+            disk_blocks,
             slots,
             next_slot: 0,
             queued: VecDeque::new(),
@@ -228,9 +253,11 @@ impl CudaExecutor {
             times,
             steps_timed: 0,
             marks: Marks::default(),
+            attention: AttnStats::default(),
+            probe,
         };
         if cuda_graphs {
-            x.capture_graphs().context("capturing decode graphs")?;
+            startup::time("cuda_graphs", || x.capture_graphs()).context("capturing decode graphs")?;
         }
         Ok(x)
     }
@@ -251,7 +278,7 @@ impl CudaExecutor {
     fn save(&mut self, c: &BlockCopy) -> anyhow::Result<()> {
         let spans = self.block_spans(c);
         let store = self.block_store.as_mut().context("save with no block store")?;
-        let Some(mut at) = store.slot_for_write(c.hash, c.group) else { return Ok(()) };
+        let Some(mut at) = store.slot_for_write(c.hash, c.group)? else { return Ok(()) };
         let st = &self.stream;
         for (l, r) in spans {
             let n = 2 * r.len();
@@ -265,11 +292,33 @@ impl CudaExecutor {
         store.queued_write()
     }
 
+    /// Copies block `c` from the KV cache to the store's disk tier, waiting for the stream.
+    fn save_to_disk(&mut self, c: &BlockCopy) -> anyhow::Result<()> {
+        let spans = self.block_spans(c);
+        let mut data = vec![0u16; 2 * spans.iter().map(|(_, r)| r.len()).sum::<usize>()];
+        self.stream.synchronize()?;
+        let mut off = 0;
+        for (l, r) in spans {
+            for cache in [&self.k_cache[l], &self.v_cache[l]] {
+                let view = cache.slice(r.clone());
+                let (src, _g) = view.device_ptr(&self.stream);
+                unsafe { cu::memcpy_dtoh_sync(&mut data[off..off + r.len()], src) }?;
+                off += r.len();
+            }
+        }
+        self.block_store.as_mut().context("save with no block store")?.write_disk(c.hash, c.group, data);
+        Ok(())
+    }
+
     /// Queues a copy of the store's entry for `c` into the KV cache; false if the store lacks
     /// it.
     fn load_block(&mut self, c: &BlockCopy) -> anyhow::Result<bool> {
         let spans = self.block_spans(c);
-        let Some(mut at) = self.block_store.as_ref().and_then(|s| s.slot_ptr(&c.hash, c.group)) else { return Ok(false) };
+        let Some(store) = self.block_store.as_ref() else { return Ok(false) };
+        let Some(mut at) = store.slot_ptr(&c.hash, c.group) else {
+            let Some(data) = store.read_disk(&c.hash, c.group) else { return Ok(false) };
+            return self.load_from_host(spans, &data);
+        };
         let st = &self.stream;
         for (l, r) in spans {
             let n = 2 * r.len();
@@ -283,6 +332,23 @@ impl CudaExecutor {
         Ok(true)
     }
 
+    /// Queues copies of an entry read from disk into the KV cache spans it fills.
+    fn load_from_host(&mut self, spans: Vec<(usize, std::ops::Range<usize>)>, data: &[u16]) -> anyhow::Result<bool> {
+        let st = &self.stream;
+        let mut off = 0;
+        for (l, r) in spans {
+            let n = r.len();
+            for cache in [&mut self.k_cache[l], &mut self.v_cache[l]] {
+                let Some(src) = data.get(off..off + n) else { return Ok(false) };
+                let mut view = cache.slice_mut(r.clone());
+                let (dst, _g) = view.device_ptr_mut(st);
+                // Pageable memory: the copy is staged before this returns, so `data` may go.
+                unsafe { cu::memcpy_htod_async(dst, src, st.cu_stream()) }?;
+                off += n;
+            }
+        }
+        Ok(true)
+    }
 }
 
 impl Executor for CudaExecutor {
@@ -295,7 +361,7 @@ impl Executor for CudaExecutor {
     }
 
     fn cache_spec(&self) -> CacheSpec {
-        CacheSpec { block_size: self.cfg.block_size, groups: self.groups.clone(), store_blocks: self.store_blocks, fingerprint: self.fingerprint.clone() }
+        CacheSpec { block_size: self.cfg.block_size, groups: self.groups.clone(), store_blocks: self.store_blocks, disk_blocks: self.disk_blocks, fingerprint: self.fingerprint.clone() }
     }
 
     /// Queues the step and returns; `wait` returns results in order.
@@ -308,7 +374,15 @@ impl Executor for CudaExecutor {
         for h in &delta.evicts {
             self.block_store.as_mut().context("evict with no block store")?.forget(h);
         }
+        for h in &delta.spills {
+            self.block_store.as_mut().context("spill with no block store")?.spill(h);
+        }
+        let spilled: std::collections::HashSet<_> = delta.spills.iter().collect();
         for c in &delta.saves {
+            if spilled.contains(&c.hash) {
+                self.save_to_disk(c)?;
+                continue;
+            }
             self.save(c)?;
         }
         let mut failed_loads = Vec::new();

@@ -21,6 +21,7 @@ mod metrics;
 mod reply;
 mod router;
 mod text;
+mod trace;
 mod transfer;
 mod vllm;
 
@@ -104,10 +105,6 @@ pub struct EngineArgs {
     pub lora: Option<PathBuf>,
     #[arg(long, default_value_t = 64)]
     pub max_num_seqs: usize,
-    /// Batch sizes decode steps run at, each padded up to the next one (`16,64,256`); empty: 1,
-    /// 2, 4, 8, then every 16. `max_num_seqs` is always one.
-    #[arg(long, value_delimiter = ',')]
-    pub decode_menu: Vec<usize>,
     /// The setup the engine starts with (JSON: `name`, `values`, `script`, `layout`); without it
     /// `serve` takes the library's current setup, and otherwise the default values answer. The
     /// sizes its layout names take the place of this command's.
@@ -126,8 +123,10 @@ pub struct EngineArgs {
     /// (serve only; 0 = never).
     #[arg(long, default_value_t = 300)]
     pub stall_timeout_s: u64,
-    #[arg(long, default_value_t = 512)]
-    pub max_num_batched_tokens: usize,
+    /// Tokens one step computes, prefill and decode together (2048 on CUDA, 512 on the CPU). The
+    /// plan may lower it and raise it back; buffers are sized for this value.
+    #[arg(long)]
+    pub max_num_batched_tokens: Option<usize>,
     /// Write one line per step to FILE: `decode,prefill_seqs,prefill_tokens,drafts,seconds`.
     #[arg(long)]
     pub step_log: Option<PathBuf>,
@@ -148,14 +147,26 @@ pub struct EngineArgs {
     /// Memory for the block store, which keeps KV blocks after the cache reuses them.
     #[arg(long, default_value_t = 0.0)]
     pub kv_store_gb: f64,
+    /// Disk for the block store's disk tier, which keeps the blocks its memory gives up;
+    /// needs `--kv-store-gb` and `--kv-disk-dir`.
+    #[arg(long, default_value_t = 0.0)]
+    pub kv_disk_gb: f64,
+    /// Directory of the disk tier, one per engine: entries already there are deleted at start.
+    #[arg(long)]
+    pub kv_disk_dir: Option<std::path::PathBuf>,
     /// `prefill`: keep each finished request's KV in the block store for decode engines to
     /// fetch (`GET /kv/blocks`); needs `--kv-store-gb`.
     #[arg(long, value_enum, default_value_t = Role::Both)]
     pub role: Role,
-    /// A prefill engine this engine may fetch KV from when a request names it in `x-kv-source`
-    /// (serve only); repeat for each.
+    /// An engine this engine may fetch KV from when a request names it in `x-kv-source` (serve
+    /// only): a prefill engine, or another engine behind the same router, whose moved sessions
+    /// resume from its KV while it drains. Repeat for each.
     #[arg(long = "kv-peer")]
     pub kv_peers: Vec<String>,
+    /// NAME:PORT whose resolved addresses are KV peers too, e.g. a headless service listing every
+    /// engine pod, draining ones included (serve only). Repeat for each.
+    #[arg(long = "kv-peer-dns", value_parser = router::name_port)]
+    pub kv_peer_dns: Vec<String>,
     /// Ranks the model is split over: attention heads and dense layers by tensor parallelism,
     /// experts by expert parallelism. Each rank gets `--kv-cache-gb` for its KV heads.
     #[arg(long, default_value_t = 1)]
@@ -220,7 +231,7 @@ fn laid_out(a: &EngineArgs, layout: &insystem_core::Layout, bytes_per_token: usi
     let gb = |tokens: usize| (tokens * bytes_per_token) as f64 / (1u64 << 30) as f64;
     let mut a = a.clone();
     a.max_num_seqs = layout.max_num_seqs.unwrap_or(a.max_num_seqs);
-    a.max_num_batched_tokens = layout.max_num_batched_tokens.unwrap_or(a.max_num_batched_tokens);
+    a.max_num_batched_tokens = layout.max_num_batched_tokens.or(a.max_num_batched_tokens);
     a.pipeline_depth = layout.pipeline_depth.or(a.pipeline_depth);
     a.kv_cache_gb = layout.kv_tokens.map(gb).or(a.kv_cache_gb);
     a.kv_store_gb = layout.store_tokens.map(gb).unwrap_or(a.kv_store_gb);
@@ -236,6 +247,8 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
         None => a.clone(),
     };
     anyhow::ensure!(a.role != Role::Prefill || a.kv_store_gb > 0.0, "--role prefill keeps KV in the block store: set --kv-store-gb");
+    anyhow::ensure!(a.kv_disk_gb <= 0.0 || (a.kv_store_gb > 0.0 && a.kv_disk_dir.is_some()), "--kv-disk-gb needs --kv-store-gb and --kv-disk-dir");
+    let kv_disk_bytes = (a.kv_disk_gb * (1u64 << 30) as f64) as usize;
     if a.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global();
         insystem_kernels::par::set_threads(a.threads);
@@ -245,13 +258,16 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
     let max_model_len = a.max_model_len.unwrap_or(limit);
     anyhow::ensure!(max_model_len <= limit, "--max-model-len {max_model_len} exceeds the model's limit of {limit} positions");
     let kv_cache_bytes = a.kv_cache_gb.map(|g| (g * (1u64 << 30) as f64) as usize);
+    let max_num_batched_tokens = a.max_num_batched_tokens.unwrap_or(if a.device == DeviceKind::Cuda { 2048 } else { 512 });
     let exec: Box<dyn Device> = match a.device {
         DeviceKind::Cpu => {
             let cfg = ExecutorConfig {
                 kv_cache_bytes: kv_cache_bytes.unwrap_or(3 << 30),
                 kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
+                kv_disk_bytes,
+                kv_disk_dir: a.kv_disk_dir.clone(),
                 block_size: a.block_size,
-                max_num_batched_tokens: a.max_num_batched_tokens,
+                max_num_batched_tokens,
                 max_num_seqs: a.max_num_seqs,
                 max_model_len,
                 matmul: a.matmul.clone(),
@@ -274,8 +290,10 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                     kv_cache_bytes,
                     gpu_memory_utilization: a.gpu_memory_utilization,
                     cuda_graphs: !a.no_cuda_graphs,
-                    kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize, block_size: a.block_size, max_num_batched_tokens: a.max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
-                    decode_menu: a.decode_menu.clone(),
+                    kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
+                    kv_disk_bytes,
+                    kv_disk_dir: a.kv_disk_dir.clone(),
+                    block_size: a.block_size, max_num_batched_tokens, max_num_seqs: a.max_num_seqs,
                     max_model_len,
                     profile: a.profile,
                     lora: a.lora.clone(),
@@ -312,7 +330,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
     let mut engine = Engine::new(
         EngineConfig {
             max_num_seqs: a.max_num_seqs,
-            max_num_batched_tokens: a.max_num_batched_tokens,
+            max_num_batched_tokens,
             max_model_len,
             enable_prefix_caching: !a.no_prefix_caching,
             eos_token_ids: eos,

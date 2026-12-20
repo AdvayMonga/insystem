@@ -27,17 +27,23 @@ library:
   pvc: ""
 
 engine:
-  replicas: 1
+  replicas: 1              # ignored when autoscaling is on
   # Engine settings, written to the engine's config file: flag names as keys, e.g.
   #   kv-cache-gb: 80
   #   kv-store-gb: 200
   #   max-num-seqs: 64
   config: {}
+  # Seconds a draining engine keeps serving its KV to the engines its sessions move to (needs
+  # `kv-store-gb`); below terminationGracePeriodSeconds less the longest request.
+  drainGraceSeconds: 30
   # Extra engine flags; they override `config`.
   args: []
   resources: {}
   nodeSelector: {}
   tolerations: []
+  # Seconds a stopping engine has to finish what it holds (D43) before it is killed. Keep it
+  # above the longest request, e.g. by setting `request-timeout-s` in `config` below it.
+  terminationGracePeriodSeconds: 120
 
 # One router holds the session table in memory, so it runs as a single replica.
 router:
@@ -48,3 +54,17 @@ router:
 service:
   type: ClusterIP
   port: 8000
+
+# Scale the engines with KEDA (installed separately) on the requests they hold (running or
+# queued), summed over all engines. Needs the router, which follows the engines through DNS. Turning it on for a running release resets the engines to 1 until KEDA scales.
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 4
+  # Requests per engine KEDA aims for; keep it below the engine's max-num-seqs (default 64).
+  targetInFlightPerEngine: 48
+  prometheus:
+    serverAddress: http://prometheus-server.monitoring.svc:80
+    # Default: sum(insystem_requests_in_flight{namespace="<ns>",pod=~"<release>-insystem-engine-[0-9]+"}).
+    # Set this if your Prometheus labels engine series differently.
+    query: ""

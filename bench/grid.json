@@ -1,0 +1,44 @@
+{
+  "serve": {"max_model_len": 131072, "max_num_seqs": 1024, "max_queued_requests": 8192, "gpu_memory_utilization": 0.9},
+  "recipes": {
+    "openai/gpt-oss-20b": {"vllm": "--max-cudagraph-capture-size 2048 --max-num-batched-tokens 8192 --stream-interval 20"}
+  },
+  "seed": 0,
+  "tiers": {
+    "quick": {"repeats": 1, "prompts_per_conc": 4},
+    "full": {"repeats": 3, "prompts_per_conc": 10}
+  },
+  "agentx": {
+    "scenario": "inferencex-agentx-mvp",
+    "dataset": "semianalysis_cc_traces_weka_062126",
+    "seed": 20260707,
+    "duration_s": 900,
+    "users": {"quick": [16, 64, 256], "full": [8, 16, 32, 64, 128, 256]}
+  },
+  "warmup": {"workload": "fixed", "isl": 1024, "osl": 64, "prompts_per_conc": 2, "concurrency": 64},
+  "shapes": {
+    "single_stream": {"workload": "fixed", "isl": 1024, "osl": 256, "prompts_per_conc": 32,
+                      "concurrency": {"full": [1]}},
+    "saturated": {"workload": "fixed", "isl": 1024, "osl": 1024,
+                  "concurrency": {"quick": [1, 64, 256, 1024], "full": [1, 4, 16, 64, 128, 256, 512, 1024]}},
+    "long_prompt_short_output": {"workload": "fixed", "isl": 8192, "osl": 64,
+                                 "concurrency": {"full": [1, 4, 16, 64]}},
+    "short_prompt_long_output": {"workload": "fixed", "isl": 512, "osl": 1024,
+                                 "concurrency": {"full": [16, 64, 128, 256, 512, 1024]}},
+    "shared_prefix_multi_turn": {"workload": "agentic", "prefix": 2048, "turns": 6, "turn_tokens": 256, "osl": 128,
+                                 "concurrency": {"full": [16, 64, 128, 256, 512]}},
+    "offline": {"workload": "fixed", "isl": 1024, "osl": 512, "prompts_per_conc": 1,
+                "concurrency": {"full": [2048]}},
+    "overload": {"workload": "fixed", "isl": 1024, "osl": 256, "prompts_per_conc": 1,
+                 "concurrency": {"full": [4096]}}
+  },
+  "profile": {
+    "input_len": 1024, "output_len": 256, "max_model_len": 8192,
+    "batch": {"quick": [1, 64, 256, 1024], "full": [1, 16, 64, 128, 256, 512, 1024]},
+    "context": {
+      "max_model_len": 131072, "max_num_seqs": 64, "output_len": 128,
+      "prompts": {"quick": [8], "full": [1, 8]},
+      "input_len": {"quick": [16384, 100000], "full": [1024, 16384, 65536, 100000]}
+    }
+  }
+}

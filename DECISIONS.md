@@ -52,7 +52,7 @@ nothing else needs to know which kind of token it is.
 Blocks of 16 tokens; a full block's id is a hash of its parent's hash and its tokens; freed
 blocks keep their hash and can be taken back by a later request with the same prefix.
 Allocation takes free blocks with no hash first, then free cached blocks lowest rank first,
-the earliest freed among equals; the rank is the setup's (D62), 0 by default, which is LRU.
+the earliest freed among equals; the rank is the setup's (D71), 0 by default, which is LRU.
 The hashing is vLLM V1's design and needs no tree. AgentX-style
 traffic (a long context re-sent every turn) is mostly prefix hits, so this is the first-order
 feature for that benchmark.
@@ -306,6 +306,16 @@ flight a prompt sent again was prefilled again (64 of ~800 tokens cached), where
 in 20 ms. Equal counts halve the tokens the cache holds for a model whose layers alternate, and
 every one of them can be resumed.
 
+**D67. The step's token budget is 2,048 on a GPU and belongs to the setup.** At 512 every
+admission stall under load was the budget: on an H200 with gpt-oss-20b, 1,024 clients of 1K
+prompts waited 54 s for a first token. A sweep without speculation (512 / 2,048 / 4,096 / 8,192):
+output at 1,024 clients 6.9K / 9.7K / 10.0K / 10.1K tokens/s with time per token 36 / 74 / 81 /
+83 ms; 8K prompts at 32 clients reached their first token in 13.1 / 6.5 / 1.3 / 1.1 s; 64 clients
+and fewer did not change. 2,048 takes most of the short-prompt gain; long prompts want more and
+pay for it in time per token, so a setup chooses each step's tokens (`step_tokens`, D71),
+bounded by the launch value because step buffers are sized for it (8,192 costs 6.6% of the KV
+cache). The CPU keeps 512: a chunk there holds decode rows far longer.
+
 ## Agentic traffic, measured
 
 **D33. Levers are ranked by replaying real agent traces through the real scheduler and KV cache
@@ -389,6 +399,47 @@ landing on a different token in each layout: the largest of one sample is a nois
 so it cannot be a tight gate, while the mean is stable and measures precision. A fixed 0.05
 remains the tolerance for references without a bf16 measurement (the f32 CPU executor).
 
+**D68. Decode rows attend on tensor cores, and a step's decode rows never go through the
+prefill kernel.** Measured on an H200 with gpt-oss-20b against vLLM (AgentX, 32 clients: time
+between tokens 171 ms against 10.6 ms):
+- The split-K decode kernel did scalar multiply-adds, 16 partitions at most: 16 rows at 100K
+  context took 48 ms a step. `attention_decode_tc` gives one warp to each (row, kv head,
+  partition): its 16 mma rows are the kv head's 8 query heads in bf16 and their rounding
+  remainders (the softmax weights likewise), keys come 16 at a time straight from the paged
+  cache, and a row takes one partition per 80 keys up to what the partial buffers hold.
+  `attention_decode_merge` combines the partitions (a merge inside the last warp cost more than
+  the launch). Step times, old to new: 16 rows at 100K 47.7 to 21.1 ms, 16 at 33K 18.8 to 10.2,
+  128 at 1K 14.5 to 12.2, 1 row at 1K to 100K unchanged within 0.2 ms.
+  At 16 rows and 100K it reads the cache at about 2.8 TB/s, so memory now bounds it.
+- A step of 64 tokens or more ran every token through the prefill kernel, which makes one pass
+  over a sequence's keys per distinct sequence in a 16-token tile: a decode row cost a whole
+  tile's pass, and decode-only steps of 64 rows cost more than 48. The executor now lists a
+  step's tokens as those of sequences with under 8 tokens, then the rest (`StepIo::sel`); the
+  decode kernel takes the first list and the prefill kernel tiles the second.
+- The prefill kernel divided by the block size for every 16 bytes it fetched; with a shift for
+  power-of-two block sizes its attention is 13% faster (64K prompt: 15.0K to 16.2K tokens/s).
+  Trying it showed what does not bound that kernel: fetching chunks further ahead, sharing a
+  chunk among more warps, and fewer instructions around the mma each changed nothing.
+- AgentX with this, D67 and D69, total tokens/s before, after and vLLM's: 8 clients 8.2K, 13.2K,
+  13.8K; 16 clients 14.2K, 19.3K, 19.3K; 32 clients 10.9K, 39.2K, 47.7K (first token 7.7 to
+  0.40 s, time between tokens 171 to 23.8 ms; vLLM 0.42 s, 10.6 ms); 64 clients 2.7K, 14.4K,
+  72.3K, where cold prefill of ~80K-token prompts at about 16K tokens/s is what is left.
+- The two decode kernels agree to one bf16 unit of the output (relative RMS 1e-4). The
+  equivalence check passes in every layout, but its largest-difference gate (D40) turns on one
+  token of the reference (prompt 5, token 11) whose log-probability moves by 0.05 to 0.26 with
+  the order of summation in either kernel: partitions of 80 or 96 keys pass, 48, 64 and 128
+  exceed the 0.238 limit by up to 0.02 in one to four layouts, at the same mean (0.012 to 0.016).
+
+**D70. A drafting row is charged the drafts rows have been feeding, not the most it may feed.**
+The step budget charged every row that may draft its token plus the setup's draft depth,
+so at depth 6 a 512-token step admitted 73 rows whether or not any of them had a draft to
+offer, and 256 clients of 1K prompts waited 34 s for a first token (2 s without speculation).
+The scheduler now charges the mean drafts per drafting row over recent steps, rounded up, once
+it has seen 64 such rows; since that is an estimate, the executor cuts a step's drafts to what
+its buffers hold (`Rows::max_step_tokens`). On an H200 with gpt-oss-20b at a 512-token budget
+and depth 6: 256 clients 5.5K to 7.8K output tokens/s, first token 34 to 11.8 s (measured on a
+build that also had D68, so part of the throughput is the decode kernel's).
+
 ## Serving as a product
 
 **D41. Chat replies are parsed in the model's own format, and structured output is a grammar
@@ -403,6 +454,14 @@ stay those of the unmodified model. A constrained sequence takes no draft tokens
 scheduled ahead of its last sample, since its next mask depends on that token; unconstrained
 sequences in the same batch keep both.
 
+**D69. A request ends in the engine when its client is gone, at any point.** A stream noticed
+a closed connection only when an event failed to send, and none is sent before the first token;
+a non-streamed request never noticed. On AgentX at 64 clients, 19 requests whose client had left
+were still prefilled one after another (first token after ~690 s, read by nobody). Each request
+now holds a guard that aborts it when its handler or stream task ends, and a stream waits on the
+connection as well as on the engine. On an H200: one prefilling and two queued 60K-token
+requests were gone within a second of their clients hanging up.
+
 **D42. Builds are portable and kernels are chosen at run time.** Binaries and images target
 x86-64-v3; AVX-512 and AMX kernels are registered with a support check and `auto` picks the
 best one the CPU has. A build for the build machine's CPU crashed on CI runners without
@@ -413,8 +472,8 @@ with 503, finishes what it holds, then closes; the router treats a 503 as an eng
 down and retries the request on another. A panic on any thread ends the process, so the
 supervisor restarts an engine rather than leaving a server without a working engine thread.
 
-**D44. Replaced by D62.** The engine still measures step times by rows and, in the shadow, how
-often the n-gram drafter would have been right; what it does with them is D62.
+**D44. Replaced by D71.** The engine still measures step times by rows and, in the shadow, how
+often the n-gram drafter would have been right; what it does with them is D71.
 
 **D45. Grammars bound whitespace, and the server is tested end to end on a random model.** A
 JSON grammar that allows any whitespace lets a model fill its output with it; a random-weight
@@ -662,7 +721,7 @@ another engine. So the compatibility is in the binary, not in a wrapper script:
 What does not carry over is stated, not hidden: one GPU, the model families of D39, no vision
 input, no LoRA.
 
-**D62. The engine's choices are a setup, loaded live, judged against a stated target, and found
+**D71. The engine's choices are a setup, loaded live, judged against a stated target, and found
 by search; no rule in the engine picks them.** What serves one kind of traffic best (how
 requests are gathered before admission, how many prompt tokens ride beside decode rows, draft
 depth) changes with the traffic, and a formula written for it is right for the cases its author
@@ -717,3 +776,90 @@ measured.
   kept of what lost.
 - **Deployment.** The library is a directory on a volume shared by the replicas; each replica
   runs its own loop. A new binary is the only thing that restarts a container.
+
+**D63. The router finds engines through DNS, so engines scale without restarting it.** The
+router's session table lives in its memory (D35), so a restart to change `--engine` flags
+places every session anew. With `--engines-dns NAME:PORT` it re-resolves NAME every 5 s; the
+chart points it at the engines' headless service, which lists only ready pods. A new address
+joins the pool and takes new sessions; an address no longer listed is treated as an engine
+that is down, so its sessions move on their next request, and it is used again if it returns.
+A failed lookup keeps the pool as it was, since one DNS error should not empty it. DNS rather
+than the Kubernetes API keeps the router free of a client library and RBAC, and works outside
+Kubernetes; the price is a delay of up to the poll plus the record TTL (CoreDNS: 5 s).
+
+**D64. A draining engine hands its sessions' KV to the engines they move to, over the
+disaggregation path** (extends D43, D53 and D63). Scale-down used to throw away every moved
+session's context, which for agent sessions is the whole prompt again on the next turn. Now:
+- On SIGTERM the engine saves every block its cache holds to its store, and from then on each
+  finished request's blocks (as a prefill engine does), before it answers the first 503. It then
+  drains as before, and keeps serving `/kv/*` for `--drain-grace-s` after its last request.
+- The first request of a session the router moves off an engine carries `x-kv-source` naming
+  it, unless that engine was found unreachable; a prefill engine's KV wins, holding the whole
+  prompt. A draining engine usually leaves DNS (D63) before a request sees its 503, so leaving
+  counts as well as a 503 or 429. The new engine fetches the prefix as in D53 and admits it as a
+  store hit.
+- Trust: an engine fetches only from its `--kv-peer`s, or from `http://IP:PORT` when
+  `--kv-peer-dns NAME:PORT` resolves to that address, looked up once per handoff. The router
+  knows DNS engines by IP, so names would not match. The chart points it at a second headless
+  service, `NAME-engine-peers`, that publishes not-ready pods, so a draining engine stays
+  trusted while the router's service lists ready pods only.
+- Every failure (no store, the old engine gone, blocks evicted, a layout mismatch) computes the
+  prompt, as before. A pod that died without draining also leaves DNS and is named; the fetch
+  costs at most the 2 s connect timeout, once per moved session.
+- Needs `--kv-store-gb` (with a disk tier, D65, plus `--kv-disk-gb`) large enough for the
+  cache; a smaller store keeps the most recently used blocks (saved least recent first).
+  Without a store the engine skips the grace period. The grace period is bounded by the pod's
+  termination grace period less the longest request; the chart defaults it to 30 s.
+
+**D65. The block store has a local-disk tier behind its memory** (`--kv-disk-gb`,
+`--kv-disk-dir`). Agent sessions pause for minutes between turns, longer than host memory can
+keep every session's context; LMCache and SGLang's HiCache put local disk (or NVMe) behind host
+memory for the same reason. The tier extends D31 rather than adding a path beside it:
+- The core's index has two LRU tiers. Memory's least recently used entry moves to disk (the
+  delta's `spills`, applied after `evicts` and before `saves` so the slots are free; an entry
+  spilled in the step that saves it goes from the cache straight to disk, so a prefill engine
+  saving a prompt larger than memory keeps all of it); disk's least recently used entry is
+  dropped. A prefix hit on a disk entry is an ordinary `loads`
+  entry: the executor reads memory, else disk. A save or import to an entry on disk brings the
+  whole entry back to memory, so a window group saved before its full-attention group is kept.
+- One file per entry (block hash, group) with a checksum, written by a background thread, so
+  the step loop never waits for the disk; entries still queued are read from memory, and past
+  1 GiB queued new spills are dropped. A missing or corrupt file reads as absent: the load fails
+  and the sequence recomputes, as any failed load does. The directory's entries are deleted at
+  start: no persistence across restarts, so each engine needs its own directory.
+- Entries on disk cannot be mapped by a peer, so a store-to-store fetch (D53) stops at the first
+  of them, or past what this engine's store memory holds, and takes the rest of the prefix as
+  bytes (`POST /kv/blocks`), which reads disk. A copy first frees the memory it writes to. An
+  import is indexed and written a memory-sized chunk at a time, so a prefix longer than the
+  decode engine's memory spills to its own disk instead of being dropped. A drain (D64) saves
+  through the same index, so a cache larger than memory spills to disk too, up to the 1 GiB
+  queue: the cache is saved in one step, faster than a disk writes.
+- Events carry `medium: disk`; a spill is a `BlockRemoved` from the store and a `BlockStored` on
+  disk. `/metrics` has entries per tier, disk usage, and blocks loaded per tier (successful
+  loads). Disk write failures are not counted yet: they show only as lost hits.
+- On a GPU the store is device memory, so a spill copies to the host and a disk load
+  copies host to device; both synchronize the stream, and are unmeasured on a GPU so far.
+- Replay of 64 synthetic 12-turn sessions (16 at once, 40k-token cache, 20k-token store): hit
+  rate 0.38 without the disk tier, 0.89 with 200k tokens of disk. The simulator charges disk
+  loads as host loads, so its time to first token is optimistic.
+
+**D66. The live kernel check (D12) assumes the candidate kernel is adversarial.** YAKK (HUD's
+kernel grading research) found that kernel checks are fooled by candidates that leave stale
+results in a reused buffer, return constants, read only part of the input, or are right only on
+the probe they were tried on. The CPU check closes each:
+- Before every probe pass the working buffers in `Bufs` (activations, logits) are filled with
+  NaN, so a kernel that does not write its output yields NaN, and a NaN anywhere in the logits
+  fails the check (before, `f32::max` skipped NaN, so an all-NaN result passed). The current
+  kernels' pass sizes the buffers first, so the candidate's passes see NaN throughout; MoE
+  scratch outside `Bufs` is not poisoned.
+- The probe batch is three sequences of different lengths and token ids (48, 29, 11 tokens, in
+  their own reserved KV blocks), and every sequence's last-row logits are compared, so a kernel
+  that ignores part of its input or returns a constant differs on some row.
+- The candidate runs the probe twice and each run must match the current kernels', so a kernel
+  right only on its first call fails.
+The metric and tolerance are unchanged: max abs difference over all rows relative to the
+largest logit, default 1e-2. Unit tests swap in a matmul that writes nothing, attention that
+reads only the first sequence, and attention right only on its first pass, and check each is
+rejected. Not covered: the probes are shorter than any sliding window, so a kernel that
+mishandles the window passes; probing past a 4096-token window on the CPU costs too much for
+a check that runs on every swap.

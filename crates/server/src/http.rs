@@ -2,8 +2,10 @@
 //! `/v1/models`, `/health` (alive), `/ready` (taking requests), `/metrics` (Prometheus), `/stats` (JSON), `/admin/kernels` to
 //! switch kernels on the live engine, and `/kv/events` and `/kv/info` for cache-aware routers.
 //!
-//! On SIGTERM or Ctrl-C the server drains: `/ready` and new generation requests answer 503 (a
-//! router sends them elsewhere), requests in flight finish, then it exits.
+//! On SIGTERM or Ctrl-C the server drains: it saves its cached KV to the block store, `/ready`
+//! and new generation requests answer 503 (a router sends them elsewhere, naming this engine in
+//! `x-kv-source`), requests in flight finish, the KV routes keep answering for
+//! `--drain-grace-s`, then it exits.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -17,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use insystem_core::{Constraint, Request, RequestOutput, SamplingParams, Setup};
+use insystem_model::startup;
 use serde_json::{json, Value};
 use tokio::sync::mpsc as amp;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -128,16 +131,22 @@ pub struct ServeArgs {
     /// `INSYSTEM_SETUP` names its file, for an engine started in this one's place to take.
     #[arg(long)]
     swap_command: Option<String>,
+    /// Seconds a draining engine keeps serving its KV to peers after its last request, so moved
+    /// sessions resume from it; keep below the pod's termination grace period.
+    #[arg(long, default_value_t = 0)]
+    drain_grace_s: u64,
 }
 
 pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
     let addr = opts.addr;
-    let dir = crate::hub::resolve(&args.model, opts.download_dir.clone(), &opts.revision, true)?;
+    let grace = opts.drain_grace_s;
+    let dir = startup::time("resolve", || crate::hub::resolve(&args.model, opts.download_dir.clone(), &opts.revision, true))?;
     // A Hugging Face id is the model's name; a directory is named by its last part.
     let name = if dir == args.model { dir.file_name().map_or("model".into(), |s| s.to_string_lossy().to_string()) } else { args.model.to_string_lossy().to_string() };
     args.model = dir;
     if let Some(l) = &args.lora {
-        args.lora = Some(crate::hub::resolve(l, opts.download_dir.clone(), "main", true)?);
+        args.lora = Some(startup::time("resolve", || crate::hub::resolve(l, opts.download_dir.clone(), "main", true))?);
     }
     let names = if opts.served_model_name.is_empty() { vec![name] } else { opts.served_model_name };
     let chat_template = match opts.chat_template {
@@ -149,10 +158,10 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
         None => None,
     };
     let text_dir = match &opts.tokenizer {
-        Some(t) => crate::hub::resolve(t, opts.download_dir.clone(), "main", false)?,
+        Some(t) => startup::time("resolve", || crate::hub::resolve(t, opts.download_dir.clone(), "main", false))?,
         None => args.model.clone(),
     };
-    let codec = match TextCodec::load(&text_dir) {
+    let codec = match startup::time("tokenizer", || TextCodec::load(&text_dir)) {
         Ok(c) => Some(c.with_chat_template(chat_template)),
         Err(e) => {
             log::warn("no tokenizer; prompts must be token id arrays", json!({"error": e.to_string()}));
@@ -169,7 +178,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let engine = crate::build_engine(&args, true)?;
     let max_model_len = engine.sched.cfg.max_model_len;
     let spec = engine.exec.spec();
-    let grammars = match codec.as_ref().map(|_| Grammars::new(&text_dir.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids)) {
+    let grammars = match startup::time("grammars", || codec.as_ref().map(|_| Grammars::new(&text_dir.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids))) {
         Some(Ok(g)) => Some(g),
         Some(Err(e)) => {
             log::warn("no structured output", json!({"error": e.to_string()}));
@@ -195,7 +204,10 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let engine = engine_thread::spawn(engine, opts.record || adapt.is_some(), stall, asked);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let api_key = opts.api_key.filter(|k| !k.is_empty());
-    let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?, api_key.as_deref())?;
+    let info = rt.block_on(engine.kv_info())?;
+    // Without a store there is no KV to serve peers.
+    let grace = if info.store_blocks > 0 { grace } else { 0 };
+    let transfer = Transfer::new(&args.kv_peers, &args.kv_peer_dns, &info, api_key.as_deref())?;
     let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer, target, adapt: status.clone(), library });
     rt.block_on(async move {
         if let Some((cfg, status)) = adapt.zip(status) {
@@ -222,12 +234,21 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
             .route("/metrics", get(metrics))
             .merge(keyed)
             .layer(axum::middleware::from_fn_with_state(app.clone(), count_responses))
+            .layer(axum::middleware::from_fn(crate::trace::layer))
             .with_state(app.clone());
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         log::info("serving", json!({"addr": addr}));
+        // From here /ready answers: each stage's seconds (weights and kv_cache overlap), then the total since serve began.
+        let mut stages: serde_json::Map<String, Value> = startup::take().into_iter().map(|(n, s)| (format!("{n}_s"), json!((s * 1000.0).round() / 1000.0))).collect();
+        stages.insert("ready_s".into(), json!((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0));
+        log::info("startup", Value::Object(stages));
         let drained = async move {
                 shutdown_signal().await;
                 log::info("draining", Value::Null);
+                // Saved before the first 503, so a peer that request moves to finds the KV.
+                if let Ok(Err(e)) = app.engine.save_cached().await {
+                    log::warn("could not save the cache for peers", json!({"error": format!("{e:#}")}));
+                }
                 app.draining.store(true, Ordering::Relaxed);
                 // Keep answering (503 to new work) until the engine has finished what it holds;
                 // then the server stops accepting and waits for responses still being written.
@@ -236,6 +257,14 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
                     let idle = app.engine.stats().await.map_or(true, |s| s["running"] == 0 && s["waiting"] == 0);
                     if idle {
                         break;
+                    }
+                }
+                if grace > 0 {
+                    log::info("serving kv to peers before exiting", json!({"seconds": grace}));
+                    // A second signal ends it early.
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(grace)) => {}
+                        _ = shutdown_signal() => {}
                     }
                 }
             };
@@ -580,6 +609,25 @@ pub(crate) async fn recv_until(rx: &mut amp::UnboundedReceiver<RequestOutput>, d
     }
 }
 
+/// `recv_until` for a stream: also ends, with `Ok(None)`, when the client has gone.
+pub(crate) async fn recv_or_gone(rx: &mut amp::UnboundedReceiver<RequestOutput>, deadline: Option<tokio::time::Instant>, client: &amp::UnboundedSender<Event>) -> Result<Option<RequestOutput>, ()> {
+    tokio::select! {
+        next = recv_until(rx, deadline) => next,
+        _ = client.closed() => Ok(None),
+    }
+}
+
+/// Aborts its requests when dropped: a handler or stream task ending early means the client left.
+pub(crate) struct AbortOnDrop(pub EngineHandle, pub std::ops::Range<u64>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for id in self.1.clone() {
+            self.0.abort(id);
+        }
+    }
+}
+
 /// A chat message (`message` or a stream's `delta`) for some of a reply.
 fn chat_delta(deltas: &[Delta], calls: &mut usize, rid: &str) -> Value {
     let (mut reasoning, mut content, mut tool_calls) = (String::new(), String::new(), Vec::new());
@@ -646,6 +694,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     app.transfer.fetch_prefix(&app.engine, &headers, &prompt, cache_salt.as_deref()).await;
     let (tx, mut rx) = amp::unbounded_channel::<RequestOutput>();
     let mut choices = Vec::with_capacity(n);
+    let gone = AbortOnDrop(app.engine.clone(), id0..id0 + n as u64);
     for (i, setup) in setups.into_iter().enumerate() {
         let id = id0 + i as u64;
         let mut params = params.clone();
@@ -667,7 +716,7 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let rid = format!("{}-{id0}", if is_chat { "chatcmpl" } else { "cmpl" });
     let call_ids: Vec<String> = (0..n).map(|i| if i == 0 { rid.clone() } else { format!("{rid}-{i}") }).collect();
     let model = app.model.clone();
-    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), session, n_prompt);
+    let mut track = Tracker::new(app.metrics.clone(), rid.clone(), crate::trace::id(&headers), session, &prompt);
     let deadline = app.timeout.map(|t| tokio::time::Instant::now() + t);
     let timeout_msg = format!("request timed out after {}s", app.timeout.map_or(0, |t| t.as_secs()));
     let usage = move |choices: &[Choice]| {
@@ -723,11 +772,12 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let chunk_obj = if is_chat { "chat.completion.chunk" } else { "text_completion" };
     let app2 = app.clone();
     tokio::spawn(async move {
+        let _gone = gone;
         let decode = |ids: &[u32], keep: bool| app2.codec.as_ref().map(|c| c.decode_with(ids, keep)).unwrap_or_default();
         let mut numbered = vec![0usize; n];
         let mut first = vec![true; n];
         while choices.iter().any(|c| c.finish.is_none()) {
-            let Ok(next) = recv_until(&mut rx, deadline).await else {
+            let Ok(next) = recv_or_gone(&mut rx, deadline, &etx).await else {
                 abort_all(&app2, &choices);
                 track.finish("timeout");
                 let _ = etx.send(Event::default().data(json!({"error": {"message": timeout_msg, "type": "timeout"}}).to_string()));

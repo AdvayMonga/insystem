@@ -13,7 +13,7 @@ data:
     {{- . | nindent 4 }}
   {{- end }}
 ---
-# Engines as a StatefulSet behind a headless service: each has a stable name the router addresses.
+# Engines as a StatefulSet behind a headless service, which lists each ready engine for the router.
 apiVersion: v1
 kind: Service
 metadata:
@@ -28,6 +28,22 @@ spec:
     - name: http
       port: 8000
 ---
+# Every engine pod, ready or not, so a draining engine stays a trusted KV peer (D64).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "insystem.name" . }}-engine-peers
+  labels: {{- include "insystem.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "insystem.labels" . | nindent 4 }}
+    app.kubernetes.io/component: engine
+  ports:
+    - name: http
+      port: 8000
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -35,7 +51,9 @@ metadata:
   labels: {{- include "insystem.labels" . | nindent 4 }}
 spec:
   serviceName: {{ include "insystem.name" . }}-engine
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.engine.replicas }}
+  {{- end }}
   podManagementPolicy: Parallel
   selector:
     matchLabels:
@@ -52,7 +70,7 @@ spec:
         {{- include "insystem.labels" . | nindent 8 }}
         app.kubernetes.io/component: engine
     spec:
-      terminationGracePeriodSeconds: 120
+      terminationGracePeriodSeconds: {{ .Values.engine.terminationGracePeriodSeconds }}
       containers:
         - name: engine
           image: {{ include "insystem.image" . }}
@@ -69,6 +87,9 @@ spec:
             {{- if .Values.library.pvc }}
             - --library=/library
             {{- end }}
+            # Sessions moved off a draining engine resume from its KV (D64); needs kv-store-gb.
+            - --kv-peer-dns={{ include "insystem.name" . }}-engine-peers:8000
+            - --drain-grace-s={{ .Values.engine.drainGraceSeconds }}
             {{- if eq .Values.device "cuda" }}
             - --device=cuda
             - --kernels=/opt/insystem/kernels
