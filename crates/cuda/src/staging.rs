@@ -128,7 +128,9 @@ impl CudaExecutor {
         let pad = t_run - n;
         let mut tok_bt = vec![0i32; n];
         let mut sampled = Vec::new();
+        let (mut short, mut long) = (Vec::new(), Vec::new());
         for q in &plan.seqs {
+            if q.q_len < 8 { &mut short } else { &mut long }.extend(q.q_start as i32..(q.q_start + q.q_len) as i32);
             for i in 0..q.q_len {
                 tok_bt[(q.q_start + i) as usize] = q.bt_start as i32;
             }
@@ -156,6 +158,8 @@ impl CudaExecutor {
         let r_pos = put(b, &mut at, plan.positions.iter().map(|&x| x as i32).chain(std::iter::repeat_n(0, pad)));
         let r_bt = put(b, &mut at, tok_bt.into_iter().chain(std::iter::repeat_n(0, pad)));
         let r_nofill = put(b, &mut at, std::iter::repeat_n(-1, t_run));
+        self.io.n_short = short.len() + pad;
+        let r_sel = put(b, &mut at, short.into_iter().chain(n as i32..t_run as i32).chain(long));
         let mut r_slots = Vec::new();
         let mut r_tables = Vec::new();
         for g in 0..self.groups.len() {
@@ -176,6 +180,7 @@ impl CudaExecutor {
         sl.i32s.to_device(st, r_fill.clone(), &mut self.io.fill_src)?;
         sl.i32s.to_device(st, r_pos, &mut self.io.positions)?;
         sl.i32s.to_device(st, r_bt, &mut self.io.tok_bt)?;
+        sl.i32s.to_device(st, r_sel, &mut self.io.sel)?;
         for g in 0..self.groups.len() {
             sl.i32s.to_device(st, r_slots[g].clone(), &mut self.io.slots[g])?;
             sl.i32s.to_device(st, r_tables[g].clone(), &mut self.io.tables[g])?;
