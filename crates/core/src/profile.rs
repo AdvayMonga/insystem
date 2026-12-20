@@ -106,6 +106,9 @@ pub struct Plan {
     #[serde(default)]
     pub version: u64,
     pub num_speculative_tokens: usize,
+    /// Tokens one step may compute, prefill and decode together; capped at the launch value.
+    #[serde(default)]
+    pub max_num_batched_tokens: Option<usize>,
     /// Kernels to switch to, checked on a probe batch before they are used.
     #[serde(default)]
     pub matmul: Option<String>,
@@ -133,7 +136,7 @@ const TRIAL_GAIN: f64 = 1.25;
 /// larger ones: then a depth is tried if right drafts would pay well, so the next profile has
 /// its cost.
 pub fn plan(p: &WorkloadProfile, current: usize) -> Plan {
-    let keep = Plan { version: 0, num_speculative_tokens: current, matmul: None, attention: None, expected: None };
+    let keep = Plan { version: 0, num_speculative_tokens: current, max_num_batched_tokens: None, matmul: None, attention: None, expected: None };
     if p.draft_samples() < MIN_DRAFTS || p.decode_steps == 0 {
         return keep;
     }

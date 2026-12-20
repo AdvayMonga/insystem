@@ -169,6 +169,7 @@ impl Metrics {
         gauge("insystem_kv_disk_usage_ratio", "Share of the disk tier's entries in use.", if f("kv_disk_capacity") > 0.0 { f("kv_disk_entries") / f("kv_disk_capacity") } else { 0.0 });
         gauge("insystem_plan_version", "Plans applied since start.", stats.pointer("/plan/version").and_then(Value::as_f64).unwrap_or(0.0));
         gauge("insystem_plan_speculative_tokens", "Draft tokens per step in the current plan.", stats.pointer("/plan/num_speculative_tokens").and_then(Value::as_f64).unwrap_or(0.0));
+        gauge("insystem_plan_max_batched_tokens", "Tokens one step may compute in the current plan.", stats.pointer("/plan/max_num_batched_tokens").and_then(Value::as_f64).unwrap_or(0.0));
         let arr = |k: &str| stats.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
         let _ = writeln!(out, "# HELP insystem_kv_group_usage_ratio Share of a KV group's blocks in use.\n# TYPE insystem_kv_group_usage_ratio gauge");
         for (g, (t, free)) in arr("kv_total_blocks").iter().zip(arr("kv_free_blocks")).enumerate() {
