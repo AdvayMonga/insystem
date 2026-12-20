@@ -402,6 +402,14 @@ stay those of the unmodified model. A constrained sequence takes no draft tokens
 scheduled ahead of its last sample, since its next mask depends on that token; unconstrained
 sequences in the same batch keep both.
 
+**D69. A request ends in the engine when its client is gone, at any point.** A stream noticed
+a closed connection only when an event failed to send, and none is sent before the first token;
+a non-streamed request never noticed. On AgentX at 64 clients, 19 requests whose client had left
+were still prefilled one after another (first token after ~690 s, read by nobody). Each request
+now holds a guard that aborts it when its handler or stream task ends, and a stream waits on the
+connection as well as on the engine. On an H200: one prefilling and two queued 60K-token
+requests were gone within a second of their clients hanging up.
+
 **D42. Builds are portable and kernels are chosen at run time.** Binaries and images target
 x86-64-v3; AVX-512 and AMX kernels are registered with a support check and `auto` picks the
 best one the CPU has. A build for the build machine's CPU crashed on CI runners without
