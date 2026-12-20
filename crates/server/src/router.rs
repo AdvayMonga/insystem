@@ -3,8 +3,10 @@
 //! then fewest sessions.
 //!
 //! A session is named by the client's affinity header (`X-Session-ID`, `X-Correlation-ID`,
-//! `X-Dynamo-Session-ID` or `X-SMG-Routing-Key`, the first present). Requests without one go
-//! to the least-loaded engine. Responses, streamed or not, pass through unchanged. An engine
+//! `X-Dynamo-Session-ID` or `X-SMG-Routing-Key`, the first present). A request without one is
+//! named by a hash of its first two messages (`messages` or `input`), which an agent resends
+//! unchanged every step; a request with neither goes to the least-loaded engine. Responses,
+//! streamed or not, pass through unchanged. An engine
 //! that cannot be reached or is draining (503) is skipped for `DOWN_FOR`; its sessions move to
 //! other engines, and the request is retried once elsewhere. A session moved off an engine that
 //! is draining, overloaded or no longer listed by DNS is sent with `x-kv-source` naming it, so its
@@ -307,6 +309,22 @@ pub fn session_of(h: &HeaderMap) -> Option<String> {
     SESSION_HEADERS.iter().find_map(|k| h.get(*k)).and_then(|v| v.to_str().ok()).map(String::from)
 }
 
+/// A session for a request without an affinity header: a hash of its first two messages.
+fn session_from_body(body: &[u8]) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let msgs = v.get("messages").or_else(|| v.get("input"))?.as_array()?;
+    if msgs.is_empty() {
+        return None;
+    }
+    let mut h = std::hash::DefaultHasher::new();
+    v.get("model").map(|m| m.to_string()).hash(&mut h);
+    for m in msgs.iter().take(2) {
+        m.to_string().hash(&mut h);
+    }
+    Some(format!("auto-{:016x}", h.finish()))
+}
+
 async fn forward(State(s): State<Shared>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let session = session_of(&parts.headers);
@@ -315,6 +333,7 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
         crate::log::info("routed", json!({"path": parts.uri.path(), "trace_id": trace_id, "session": session, "status": 413}));
         return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
     };
+    let session = session.or_else(|| session_from_body(&body));
     let path = parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
     let has_prefills = !s.0.lock().expect("router table lock").prefills.is_empty();
     let source = if has_prefills && parts.method == axum::http::Method::POST { prefill(&s, &parts.headers, parts.uri.path(), &body, session.as_deref()).await } else { None };
@@ -401,6 +420,18 @@ mod tests {
 
     fn table(n: usize) -> Table {
         Table { engines: (0..n).map(|i| EngineState::new(&format!("e{i}"), false)).collect(), prefills: vec![], sessions: HashMap::new(), ttl: Duration::from_secs(60), placed: 0, moved: 0 }
+    }
+
+    #[test]
+    fn agent_steps_without_a_header_share_a_session() {
+        let step1 = json!({"model": "m", "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]});
+        let step2 = json!({"model": "m", "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}, {"role": "assistant", "content": "x"}]});
+        let other = json!({"model": "m", "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "stop"}]});
+        let key = |v: &serde_json::Value| session_from_body(v.to_string().as_bytes());
+        assert!(key(&step1).is_some());
+        assert_eq!(key(&step1), key(&step2));
+        assert_ne!(key(&step1), key(&other));
+        assert_eq!(session_from_body(b"{\"prompt\": \"hi\"}"), None);
     }
 
     #[test]
