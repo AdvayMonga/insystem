@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use anthropic::types::beta::messages::{BetaFallbacksParam, BetaMessageParam, BetaStopReason, BetaThinkingConfigAdaptive, MessageCreateParams};
 use clap::Args;
-use insystem_core::{Policy, Setup, REQUEST_FACTS, STEP_FACTS};
+use insystem_core::{Policy, Setup, PART_FACTS, REQUEST_FACTS, STEP_FACTS};
 use serde_json::{json, Value};
 
 use crate::gate::Gate;
@@ -89,18 +89,22 @@ A setup is JSON: {{"name": string, "values": {{"admit_every": whole number >= 1,
   - `fn step(f)`, called once per step: returns a map with any of `admit` (most waiting requests admitted this step), `prompt_tokens` (most prompt tokens the step computes; decode rows do not count against it), `drafts`, `step_tokens`, `reserve_tokens`. A key it leaves out is answered by the values.
   - `fn rank(f, r)`, called when request `r` arrives, and for every waiting request when a setup is loaded: returns a whole number. Waiting requests are admitted lowest first, in arrival order among equals. Left out: arrival order.
   - `fn victim(f, r)`, called for each running request `r` that has no work in the step being planned, when the KV cache has no room for a running request to grow: returns a whole number. The highest is sent back to wait (the later admitted among equals); it loses its place in the cache except for full blocks, which stay cached while free, and is recomputed when admitted again. Left out: the last admitted.
-  - `fn keep(f, r)`, called when request `r` finishes: returns a map with any of `keep_tokens` and `save`. The request's blocks stay in the KV cache as a cached prefix until their room is taken. Blocks beyond the first `keep_tokens` tokens are taken before any other free block, those within it after every uncached free block, oldest freed first. `save` above 0 copies the request's full blocks to the block store now, when the engine has one. Left out: all of it is kept and nothing saved.
+  - `fn keep(f, r, p)`, called when request `r` finishes, once for each part `p` of what it leaves in the KV cache (at most {parts} parts, the last taking the rest): returns a map with any of `rank` (a whole number) and `save`. A finished request's full blocks stay in the cache as a cached prefix, free for a later request with the same prefix to take back, until their room is taken for something else. Room is taken from free blocks holding no prefix first, then from free cached blocks lowest `rank` first, the earliest freed among equals and a request's last blocks before its first. A block that other requests still hold is freed, at the rank given then, when the last of them finishes. `save` above 0 copies the part to the block store now, when the engine has one; the store also takes every cached block whose room is taken. Left out: rank 0 and nothing saved. Blocks freed any other way (a request sent back to wait) are at rank 0.
 
 Fields of `f`, all whole numbers, as of the last step planned:
 {}
 Fields of `r`, all whole numbers:
 {}
-The script language: whole numbers only (no floating point), no state between calls, no files or clock, at most 20,000 operations per call. A script that does not compile, defines none of the four functions, or fails on an idle engine's facts is refused. After {} failed calls in a row the values answer alone.
+Fields of `p`, all whole numbers:
+{}
+The script language: whole numbers only (no floating point), no state between calls, no files or clock, at most 20,000 operations per call. A script that does not compile, defines none of the four functions or one of them with other arguments, or fails on an idle engine's facts is refused. After {} failed calls in a row the values answer alone.
 The engine overrides any answer in these cases: with nothing running, or once the first waiting request has been first for {waited} steps, at least one request is admitted and its prompt gets tokens; a waiting request that {waited} later arrivals were admitted ahead of goes to the front; a request sent back to wait goes to the front; prompts under way get at least a sixteenth of max_step_tokens; drafts are at most 8; a step holds at most max_step_tokens and at least its decode rows and a sixteenth of max_step_tokens; a request already given work in the step being planned is not sent back to wait in it. Draft tokens count against a step's tokens. A setup changes when requests are served and what the cache holds, never what a request is answered.
 The simulator replays the traffic through the engine's real scheduler and KV cache with the measured step times below. A step's decode tokens are its decode rows and their drafts. Drafts are drawn from draft_shapes, measured on the traffic: entry [l * 9 + r] counts drafts of l tokens (of 8 asked for) whose first r were right; when it is empty the simulator gives rows no drafts."#,
         list(STEP_FACTS),
         list(REQUEST_FACTS),
+        list(PART_FACTS),
         8,
+        parts = insystem_core::setup::MAX_PARTS,
         waited = insystem_core::setup::MAX_WAITED_STEPS,
     )
 }
@@ -311,10 +315,10 @@ mod tests {
     #[test]
     fn the_interface_names_every_fact_and_function() {
         let text = interface();
-        for (name, _) in STEP_FACTS.iter().chain(REQUEST_FACTS) {
+        for (name, _) in STEP_FACTS.iter().chain(REQUEST_FACTS).chain(PART_FACTS) {
             assert!(text.contains(&format!("- {name}: ")), "{name}");
         }
-        for f in ["fn step(f)", "fn rank(f, r)", "fn victim(f, r)", "fn keep(f, r)", "reserve_tokens"] {
+        for f in ["fn step(f)", "fn rank(f, r)", "fn victim(f, r)", "fn keep(f, r, p)", "reserve_tokens"] {
             assert!(text.contains(f), "{f}");
         }
     }

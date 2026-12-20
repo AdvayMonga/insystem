@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 use insystem_kvkey::BlockHash;
 
 use crate::kvcache::{KvCache, Tables, NULL_BLOCK};
-use crate::setup::{Policy, RequestFacts, StepFacts, Values, MAX_WAITED_STEPS};
+use crate::setup::{PartFacts, Policy, RequestFacts, StepFacts, Values, MAX_PARTS, MAX_WAITED_STEPS};
 use crate::request::{Constraint, FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 use crate::step::{Load, NewSeq, Sampling, SeqStep, StepDelta, StepResult};
 use crate::store::{BlockCopy, KvEvent, Medium, StoreHandle};
@@ -159,7 +159,7 @@ pub struct Scheduler {
     blocked: Option<(RequestId, usize)>,
     /// Blocks to release once the result of the given step has returned.
     /// The count is the leading entries whose cached blocks are reused last.
-    deferred_free: Vec<(u64, Tables, usize)>,
+    deferred_free: Vec<(u64, Tables, Vec<i64>)>,
     /// Sequences the executor must drop, sent with the next step.
     to_drop: Vec<RequestId>,
     /// What the scheduler asks at each of its decision points.
@@ -453,9 +453,9 @@ impl Scheduler {
         }
     }
 
-    /// Saves a finished sequence's full blocks to the store.
-    fn save_sequence(&mut self, s: &Seq) {
-        let copies = (0..s.hashes.len())
+    /// Saves the full blocks of a finished sequence's `entries` to the store.
+    fn save_sequence(&mut self, s: &Seq, entries: std::ops::Range<usize>) {
+        let copies = (entries.start..entries.end.min(s.hashes.len()))
             .flat_map(|k| {
                 let parent = k.checked_sub(1).map(|p| s.hashes[p]);
                 s.blocks.iter().enumerate().filter(move |(_, t)| t.get(k).is_some_and(|&b| b != NULL_BLOCK)).map(move |(g, t)| (BlockCopy { hash: s.hashes[k], group: g as u32, block: t[k] }, parent))
@@ -471,13 +471,13 @@ impl Scheduler {
     /// Gives back a sequence's blocks (once no submitted step can write them), tells the
     /// executor to drop it, and resets its progress so it can be recomputed.
     fn retire(&mut self, s: &mut Seq) {
-        self.retire_keeping(s, usize::MAX);
+        self.retire_ranked(s, Vec::new());
     }
 
-    /// As `retire`; the sequence's cached blocks from entry `keep` on are reused first.
-    fn retire_keeping(&mut self, s: &mut Seq, keep: usize) {
+    /// As `retire`, with the cached blocks of entry `k` freed at `ranks[k]`.
+    fn retire_ranked(&mut self, s: &mut Seq, ranks: Vec<i64>) {
         let blocks = std::mem::replace(&mut s.blocks, self.kv.empty_tables());
-        self.release_after_inflight(blocks, keep);
+        self.release_after_inflight(blocks, ranks);
         if s.known_to_executor {
             self.to_drop.push(s.id);
             s.known_to_executor = false;
@@ -490,11 +490,55 @@ impl Scheduler {
     }
 
     /// Releases blocks once every submitted step, which may still write them, has returned.
-    fn release_after_inflight(&mut self, blocks: Tables, keep: usize) {
+    fn release_after_inflight(&mut self, blocks: Tables, ranks: Vec<i64>) {
         match self.inflight.back() {
-            Some(sub) => self.deferred_free.push((sub.step, blocks, keep)),
-            None => self.kv.release_keeping(&blocks, keep),
+            Some(sub) => self.deferred_free.push((sub.step, blocks, ranks)),
+            None => self.kv.release_ranked(&blocks, &ranks),
         }
+    }
+
+    /// Asks the policy what becomes of each part of what finished sequence `s` leaves in the
+    /// cache: the rank each entry is freed at, and the entries to save. A part is a run of
+    /// entries alike in hits, holders and whether the store holds them; past `MAX_PARTS` the
+    /// rest is one part.
+    fn kept(&mut self, s: &Seq) -> (Vec<i64>, Vec<std::ops::Range<usize>>) {
+        if !self.policy.keeps() {
+            return (Vec::new(), Vec::new());
+        }
+        let entries = self.kv.cached_entries(&s.blocks);
+        let stored: Vec<bool> = {
+            let store = self.store.lock().expect("store index lock");
+            entries.iter().map(|e| e.is_some_and(|c| store.has_hash(&c.hash))).collect()
+        };
+        let (f, r) = (self.last_facts, self.request_facts(s));
+        let (now_ms, block) = ((self.now_s * 1e3) as u64, self.kv.block_size);
+        let mut ranks = vec![0; entries.len()];
+        let mut saves = Vec::new();
+        let (mut k, mut parts) = (0, 0);
+        while k < entries.len() {
+            let Some(c) = entries[k] else {
+                k += 1;
+                continue;
+            };
+            parts += 1;
+            let alike = |j: usize| entries[j].is_some_and(|d| parts == MAX_PARTS || (d.hits == c.hits && d.holders == c.holders && stored[j] == stored[k]));
+            let end = (k + 1..entries.len()).find(|&j| !alike(j)).unwrap_or(entries.len());
+            let part = PartFacts {
+                start_tokens: k * block,
+                tokens: (end - k) * block,
+                hits: c.hits as usize,
+                holders: c.holders.saturating_sub(1) as usize,
+                age_ms: now_ms.saturating_sub(c.born_ms) as usize,
+                in_store: stored[k] as usize,
+            };
+            let keep = self.policy.keep(&f, &r, &part);
+            ranks[k..end].fill(keep.rank);
+            if keep.save {
+                saves.push(k..end);
+            }
+            k = end;
+        }
+        (ranks, saves)
     }
 
     /// The running sequence to preempt so that sequence `needy` can grow: among those not in
@@ -599,6 +643,8 @@ impl Scheduler {
         f.draft_accept_permille = self.draft_hits.permille();
         f.preemptions = self.num_preemptions as usize;
         f.reserve_tokens = self.reserve;
+        f.cache_evictions = self.kv.evictions() as usize;
+        self.kv.set_time(f.time_ms as u64);
         f
     }
 
@@ -672,7 +718,7 @@ impl Scheduler {
             let num_scheduled = s.num_scheduled;
             self.register_full_blocks(i, num_scheduled);
             let trimmed = self.kv.trim(&mut self.running[i].blocks, num_scheduled);
-            self.release_after_inflight(trimmed, usize::MAX);
+            self.release_after_inflight(trimmed, Vec::new());
             let s = &self.running[i];
             let need = self.blocks_for(s.max_positions() + n + max_drafts).saturating_sub(s.blocks[0].len());
             if !self.kv.can_allocate(need) {
@@ -886,7 +932,7 @@ impl Scheduler {
                     }
                 }
                 let blocks = std::mem::replace(&mut s.blocks, self.kv.empty_tables());
-                self.release_after_inflight(blocks, usize::MAX);
+                self.release_after_inflight(blocks, Vec::new());
                 s.hashes.clear();
                 s.num_scheduled = 0;
                 s.num_cached_tokens = 0;
@@ -961,20 +1007,21 @@ impl Scheduler {
         finished_idx.sort_unstable();
         for &idx in finished_idx.iter().rev() {
             let mut s = self.running.remove(idx);
-            let keep = self.policy.keep(&self.last_facts, &self.request_facts(&s));
-            if self.cfg.save_finished || keep.save {
-                self.save_sequence(&s);
+            let (ranks, saves) = self.kept(&s);
+            let saves = if self.cfg.save_finished { std::iter::once(0..s.hashes.len()).collect() } else { saves };
+            for entries in saves {
+                self.save_sequence(&s, entries);
             }
-            self.retire_keeping(&mut s, keep.tokens / self.kv.block_size);
+            self.retire_ranked(&mut s, ranks);
             self.finished += 1;
         }
         if self.last_step_s > 0.0 && !record.is_empty() {
             self.tokens_per_s += 0.1 * (sampled as f64 / self.last_step_s - self.tokens_per_s);
         }
-        let (ready, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_free).into_iter().partition(|&(after, _, _)| after <= step);
+        let (ready, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_free).into_iter().partition(|(after, _, _)| *after <= step);
         self.deferred_free = later;
-        for (_, blocks, keep) in ready {
-            self.kv.release_keeping(&blocks, keep);
+        for (_, blocks, ranks) in ready {
+            self.kv.release_ranked(&blocks, &ranks);
         }
         Ok(results)
     }
@@ -1574,27 +1621,35 @@ mod tests {
         }
     }
 
-    /// What the policy keeps of a finished request stays cached while other blocks are free;
-    /// the rest is reused first. Asked to, it saves the request to the store.
+    /// A finished request's cached blocks are reused lowest rank first, so what the policy ranks
+    /// above a later request's outlives it. Asked to, it saves a part to the store.
     #[test]
     fn the_policy_says_what_outlives_a_finished_request() {
-        for (script, kept, stored) in [("fn keep(f, r) { #{keep_tokens: r.prompt_tokens, save: 1} }", 2, true), ("fn keep(f, r) { #{keep_tokens: 0} }", 1, false), ("fn step(f) { #{} }", 2, false)] {
+        let cases = [
+            ("fn keep(f, r, p) { #{rank: r.prompt_tokens, save: 1} }", [0, 3], true),
+            ("fn keep(f, r, p) { #{rank: -r.prompt_tokens} }", [2, 1], false),
+            ("fn step(f) { #{} }", [0, 3], false),
+        ];
+        for (script, kept, stored) in cases {
             let mut s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: 64, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
-                KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 32 }], true),
+                KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 8 }], true),
                 StoreIndex::handle(64),
             );
             let mut x = FakeExec::new(&s, &[KvKind::Full]);
             scripted(&mut s, script);
-            let first = req(1, 12, 9);
-            let hashes = s.prompt_hashes(&first.prompt, None);
-            s.add(first).unwrap();
-            run(&mut s, &mut x, 1);
+            let mut requests = [req(1, 9, 3), req(2, 13, 3)];
+            requests[1].prompt.iter_mut().for_each(|t| *t += 100);
+            let hashes: Vec<_> = requests.iter().map(|r| s.prompt_hashes(&r.prompt, None)).collect();
+            for r in requests {
+                s.add(r).unwrap();
+                run(&mut s, &mut x, 1);
+            }
             assert_eq!(s.store.lock().unwrap().is_empty(), !stored, "{script}");
-            // Another request takes four of the five blocks the first held, if they are first in line.
-            s.add(Request { id: 2, prompt: (500..514).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+            // A third request needs five of the eight blocks: three are free of any prefix.
+            s.add(Request { id: 3, prompt: (500..518).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
             run(&mut s, &mut x, 1);
-            assert_eq!(s.kv.cached_prefix_len(&hashes), kept, "{script}");
+            assert_eq!([s.kv.cached_prefix_len(&hashes[0]), s.kv.cached_prefix_len(&hashes[1])], kept, "{script}");
         }
     }
 

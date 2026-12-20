@@ -8,11 +8,12 @@
 //!   first, in arrival order among equals.
 //! - `victim(f, r)`, for each running request when the cache has no room: a whole number; the
 //!   highest is sent back to wait.
-//! - `keep(f, r)`, when a request finishes: a map with any of `keep_tokens` (how much of its
-//!   cached prefix outlives uncached blocks' reuse) and `save` (copy it to the block store now).
+//! - `keep(f, r, p)`, when a request finishes, for each part of what it leaves in the cache: a
+//!   map with any of `rank` (a whole number; free cached blocks are reused lowest first, the
+//!   earliest freed among equals) and `save` (copy the part to the block store now).
 //!
-//! `f` holds the fields of [`StepFacts`] as of the last step planned and `r` those of
-//! [`RequestFacts`]. Scripts run in a box: no files, no clock, no state between calls, and a
+//! `f` holds the fields of [`StepFacts`] as of the last step planned, `r` those of
+//! [`RequestFacts`] and `p` those of [`PartFacts`]. Scripts run in a box: no files, no clock, no state between calls, and a
 //! bound on the work of one call. The scheduler holds every answer to what the engine can do,
 //! so a policy changes how fast requests are served and never what they are answered.
 
@@ -115,6 +116,8 @@ facts! {
         preemptions,
         /// Output tokens each admitted request is promised cache room for.
         reserve_tokens,
+        /// Cached blocks reused for something else, so far.
+        cache_evictions,
     }
 }
 
@@ -144,6 +147,25 @@ facts! {
     }
 }
 
+facts! {
+    /// What the scheduler knows of one part of what a finished request leaves in the cache: a
+    /// run of its blocks alike in `hits`, `holders` and `in_store`.
+    PartFacts, PART_FACTS {
+        /// Tokens of the request before this part.
+        start_tokens,
+        /// Tokens in this part.
+        tokens,
+        /// Times a later request's prompt found this part in the cache.
+        hits,
+        /// Other running requests holding this part; it is free once none does.
+        holders,
+        /// Milliseconds since this part's first block was computed.
+        age_ms,
+        /// 1 when the block store holds this part, else 0.
+        in_store,
+    }
+}
+
 /// A policy's answer for one step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepChoice {
@@ -159,12 +181,12 @@ pub struct StepChoice {
     pub reserve_tokens: Option<usize>,
 }
 
-/// A policy's answer for a finished request.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A policy's answer for one part of what a finished request leaves in the cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Keep {
-    /// Its cached blocks up to this many tokens are reused last; the rest, first.
-    pub tokens: usize,
-    /// Its blocks are copied to the block store now.
+    /// Free cached blocks are reused lowest rank first.
+    pub rank: i64,
+    /// The part is copied to the block store now.
     pub save: bool,
 }
 
@@ -230,10 +252,12 @@ const MAX_OPERATIONS: u64 = 20_000;
 const MAX_FAILURES: u32 = 8;
 /// Steps a request waits, with room to run it, before it is admitted whatever the policy says.
 pub const MAX_WAITED_STEPS: usize = 256;
+/// Most parts of one finished request a policy is asked about.
+pub const MAX_PARTS: usize = 8;
 /// Prompts under way are given at least this share of a step's tokens: one in this many.
 pub const MIN_PROMPT_SHARE: usize = 16;
 /// The functions a script may define, with the number of arguments each takes.
-const FUNCTIONS: [(&str, usize); 4] = [("step", 1), ("rank", 2), ("victim", 2), ("keep", 2)];
+const FUNCTIONS: [(&str, usize); 4] = [("step", 1), ("rank", 2), ("victim", 2), ("keep", 3)];
 
 struct Script {
     engine: Engine,
@@ -266,7 +290,8 @@ impl Policy {
     }
 
     /// Compiles `setup`'s script; fails when it does not compile, defines none of the functions
-    /// a script answers with, or fails on the facts of an idle engine.
+    /// a script answers with or one of them with other arguments, or fails on the facts of an
+    /// idle engine.
     pub fn new(setup: Setup) -> Result<Self, String> {
         let script = match &setup.script {
             None => None,
@@ -282,7 +307,10 @@ impl Policy {
                 let ast = engine.compile(src).map_err(|e| format!("script: {e}"))?;
                 let has = FUNCTIONS.map(|(name, args)| ast.iter_functions().any(|f| f.name == name && f.params.len() == args));
                 if !has.contains(&true) {
-                    return Err("script: none of step(f), rank(f, r), victim(f, r), keep(f, r)".into());
+                    return Err("script: none of step(f), rank(f, r), victim(f, r), keep(f, r, p)".into());
+                }
+                if let Some((name, args)) = FUNCTIONS.iter().find(|(name, args)| ast.iter_functions().any(|f| f.name == *name && f.params.len() != *args)) {
+                    return Err(format!("script: {name} takes {args} arguments"));
                 }
                 Some(Script { engine, ast, has })
             }
@@ -292,7 +320,7 @@ impl Policy {
         p.choose(&f);
         p.rank(&f, &r);
         p.victim(&f, &r);
-        p.keep(&f, &r);
+        p.keep(&f, &r, &PartFacts { tokens: 1, ..Default::default() });
         p.failures = 0;
         match p.last_error.take() {
             Some(e) => Err(format!("script: {e}")),
@@ -386,15 +414,24 @@ impl Policy {
         self.call::<i64>(2, (f.map(), r.map()))
     }
 
-    /// What becomes of a finished request's cached blocks. With no `keep`, all are reused last
-    /// and none is saved.
-    pub fn keep(&mut self, f: &StepFacts, r: &RequestFacts) -> Keep {
-        let mut k = Keep { tokens: usize::MAX, save: false };
-        if let Some(said) = self.call::<Map>(3, (f.map(), r.map())) {
-            k.tokens = self.number(&said, "keep_tokens").unwrap_or(k.tokens);
+    /// What becomes of one part of what a finished request leaves in the cache. With no
+    /// `keep`, it is freed at rank 0 and not saved.
+    pub fn keep(&mut self, f: &StepFacts, r: &RequestFacts, p: &PartFacts) -> Keep {
+        let mut k = Keep::default();
+        if let Some(said) = self.call::<Map>(3, (f.map(), r.map(), p.map())) {
+            match said.get("rank").map(Dynamic::as_int) {
+                Some(Ok(n)) => k.rank = n,
+                Some(Err(kind)) => self.fail(format!("rank is {kind}, not a whole number")),
+                None => {}
+            }
             k.save = self.number(&said, "save").is_some_and(|n| n > 0);
         }
         k
+    }
+
+    /// Whether the script says what is kept.
+    pub fn keeps(&self) -> bool {
+        self.defines(3)
     }
 }
 
@@ -450,25 +487,27 @@ mod tests {
 
     #[test]
     fn a_script_orders_the_waiting_picks_who_waits_again_and_says_what_is_kept() {
-        let script = "fn rank(f, r) { r.prompt_tokens - r.cached_tokens } fn victim(f, r) { r.kv_tokens } fn keep(f, r) { #{keep_tokens: r.prompt_tokens, save: 1} }";
+        let script = "fn rank(f, r) { r.prompt_tokens - r.cached_tokens } fn victim(f, r) { r.kv_tokens } fn keep(f, r, p) { #{rank: p.hits * 100 - p.start_tokens, save: 1 - p.in_store} }";
         let mut p = Policy::new(Setup { script: Some(script.into()), ..Default::default() }).unwrap();
         let r = RequestFacts { prompt_tokens: 900, cached_tokens: 640, kv_tokens: 1200, ..Default::default() };
         assert!(p.ranks());
         assert_eq!(p.rank(&facts(), &r), 260);
         assert_eq!(p.victim(&facts(), &r), Some(1200));
-        assert_eq!(p.keep(&facts(), &r), Keep { tokens: 900, save: true });
+        let part = PartFacts { start_tokens: 640, tokens: 256, hits: 3, ..Default::default() };
+        assert_eq!(p.keep(&facts(), &r, &part), Keep { rank: -340, save: true });
         // The step is still answered by the values.
         assert_eq!(p.choose(&facts()).admit, usize::MAX);
         // A setup with no script orders by arrival, sends the newest back and keeps everything.
         let mut p = Policy::default();
         assert!(!p.ranks());
-        assert_eq!((p.rank(&facts(), &r), p.victim(&facts(), &r), p.keep(&facts(), &r)), (0, None, Keep { tokens: usize::MAX, save: false }));
+        assert_eq!((p.rank(&facts(), &r), p.victim(&facts(), &r), p.keep(&facts(), &r, &part)), (0, None, Keep { rank: 0, save: false }));
+        assert!(Policy::new(Setup { script: Some("fn keep(f, r) { #{} }".into()), ..Default::default() }).is_err());
         assert!(Policy::new(Setup { script: Some("fn rank(f, r) { \"first\" }".into()), ..Default::default() }).is_err());
     }
 
     #[test]
     fn every_fact_is_described() {
-        assert!(STEP_FACTS.iter().chain(REQUEST_FACTS).all(|(name, text)| !name.is_empty() && text.trim().len() > 8));
+        assert!(STEP_FACTS.iter().chain(REQUEST_FACTS).chain(PART_FACTS).all(|(name, text)| !name.is_empty() && text.trim().len() > 8));
         assert_eq!(StepFacts::default().map().len(), STEP_FACTS.len());
     }
 

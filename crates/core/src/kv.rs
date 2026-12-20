@@ -2,15 +2,13 @@
 //!
 //! A full block is identified by a hash chained over its parent block's hash and its own tokens
 //! (see `insystem_kvkey`), so equal hashes mean equal prefixes. A block whose reference count
-//! drops to zero goes to the tail of an LRU free list but keeps its hash: a later request with
-//! the same prefix takes it back off the list. Allocation pops the head of the list (the least
-//! recently freed block) and drops its hash.
+//! drops to zero is free but keeps its hash: a later request with the same prefix takes it
+//! back. Allocation takes free blocks with no hash first, then cached ones, lowest rank first
+//! and the earliest freed among equals, and drops their hashes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use insystem_kvkey::BlockHash;
-
-const NIL: u32 = u32::MAX;
 
 /// A cached block taken for reuse: its hash, the hash before it, and the block, whose contents
 /// stay intact until the step it was allocated for runs.
@@ -21,87 +19,66 @@ pub struct Evicted {
     pub block: u32,
 }
 
+/// What the pool knows of a cached block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cached {
+    pub hash: BlockHash,
+    /// Times a later request's prefix found it.
+    pub hits: u32,
+    /// The pool's time when it was registered.
+    pub born_ms: u64,
+    /// Sequences holding it.
+    pub holders: u32,
+}
+
 #[derive(Clone, Copy)]
 struct Block {
     ref_cnt: u32,
     hash: Option<BlockHash>,
     parent: Option<BlockHash>,
-    prev: u32,
-    next: u32,
-    in_free: bool,
+    hits: u32,
+    born_ms: u64,
+    /// Its place among the free cached blocks, while it is one.
+    place: Option<(i64, u64)>,
 }
 
 pub struct BlockPool {
     blocks: Vec<Block>,
-    head: u32,
-    tail: u32,
-    num_free: usize,
+    /// Free blocks with no hash, the last freed taken first.
+    plain: Vec<u32>,
+    /// Free cached blocks by rank, then by when they were freed.
+    ranked: BTreeSet<(i64, u64, u32)>,
+    freed: u64,
     cached: HashMap<BlockHash, u32>,
     pub prefix_caching: bool,
+    /// The time blocks registered now are born at.
+    pub now_ms: u64,
     /// Cached blocks reused since the last `take_evicted`.
     evicted: Vec<Evicted>,
 }
 
 impl BlockPool {
     pub fn new(num_blocks: usize, prefix_caching: bool) -> Self {
-        let mut m = Self {
-            blocks: vec![Block { ref_cnt: 0, hash: None, parent: None, prev: NIL, next: NIL, in_free: false }; num_blocks],
-            head: NIL,
-            tail: NIL,
-            num_free: 0,
+        Self {
+            blocks: vec![Block { ref_cnt: 0, hash: None, parent: None, hits: 0, born_ms: 0, place: None }; num_blocks],
+            plain: (0..num_blocks as u32).rev().collect(),
+            ranked: BTreeSet::new(),
+            freed: 0,
             cached: HashMap::new(),
             prefix_caching,
+            now_ms: 0,
             evicted: Vec::new(),
-        };
-        for b in 0..num_blocks as u32 {
-            m.push_tail(b);
         }
-        m
     }
 
     pub fn num_blocks(&self) -> usize {
         self.blocks.len()
     }
     pub fn num_free(&self) -> usize {
-        self.num_free
+        self.plain.len() + self.ranked.len()
     }
     pub fn num_cached(&self) -> usize {
         self.cached.len()
-    }
-
-    fn push_tail(&mut self, b: u32) {
-        let blk = &mut self.blocks[b as usize];
-        debug_assert!(!blk.in_free);
-        blk.in_free = true;
-        blk.prev = self.tail;
-        blk.next = NIL;
-        if self.tail != NIL {
-            self.blocks[self.tail as usize].next = b;
-        } else {
-            self.head = b;
-        }
-        self.tail = b;
-        self.num_free += 1;
-    }
-
-    fn unlink(&mut self, b: u32) {
-        let Block { prev, next, in_free, .. } = self.blocks[b as usize];
-        debug_assert!(in_free);
-        if prev != NIL {
-            self.blocks[prev as usize].next = next;
-        } else {
-            self.head = next;
-        }
-        if next != NIL {
-            self.blocks[next as usize].prev = prev;
-        } else {
-            self.tail = prev;
-        }
-        let blk = &mut self.blocks[b as usize];
-        blk.in_free = false;
-        blk.prev = NIL;
-        blk.next = NIL;
-        self.num_free -= 1;
     }
 
     /// The cached block holding `hash`, if any.
@@ -112,77 +89,76 @@ impl BlockPool {
         self.cached.get(hash).copied()
     }
 
-    /// Takes a reference on a block (a prefix hit), taking it off the free list if needed.
+    /// What the pool knows of block `b`, if it is the cached block of its hash.
+    pub fn cached(&self, b: u32) -> Option<Cached> {
+        let blk = &self.blocks[b as usize];
+        let hash = blk.hash?;
+        Some(Cached { hash, hits: blk.hits, born_ms: blk.born_ms, holders: blk.ref_cnt })
+    }
+
+    /// Takes a reference on a cached block a prefix found, taking it out of the free blocks if
+    /// it is one.
     pub fn acquire(&mut self, b: u32) {
-        if self.blocks[b as usize].in_free {
-            self.unlink(b);
+        let blk = &mut self.blocks[b as usize];
+        if let Some((rank, at)) = blk.place.take() {
+            self.ranked.remove(&(rank, at, b));
         }
-        self.blocks[b as usize].ref_cnt += 1;
+        blk.ref_cnt += 1;
+        blk.hits += 1;
     }
 
     pub fn can_allocate(&self, n: usize) -> bool {
-        self.num_free >= n
+        self.num_free() >= n
     }
 
     pub fn allocate(&mut self, n: usize) -> Option<Vec<u32>> {
-        if self.num_free < n {
+        if self.num_free() < n {
             return None;
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
-            let b = self.head;
-            self.unlink(b);
+            let b = match self.plain.pop() {
+                Some(b) => b,
+                None => self.ranked.pop_first().expect("counted").2,
+            };
             let blk = &mut self.blocks[b as usize];
+            blk.place = None;
             if let Some(h) = blk.hash.take() {
-                if self.cached.get(&h) == Some(&b) {
-                    self.cached.remove(&h);
-                    self.evicted.push(Evicted { hash: h, parent: blk.parent, block: b });
-                }
+                self.cached.remove(&h);
+                self.evicted.push(Evicted { hash: h, parent: blk.parent, block: b });
             }
             blk.ref_cnt = 1;
+            blk.hits = 0;
             out.push(b);
         }
         Some(out)
     }
 
-    /// Drops one reference on each block. Blocks are released in reverse so a sequence's tail
-    /// blocks are evicted before its shared head blocks.
+    /// Drops one reference on each block; those left with none are free, the cached ones at
+    /// rank 0.
     pub fn release(&mut self, blocks: &[u32]) {
-        self.release_keeping(blocks, usize::MAX);
+        self.release_ranked(blocks, &[]);
     }
 
-    /// As `release`, but cached blocks from index `keep` on are reused first, the last of them
-    /// before the others.
-    pub fn release_keeping(&mut self, blocks: &[u32], keep: usize) {
-        let keep = keep.min(blocks.len());
-        for (i, &b) in blocks[..keep].iter().enumerate().rev().chain(blocks.iter().enumerate().skip(keep)) {
+    /// As `release`, with block `i` freed at `ranks[i]` (0 past its end). Among equals a
+    /// sequence's last blocks are reused before its first.
+    pub fn release_ranked(&mut self, blocks: &[u32], ranks: &[i64]) {
+        for (i, &b) in blocks.iter().enumerate().rev() {
             let blk = &mut self.blocks[b as usize];
             debug_assert!(blk.ref_cnt > 0);
             blk.ref_cnt -= 1;
-            if blk.ref_cnt == 0 {
-                if blk.hash.is_none() || i >= keep {
-                    // Uncached blocks go to the head: they are reused first.
-                    self.push_head(b);
-                } else {
-                    self.push_tail(b);
-                }
+            if blk.ref_cnt > 0 {
+                continue;
             }
+            if blk.hash.is_none() {
+                self.plain.push(b);
+                continue;
+            }
+            let place = (ranks.get(i).copied().unwrap_or(0), self.freed);
+            self.freed += 1;
+            blk.place = Some(place);
+            self.ranked.insert((place.0, place.1, b));
         }
-    }
-
-    fn push_head(&mut self, b: u32) {
-        let old = self.head;
-        let blk = &mut self.blocks[b as usize];
-        blk.in_free = true;
-        blk.prev = NIL;
-        blk.next = old;
-        if old != NIL {
-            self.blocks[old as usize].prev = b;
-        } else {
-            self.tail = b;
-        }
-        self.head = b;
-        self.num_free += 1;
     }
 
     /// Records the hash of a block that has just become full and computed. Returns whether the
@@ -191,8 +167,10 @@ impl BlockPool {
         if !self.prefix_caching || self.cached.contains_key(&hash) {
             return false;
         }
-        self.blocks[block as usize].hash = Some(hash);
-        self.blocks[block as usize].parent = parent;
+        let blk = &mut self.blocks[block as usize];
+        blk.hash = Some(hash);
+        blk.parent = parent;
+        blk.born_ms = self.now_ms;
         self.cached.insert(hash, block);
         true
     }
@@ -205,7 +183,13 @@ impl BlockPool {
     /// Drops every cached hash (the blocks themselves stay where they are).
     pub fn reset_prefix_cache(&mut self) {
         for (_, b) in self.cached.drain() {
-            self.blocks[b as usize].hash = None;
+            let blk = &mut self.blocks[b as usize];
+            blk.hash = None;
+            blk.hits = 0;
+            if let Some((rank, at)) = blk.place.take() {
+                self.ranked.remove(&(rank, at, b));
+                self.plain.push(b);
+            }
         }
         self.evicted.clear();
     }
@@ -241,5 +225,22 @@ mod tests {
         let b = m.allocate(2).unwrap();
         assert_eq!(b.len(), 2);
         assert_eq!(m.num_cached(), 0);
+    }
+
+    #[test]
+    fn free_cached_blocks_are_reused_lowest_rank_first() {
+        let mut m = BlockPool::new(4, true);
+        let a = m.allocate(4).unwrap();
+        for (i, &b) in a.iter().enumerate() {
+            m.register(b, BlockHash(10 + i as u128), None);
+        }
+        m.release_ranked(&a, &[5, 1, 9]);
+        // The block with no rank given is at 0, then 1, 5, 9.
+        assert_eq!(m.allocate(3).unwrap(), vec![a[3], a[1], a[0]]);
+        assert_eq!(m.lookup(&BlockHash(12)), Some(a[2]));
+        // A prefix that finds a block counts a hit and takes it out of the free blocks.
+        m.acquire(a[2]);
+        assert_eq!(m.cached(a[2]).map(|c| (c.hits, c.holders)), Some((1, 1)));
+        assert_eq!(m.num_free(), 0);
     }
 }

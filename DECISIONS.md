@@ -48,11 +48,12 @@ latency steady while long prompts are processed and gives the matmuls more rows,
 (and GPU) raises arithmetic intensity. The attention kernel handles ragged mixed batches, so
 nothing else needs to know which kind of token it is.
 
-**D7. Paged KV cache with hash-chained prefix caching and LRU eviction of free blocks.**
+**D7. Paged KV cache with hash-chained prefix caching and ranked eviction of free blocks.**
 Blocks of 16 tokens; a full block's id is a hash of its parent's hash and its tokens; freed
-blocks keep their hash at the tail of a free list and can be taken back by a later request with
-the same prefix; allocation takes from the head. Uncached freed blocks go to the head so they are
-reused first. This is vLLM V1's design; it is O(1) per block and needs no tree. AgentX-style
+blocks keep their hash and can be taken back by a later request with the same prefix.
+Allocation takes free blocks with no hash first, then free cached blocks lowest rank first,
+the earliest freed among equals; the rank is the setup's (D62), 0 by default, which is LRU.
+The hashing is vLLM V1's design and needs no tree. AgentX-style
 traffic (a long context re-sent every turn) is mostly prefix hits, so this is the first-order
 feature for that benchmark.
 
@@ -671,11 +672,12 @@ measured.
   tokens it holds (up to `--max-num-batched-tokens`), how many drafts per row, and how much
   cache room an admitted request is promised. When a request arrives: where it stands among
   the waiting. When the cache has no room: which running request goes back to wait. When a
-  request finishes: how much of its cached prefix outlives other free blocks, and whether it
+  request finishes, for each part of what it leaves cached (a run of blocks alike in hits,
+  holders and whether the store has them): the rank its blocks are evicted at, and whether it
   is saved to the block store. A setup answers with values, or with a script (`step`, `rank`,
   `victim`, `keep`) over the facts of the engine and of the request, run in a box (no files,
   clock or state; a bound on work). The facts are one table per kind (`STEP_FACTS`,
-  `REQUEST_FACTS`): a field added there reaches scripts and the agents' brief together.
+  `REQUEST_FACTS`, `PART_FACTS`): a field added there reaches scripts and the agents' brief together.
   The scheduler keeps every guarantee itself: a waiting request is admitted within 256 steps
   at the front or 256 requests admitted past it, a prompt under way always advances, a
   request with work in the step being planned is not preempted in it, and a failing script

@@ -17,7 +17,7 @@
 use insystem_kvkey::BlockHash;
 use serde::{Deserialize, Serialize};
 
-use crate::kv::BlockPool;
+use crate::kv::{BlockPool, Cached};
 use crate::store::{BlockCopy, KvEvent, Medium};
 
 /// A table entry whose block was given back or never needed.
@@ -50,6 +50,7 @@ pub struct KvCache {
     events: Vec<KvEvent>,
     /// Cached blocks of every group taken for reuse, with their parents.
     evicted: Vec<(BlockCopy, Option<BlockHash>)>,
+    evictions: u64,
 }
 
 /// A prefix taken from the cache: its tables, and the entries to fill from the block store.
@@ -76,6 +77,7 @@ impl KvCache {
             publish_events: false,
             events: Vec::new(),
             evicted: Vec::new(),
+            evictions: 0,
         }
     }
 
@@ -97,6 +99,9 @@ impl KvCache {
             let gone = p.take_evicted();
             if gone.is_empty() {
                 continue;
+            }
+            if g == self.primary {
+                self.evictions += gone.len() as u64;
             }
             if g == self.primary && self.publish_events {
                 self.events.push(KvEvent::BlockRemoved { block_hashes: gone.iter().map(|e| e.hash).collect(), medium: Medium::Device });
@@ -246,16 +251,33 @@ impl KvCache {
     }
 
     pub fn release(&mut self, tables: &Tables) {
-        self.release_keeping(tables, usize::MAX);
+        self.release_ranked(tables, &[]);
     }
 
-    /// As `release`, but the cached blocks of entries from `keep` on are reused first.
-    pub fn release_keeping(&mut self, tables: &Tables, keep: usize) {
+    /// As `release`, with the cached blocks of entry `k` freed at `ranks[k]` (0 past its end):
+    /// free cached blocks are reused lowest rank first.
+    pub fn release_ranked(&mut self, tables: &Tables, ranks: &[i64]) {
         for (p, t) in self.pools.iter_mut().zip(tables) {
-            let kept = t.iter().take(keep).filter(|&&b| b != NULL_BLOCK).count();
-            let live: Vec<u32> = t.iter().copied().filter(|&b| b != NULL_BLOCK).collect();
-            p.release_keeping(&live, kept);
+            let (live, at): (Vec<u32>, Vec<i64>) = t.iter().enumerate().filter(|(_, &b)| b != NULL_BLOCK).map(|(k, &b)| (b, ranks.get(k).copied().unwrap_or(0))).unzip();
+            p.release_ranked(&live, &at);
         }
+    }
+
+    /// What the primary group knows of each entry of `tables` that is the cached block of its
+    /// hash.
+    pub fn cached_entries(&self, tables: &Tables) -> Vec<Option<Cached>> {
+        let p = &self.pools[self.primary];
+        tables[self.primary].iter().map(|&b| if b == NULL_BLOCK { None } else { p.cached(b) }).collect()
+    }
+
+    /// Sets the time blocks registered from now on are born at.
+    pub fn set_time(&mut self, now_ms: u64) {
+        self.pools.iter_mut().for_each(|p| p.now_ms = now_ms);
+    }
+
+    /// Cached blocks of the primary group reused for something else so far.
+    pub fn evictions(&self) -> u64 {
+        self.evictions
     }
 
     /// Takes the blocks no query at `pos` or later needs out of `tables` and returns them for
