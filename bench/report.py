@@ -5,7 +5,8 @@
 
 Repeats of a point are averaged. The matched table gives each engine's highest output tok/s among the points whose
 p90 interactivity (tok/s per user) is at least the level, with the load that reached it; failed and invalid points
-are listed, not dropped. Profile rows print the slowest decode ops per batch.
+are listed, not dropped. Profile rows print the slowest ops per batch (decode steps) and per context length (steps that
+prefill); cold rows print the launch time.
 """
 
 import argparse
@@ -24,9 +25,10 @@ def fmt(v, nd):
 
 def points(rows):
     """{(suite, name): {engine: {load: the mean of each number over the point's repeats}}} for the good rows."""
-    reps = defaultdict(list)
+    reps, tiers = defaultdict(list), {r["tier"] for r in rows}
     for r in rows:
-        reps[r["suite"], r["name"], r["engine"], r["load"]].append(r)
+        engine = r["engine"] if len(tiers) < 2 else f"{r['engine']} ({r['tier']})"   # tiers differ in prompts per point
+        reps[r["suite"], r["name"], engine, r["load"]].append(r)
     out = defaultdict(lambda: defaultdict(dict))
     for (suite, name, engine, load), rs in reps.items():
         mean = {k: statistics.mean(r[k] for r in rs if r.get(k) is not None) for k in rs[0]
@@ -40,17 +42,28 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--interactivity", type=float, nargs="+", default=[20, 50, 100, 200])
     a = ap.parse_args()
-    rows = [json.loads(x) for x in (Path(a.out).expanduser() / "results.jsonl").read_text().splitlines()]
+    rows = []
+    for line in (Path(a.out).expanduser() / "results.jsonl").read_text().splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:   # a line cut short by a killed run
+            pass
     bad = [r for r in rows if r.get("error") or r.get("invalid")]
     pts = points([r for r in rows if not r.get("error")])
     for (suite, name), engines in sorted(pts.items()):
         if suite == "profile":
-            print(f"\n## profile\n\n| batch | out tok/s | tokens/step | slowest decode ops, ms/step |\n|---|---|---|---|")
-            for load, p in sorted(engines["insystem"].items()):
-                ops = ((p.get("profile") or {}).get("decode") or {}).get("ops") or {}
+            axis, phase = ("batch", "decode") if name == "profile" else ("input tokens", "mixed")   # mixed: steps that prefill
+            print(f"\n## {name}\n\n| {axis} | out tok/s | tokens/step | slowest {phase} ops, ms/step |\n|---|---|---|---|")
+            for load, p in sorted(next(iter(engines.values())).items()):
+                ops = ((p.get("profile") or {}).get(phase) or {}).get("ops") or {}
                 top = sorted(ops.items(), key=lambda kv: -kv[1]["ms_per_step"])[:4]
                 print(f"| {load} | {fmt(p.get('output_tok_s'), 0)} | {fmt(p.get('mean_tokens_per_step'), 0)} | "
                       + ", ".join(f"{k} {v['ms_per_step']:.2f}" for k, v in top) + " |")
+            continue
+        if suite == "cold":
+            print("\n## cold start\n\n| engine | reps | launch to first correct answer, s |\n|---|---|---|")
+            for engine, loads in sorted(engines.items()):
+                print(f"| {engine} | {loads[0]['reps']} | {fmt(loads[0].get('first_correct_answer_s'), 1)} |")
             continue
         print(f"\n## {name}\n\n| engine | load | reps | " + " | ".join(c[1] for c in COLS) + " |")
         print("|---|---|---|" + "---|" * len(COLS))
