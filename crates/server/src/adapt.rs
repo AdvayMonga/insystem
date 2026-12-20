@@ -6,8 +6,12 @@
 //! change of setup, its own or one posted to `/admin/setup`, is compared with the window before
 //! it, and the change is undone when the score fell. Rarely: when the score has stayed below
 //! the score the setup had when it was accepted, it keeps the recent traffic in the library and
-//! writes the flag that asks for a search, at most once per `search_min_gap`. A setup that was
-//! undone is not switched to again for that long.
+//! writes the flag that asks for a search, at most once per `search_min_gap`.
+//!
+//! A replay is acted on only when it puts the current setup on the same side of the limits as
+//! the window just served did. A setup that was undone is not switched to again for
+//! `search_min_gap`, or until its replay scores apart from the replay it was switched to on:
+//! it failed on that traffic, and other traffic has not judged it.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -52,6 +56,41 @@ const KEEP_IDS: usize = 4_000_000;
 struct Trial {
     prev: Setup,
     before: Score,
+    /// What the replay scored the new setup when the loop switched to it.
+    claimed: Option<Score>,
+}
+
+/// A setup that was undone.
+struct Rejected {
+    setup: Setup,
+    at: Instant,
+    /// Its replayed score on the traffic it was switched to on.
+    on: Option<Score>,
+}
+
+/// Whether one of two scores beats the other by more than the share `margin`.
+fn apart(a: &Score, b: &Score, margin: f64) -> bool {
+    a.beats(b, margin) || b.beats(a, margin)
+}
+
+/// The saved setup to switch to, with its replayed score: the best of `scores` after the
+/// first, which is the current setup's, when it beats the current one by `margin`. None when
+/// the replay puts the current setup on the other side of the limits from `live`. A rejected
+/// setup is left out, and stops being rejected once its replay scores apart from the one it
+/// was rejected on.
+fn pick<'a>(live: &Score, scores: &'a [(Setup, Option<Score>)], rejected: &mut Vec<Rejected>, margin: f64) -> Option<(&'a Setup, Score)> {
+    let now = |setup: &Setup| scores[1..].iter().find(|(s, _)| s == setup).and_then(|(_, score)| *score);
+    rejected.retain(|r| match (r.on, now(&r.setup)) {
+        (Some(on), Some(now)) => !apart(&on, &now, margin),
+        _ => true,
+    });
+    let current = scores.first()?.1?;
+    if current.within != live.within {
+        return None;
+    }
+    let open = scores[1..].iter().filter(|(s, _)| !rejected.iter().any(|r| r.setup == *s));
+    let best = open.filter_map(|(s, score)| score.map(|x| (s, x))).reduce(|a, b| if b.1.beats(&a.1, 0.0) { b } else { a })?;
+    best.1.beats(&current, margin).then_some(best)
 }
 
 #[derive(Default)]
@@ -62,8 +101,7 @@ struct State {
     /// The setup and score of the last window that had requests.
     last: Option<(Setup, Score)>,
     trial: Option<Trial>,
-    /// Setups undone, and when.
-    rejected: Vec<(Setup, Instant)>,
+    rejected: Vec<Rejected>,
     /// The score the current setup had when it was accepted.
     reference: Option<Score>,
     low: u32,
@@ -134,21 +172,21 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
     }
     let changed = w.version != st.seen_version;
     st.seen_version = w.version;
-    st.rejected.retain(|(_, at)| at.elapsed() < cfg.search_min_gap);
+    st.rejected.retain(|r| r.at.elapsed() < cfg.search_min_gap);
     let live = cfg.target.score(&w.measured);
     let mut did = "kept";
     let mut replayed = Vec::new();
     if changed {
         // The setup changed during this window; the next one is the first it has whole.
         if let Some((prev, before)) = st.last.clone() {
-            st.trial = Some(Trial { prev, before });
+            st.trial = Some(Trial { prev, before, claimed: None });
         }
         did = "changed";
     } else if let Some(t) = st.trial.take() {
         if t.before.beats(&live, 0.0) {
             crate::log::info("setup undone", json!({"setup": w.setup.name, "before": t.before, "after": live, "back_to": t.prev.name}));
             apply(engine, st, t.prev.clone()).await?;
-            st.rejected.push((w.setup.clone(), Instant::now()));
+            st.rejected.push(Rejected { setup: w.setup.clone(), at: Instant::now(), on: t.claimed });
             st.counts.undone += 1;
             st.last = Some((t.prev, t.before));
             return Ok(json!({"counts": st.counts, "setup": st.last.as_ref().map(|l| &l.0), "live": live, "did": "undone"}));
@@ -160,7 +198,7 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
         st.low = 0;
         did = "accepted";
     } else {
-        let saved: Vec<Setup> = cfg.library.entries()?.into_iter().map(|e| e.setup).filter(|s| *s != w.setup && !st.rejected.iter().any(|(r, _)| r == s)).collect();
+        let saved: Vec<Setup> = cfg.library.entries()?.into_iter().map(|e| e.setup).filter(|s| *s != w.setup).collect();
         let newest = st.recent.back().map_or(0.0, |r| r.t);
         let requests: Vec<Recorded> = st.recent.iter().filter(|r| r.t >= newest - REPLAY_WINDOWS * cfg.every.as_secs_f64()).cloned().collect();
         let (facts, current, target) = (w.facts, w.setup.clone(), cfg.target);
@@ -173,17 +211,15 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
         })
         .await??;
         replayed = scores.iter().map(|(s, score)| json!({"setup": s.name, "score": score})).collect();
-        let current = scores[0].1;
-        let best = scores[1..].iter().filter_map(|(s, score)| score.map(|x| (s, x))).reduce(|a, b| if b.1.beats(&a.1, 0.0) { b } else { a });
-        match (current, best) {
-            (Some(cur), Some((setup, score))) if score.beats(&cur, cfg.switch_margin) => {
-                crate::log::info("setup switch", json!({"from": w.setup.name, "to": setup.name, "replayed_current": cur, "replayed_new": score, "live": live}));
+        match pick(&live, &scores, &mut st.rejected, cfg.switch_margin) {
+            Some((setup, score)) => {
+                crate::log::info("setup switch", json!({"from": w.setup.name, "to": setup.name, "replayed_current": scores[0].1, "replayed_new": score, "live": live}));
                 apply(engine, st, setup.clone()).await?;
-                st.trial = Some(Trial { prev: w.setup.clone(), before: live });
+                st.trial = Some(Trial { prev: w.setup.clone(), before: live, claimed: Some(score) });
                 st.counts.switches += 1;
                 did = "switched";
             }
-            _ => {
+            None => {
                 let reference = *st.reference.get_or_insert(live);
                 let is_low = reference.beats(&live, cfg.search_drop);
                 if is_low && st.low == 0 {
@@ -206,7 +242,7 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
         }
     }
     st.last = Some((w.setup.clone(), live));
-    Ok(json!({"counts": st.counts, "setup": w.setup, "live": live, "reference": st.reference, "low_windows": st.low, "replayed": replayed, "cost": cost, "did": did}))
+    Ok(json!({"counts": st.counts, "setup": w.setup, "live": live, "reference": st.reference, "low_windows": st.low, "replayed": replayed, "rejected": st.rejected.iter().map(|r| r.setup.name.as_str()).collect::<Vec<_>>(), "cost": cost, "did": did}))
 }
 
 fn launch(cfg: &AdaptConfig, recording: &PathBuf) {
@@ -214,5 +250,54 @@ fn launch(cfg: &AdaptConfig, recording: &PathBuf) {
     let spawned = std::process::Command::new("sh").arg("-c").arg(cmd).env("INSYSTEM_RECORDING", recording).env("INSYSTEM_LIBRARY", cfg.library.dir()).stdin(std::process::Stdio::null()).spawn();
     if let Err(e) = spawned {
         crate::log::warn("search command", json!({"error": e.to_string()}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn score(within: bool, value: f64, excess: f64) -> Score {
+        Score { within, value, excess, tokens_per_second: value, first_token_ms_p90: 0.0, token_gap_ms_p90: 0.0, requests: 1 }
+    }
+
+    fn named(name: &str) -> Setup {
+        Setup { name: name.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_replay_that_misjudges_the_current_setup_is_not_acted_on() {
+        let scores = vec![(named("now"), Some(score(false, 3.0, 4.0))), (named("other"), Some(score(false, 3.0, 2.9)))];
+        // Served within the limits, replayed over them: no switch.
+        assert!(pick(&score(true, 4.0, 0.0), &scores, &mut Vec::new(), 0.05).is_none());
+        // Served over them too: the saved setup with the smaller excess is taken.
+        assert_eq!(pick(&score(false, 3.0, 4.0), &scores, &mut Vec::new(), 0.05).unwrap().0.name, "other");
+    }
+
+    #[test]
+    fn the_best_saved_setup_is_taken_when_it_beats_the_current_by_the_margin() {
+        let live = score(true, 100.0, 0.0);
+        let scores = vec![(named("now"), Some(score(true, 100.0, 0.0))), (named("a"), Some(score(true, 104.0, 0.0))), (named("b"), Some(score(true, 120.0, 0.0))), (named("c"), Some(score(true, 110.0, 0.0))), (named("d"), None)];
+        assert_eq!(pick(&live, &scores, &mut Vec::new(), 0.05).unwrap().0.name, "b");
+        assert!(pick(&live, &scores[..2], &mut Vec::new(), 0.05).is_none());
+    }
+
+    #[test]
+    fn a_rejected_setup_is_tried_again_once_the_traffic_scores_it_apart() {
+        let rejected = |on| vec![Rejected { setup: named("chat"), at: Instant::now(), on }];
+        let live = score(true, 100.0, 0.0);
+        // On the traffic it was rejected on, it stays out, whatever the replay says of it.
+        let same = vec![(named("now"), Some(score(true, 100.0, 0.0))), (named("chat"), Some(score(true, 121.0, 0.0))), (named("third"), Some(score(true, 90.0, 0.0)))];
+        let mut r = rejected(Some(score(true, 120.0, 0.0)));
+        assert!(pick(&live, &same, &mut r, 0.05).is_none());
+        assert_eq!(r.len(), 1);
+        // Other traffic scores it apart: it is open again, and taken if it is the best there.
+        let other = vec![(named("now"), Some(score(true, 100.0, 0.0))), (named("chat"), Some(score(true, 150.0, 0.0))), (named("third"), Some(score(true, 130.0, 0.0)))];
+        assert_eq!(pick(&live, &other, &mut r, 0.05).unwrap().0.name, "chat");
+        assert!(r.is_empty());
+        // Rejected with no replay of its own, it stays out until its time is up.
+        let mut r = rejected(None);
+        assert_eq!(pick(&live, &other, &mut r, 0.05).unwrap().0.name, "third");
+        assert_eq!(r.len(), 1);
     }
 }

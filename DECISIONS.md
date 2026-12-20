@@ -690,7 +690,10 @@ measured.
   scheduler under any setup with those step times. Drafts are not simulated.
 - **Two clocks** (`server/adapt.rs`, with `--library DIR`). Each window: replay it under every
   saved setup and switch when one beats the current in the same replay; the next window is
-  compared with the one before the change and the change is undone if the score fell. When the
+  compared with the one before the change and the change is undone if the score fell. A replay
+  is acted on only when it puts the current setup on the same side of the limits as the window
+  just served did. A setup that was undone stays out until its replay scores apart from the
+  replay it was switched to on: it is rejected on that traffic, not on any other. When the
   score stays below what the setup had when accepted, the recent traffic is kept and a search
   is asked for, at most once per `--search-min-gap-s`. No agent runs otherwise.
 - **Search** (`insystem search`). Agents get the interface, the target, the engine's sizes and
