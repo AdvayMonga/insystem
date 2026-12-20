@@ -674,7 +674,7 @@ measured.
   the waiting. When the cache has no room: which running request goes back to wait. When a
   request finishes, for each part of what it leaves cached (a run of blocks alike in hits,
   holders and whether the store has them): the rank its blocks are evicted at, and whether it
-  is saved to the block store. A setup answers with values, or with a script (`step`, `rank`,
+  is saved to the block store now, on eviction, or not at all. A setup answers with values, or with a script (`step`, `rank`,
   `victim`, `keep`) over the facts of the engine and of the request, run in a box (no files,
   clock or state; a bound on work). The facts are one table per kind (`STEP_FACTS`,
   `REQUEST_FACTS`, `PART_FACTS`): a field added there reaches scripts and the agents' brief together.

@@ -27,6 +27,7 @@ use std::collections::VecDeque;
 
 use insystem_kvkey::BlockHash;
 
+use crate::kv::Fate;
 use crate::kvcache::{KvCache, Tables, NULL_BLOCK};
 use crate::setup::{PartFacts, Policy, RequestFacts, StepFacts, Values, MAX_PARTS, MAX_WAITED_STEPS};
 use crate::request::{Constraint, FinishReason, Request, RequestId, RequestOutput, SamplingParams};
@@ -159,7 +160,7 @@ pub struct Scheduler {
     blocked: Option<(RequestId, usize)>,
     /// Blocks to release once the result of the given step has returned.
     /// The count is the leading entries whose cached blocks are reused last.
-    deferred_free: Vec<(u64, Tables, Vec<i64>)>,
+    deferred_free: Vec<(u64, Tables, Vec<Fate>)>,
     /// Sequences the executor must drop, sent with the next step.
     to_drop: Vec<RequestId>,
     /// What the scheduler asks at each of its decision points.
@@ -471,13 +472,13 @@ impl Scheduler {
     /// Gives back a sequence's blocks (once no submitted step can write them), tells the
     /// executor to drop it, and resets its progress so it can be recomputed.
     fn retire(&mut self, s: &mut Seq) {
-        self.retire_ranked(s, Vec::new());
+        self.retire_to(s, Vec::new());
     }
 
-    /// As `retire`, with the cached blocks of entry `k` freed at `ranks[k]`.
-    fn retire_ranked(&mut self, s: &mut Seq, ranks: Vec<i64>) {
+    /// As `retire`, with the cached blocks of entry `k` freed to `fates[k]`.
+    fn retire_to(&mut self, s: &mut Seq, fates: Vec<Fate>) {
         let blocks = std::mem::replace(&mut s.blocks, self.kv.empty_tables());
-        self.release_after_inflight(blocks, ranks);
+        self.release_after_inflight(blocks, fates);
         if s.known_to_executor {
             self.to_drop.push(s.id);
             s.known_to_executor = false;
@@ -490,18 +491,18 @@ impl Scheduler {
     }
 
     /// Releases blocks once every submitted step, which may still write them, has returned.
-    fn release_after_inflight(&mut self, blocks: Tables, ranks: Vec<i64>) {
+    fn release_after_inflight(&mut self, blocks: Tables, fates: Vec<Fate>) {
         match self.inflight.back() {
-            Some(sub) => self.deferred_free.push((sub.step, blocks, ranks)),
-            None => self.kv.release_ranked(&blocks, &ranks),
+            Some(sub) => self.deferred_free.push((sub.step, blocks, fates)),
+            None => self.kv.release_to(&blocks, &fates),
         }
     }
 
     /// Asks the policy what becomes of each part of what finished sequence `s` leaves in the
-    /// cache: the rank each entry is freed at, and the entries to save. A part is a run of
+    /// cache: what each entry is freed to, and the entries to save. A part is a run of
     /// entries alike in hits, holders and whether the store holds them; past `MAX_PARTS` the
     /// rest is one part.
-    fn kept(&mut self, s: &Seq) -> (Vec<i64>, Vec<std::ops::Range<usize>>) {
+    fn kept(&mut self, s: &Seq) -> (Vec<Fate>, Vec<std::ops::Range<usize>>) {
         if !self.policy.keeps() {
             return (Vec::new(), Vec::new());
         }
@@ -512,7 +513,7 @@ impl Scheduler {
         };
         let (f, r) = (self.last_facts, self.request_facts(s));
         let (now_ms, block) = ((self.now_s * 1e3) as u64, self.kv.block_size);
-        let mut ranks = vec![0; entries.len()];
+        let mut fates = vec![Fate::default(); entries.len()];
         let mut saves = Vec::new();
         let (mut k, mut parts) = (0, 0);
         while k < entries.len() {
@@ -532,13 +533,13 @@ impl Scheduler {
                 in_store: stored[k] as usize,
             };
             let keep = self.policy.keep(&f, &r, &part);
-            ranks[k..end].fill(keep.rank);
+            fates[k..end].fill(Fate { rank: keep.rank, discard: keep.discard });
             if keep.save {
                 saves.push(k..end);
             }
             k = end;
         }
-        (ranks, saves)
+        (fates, saves)
     }
 
     /// The running sequence to preempt so that sequence `needy` can grow: among those not in
@@ -1007,12 +1008,12 @@ impl Scheduler {
         finished_idx.sort_unstable();
         for &idx in finished_idx.iter().rev() {
             let mut s = self.running.remove(idx);
-            let (ranks, saves) = self.kept(&s);
+            let (fates, saves) = self.kept(&s);
             let saves = if self.cfg.save_finished { std::iter::once(0..s.hashes.len()).collect() } else { saves };
             for entries in saves {
                 self.save_sequence(&s, entries);
             }
-            self.retire_ranked(&mut s, ranks);
+            self.retire_to(&mut s, fates);
             self.finished += 1;
         }
         if self.last_step_s > 0.0 && !record.is_empty() {
@@ -1020,8 +1021,8 @@ impl Scheduler {
         }
         let (ready, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred_free).into_iter().partition(|(after, _, _)| *after <= step);
         self.deferred_free = later;
-        for (_, blocks, ranks) in ready {
-            self.kv.release_ranked(&blocks, &ranks);
+        for (_, blocks, fates) in ready {
+            self.kv.release_to(&blocks, &fates);
         }
         Ok(results)
     }
@@ -1622,15 +1623,17 @@ mod tests {
     }
 
     /// A finished request's cached blocks are reused lowest rank first, so what the policy ranks
-    /// above a later request's outlives it. Asked to, it saves a part to the store.
+    /// above a later request's outlives it. Asked to, it saves a part to the store at once, or
+    /// keeps it out of the store when its room is taken.
     #[test]
     fn the_policy_says_what_outlives_a_finished_request() {
         let cases = [
-            ("fn keep(f, r, p) { #{rank: r.prompt_tokens, save: 1} }", [0, 3], true),
-            ("fn keep(f, r, p) { #{rank: -r.prompt_tokens} }", [2, 1], false),
-            ("fn step(f) { #{} }", [0, 3], false),
+            ("fn keep(f, r, p) { #{rank: r.prompt_tokens, save: 1} }", [0, 3], true, true),
+            ("fn keep(f, r, p) { #{rank: -r.prompt_tokens} }", [2, 1], false, true),
+            ("fn keep(f, r, p) { #{discard: 1} }", [0, 3], false, false),
+            ("fn step(f) { #{} }", [0, 3], false, true),
         ];
-        for (script, kept, stored) in cases {
+        for (script, kept, stored, stored_once_evicted) in cases {
             let mut s = Scheduler::new(
                 SchedulerConfig { max_num_seqs: 8, max_num_batched_tokens: 64, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
                 KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 8 }], true),
@@ -1650,6 +1653,7 @@ mod tests {
             s.add(Request { id: 3, prompt: (500..518).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
             run(&mut s, &mut x, 1);
             assert_eq!([s.kv.cached_prefix_len(&hashes[0]), s.kv.cached_prefix_len(&hashes[1])], kept, "{script}");
+            assert_eq!(s.store.lock().unwrap().is_empty(), !stored_once_evicted, "{script}");
         }
     }
 

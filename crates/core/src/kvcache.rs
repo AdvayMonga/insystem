@@ -17,7 +17,7 @@
 use insystem_kvkey::BlockHash;
 use serde::{Deserialize, Serialize};
 
-use crate::kv::{BlockPool, Cached};
+use crate::kv::{BlockPool, Cached, Fate};
 use crate::store::{BlockCopy, KvEvent, Medium};
 
 /// A table entry whose block was given back or never needed.
@@ -87,7 +87,8 @@ impl KvCache {
         std::mem::take(&mut self.events)
     }
 
-    /// Cached blocks taken for reuse since the last call. Their contents stay intact until the
+    /// Cached blocks taken for reuse since the last call, but those freed not to be saved.
+    /// Their contents stay intact until the
     /// step they were allocated for runs, so they can still be saved to the store.
     pub fn take_evicted(&mut self) -> Vec<(BlockCopy, Option<BlockHash>)> {
         self.note_evictions();
@@ -106,7 +107,7 @@ impl KvCache {
             if g == self.primary && self.publish_events {
                 self.events.push(KvEvent::BlockRemoved { block_hashes: gone.iter().map(|e| e.hash).collect(), medium: Medium::Device });
             }
-            self.evicted.extend(gone.iter().map(|e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent)));
+            self.evicted.extend(gone.iter().filter(|e| !e.discard).map(|e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent)));
         }
     }
 
@@ -251,15 +252,15 @@ impl KvCache {
     }
 
     pub fn release(&mut self, tables: &Tables) {
-        self.release_ranked(tables, &[]);
+        self.release_to(tables, &[]);
     }
 
-    /// As `release`, with the cached blocks of entry `k` freed at `ranks[k]` (0 past its end):
-    /// free cached blocks are reused lowest rank first.
-    pub fn release_ranked(&mut self, tables: &Tables, ranks: &[i64]) {
+    /// As `release`, with the cached blocks of entry `k` freed to `fates[k]` (the default past
+    /// its end).
+    pub fn release_to(&mut self, tables: &Tables, fates: &[Fate]) {
         for (p, t) in self.pools.iter_mut().zip(tables) {
-            let (live, at): (Vec<u32>, Vec<i64>) = t.iter().enumerate().filter(|(_, &b)| b != NULL_BLOCK).map(|(k, &b)| (b, ranks.get(k).copied().unwrap_or(0))).unzip();
-            p.release_ranked(&live, &at);
+            let (live, to): (Vec<u32>, Vec<Fate>) = t.iter().enumerate().filter(|(_, &b)| b != NULL_BLOCK).map(|(k, &b)| (b, fates.get(k).copied().unwrap_or_default())).unzip();
+            p.release_to(&live, &to);
         }
     }
 

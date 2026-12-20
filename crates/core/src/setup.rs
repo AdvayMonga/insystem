@@ -10,7 +10,8 @@
 //!   highest is sent back to wait.
 //! - `keep(f, r, p)`, when a request finishes, for each part of what it leaves in the cache: a
 //!   map with any of `rank` (a whole number; free cached blocks are reused lowest first, the
-//!   earliest freed among equals) and `save` (copy the part to the block store now).
+//!   earliest freed among equals), `save` (copy the part to the block store now) and `discard`
+//!   (do not copy it there when its room is taken).
 //!
 //! `f` holds the fields of [`StepFacts`] as of the last step planned, `r` those of
 //! [`RequestFacts`] and `p` those of [`PartFacts`]. Scripts run in a box: no files, no clock, no state between calls, and a
@@ -188,6 +189,8 @@ pub struct Keep {
     pub rank: i64,
     /// The part is copied to the block store now.
     pub save: bool,
+    /// The part is not copied to the block store when its room is taken.
+    pub discard: bool,
 }
 
 /// The values a setup answers with where it has no script, or its script says nothing.
@@ -415,7 +418,7 @@ impl Policy {
     }
 
     /// What becomes of one part of what a finished request leaves in the cache. With no
-    /// `keep`, it is freed at rank 0 and not saved.
+    /// `keep`, it is freed at rank 0 and saved only when its room is taken.
     pub fn keep(&mut self, f: &StepFacts, r: &RequestFacts, p: &PartFacts) -> Keep {
         let mut k = Keep::default();
         if let Some(said) = self.call::<Map>(3, (f.map(), r.map(), p.map())) {
@@ -425,6 +428,7 @@ impl Policy {
                 None => {}
             }
             k.save = self.number(&said, "save").is_some_and(|n| n > 0);
+            k.discard = self.number(&said, "discard").is_some_and(|n| n > 0);
         }
         k
     }
@@ -494,13 +498,13 @@ mod tests {
         assert_eq!(p.rank(&facts(), &r), 260);
         assert_eq!(p.victim(&facts(), &r), Some(1200));
         let part = PartFacts { start_tokens: 640, tokens: 256, hits: 3, ..Default::default() };
-        assert_eq!(p.keep(&facts(), &r, &part), Keep { rank: -340, save: true });
+        assert_eq!(p.keep(&facts(), &r, &part), Keep { rank: -340, save: true, discard: false });
         // The step is still answered by the values.
         assert_eq!(p.choose(&facts()).admit, usize::MAX);
         // A setup with no script orders by arrival, sends the newest back and keeps everything.
         let mut p = Policy::default();
         assert!(!p.ranks());
-        assert_eq!((p.rank(&facts(), &r), p.victim(&facts(), &r), p.keep(&facts(), &r, &part)), (0, None, Keep { rank: 0, save: false }));
+        assert_eq!((p.rank(&facts(), &r), p.victim(&facts(), &r), p.keep(&facts(), &r, &part)), (0, None, Keep::default()));
         assert!(Policy::new(Setup { script: Some("fn keep(f, r) { #{} }".into()), ..Default::default() }).is_err());
         assert!(Policy::new(Setup { script: Some("fn rank(f, r) { \"first\" }".into()), ..Default::default() }).is_err());
     }

@@ -17,6 +17,17 @@ pub struct Evicted {
     pub hash: BlockHash,
     pub parent: Option<BlockHash>,
     pub block: u32,
+    /// It was freed not to be saved.
+    pub discard: bool,
+}
+
+/// What becomes of a cached block once it is free.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Fate {
+    /// Free cached blocks are reused lowest rank first.
+    pub rank: i64,
+    /// When its room is taken it is not saved to the block store.
+    pub discard: bool,
 }
 
 /// What the pool knows of a cached block.
@@ -38,6 +49,7 @@ struct Block {
     parent: Option<BlockHash>,
     hits: u32,
     born_ms: u64,
+    discard: bool,
     /// Its place among the free cached blocks, while it is one.
     place: Option<(i64, u64)>,
 }
@@ -60,7 +72,7 @@ pub struct BlockPool {
 impl BlockPool {
     pub fn new(num_blocks: usize, prefix_caching: bool) -> Self {
         Self {
-            blocks: vec![Block { ref_cnt: 0, hash: None, parent: None, hits: 0, born_ms: 0, place: None }; num_blocks],
+            blocks: vec![Block { ref_cnt: 0, hash: None, parent: None, hits: 0, born_ms: 0, discard: false, place: None }; num_blocks],
             plain: (0..num_blocks as u32).rev().collect(),
             ranked: BTreeSet::new(),
             freed: 0,
@@ -125,7 +137,7 @@ impl BlockPool {
             blk.place = None;
             if let Some(h) = blk.hash.take() {
                 self.cached.remove(&h);
-                self.evicted.push(Evicted { hash: h, parent: blk.parent, block: b });
+                self.evicted.push(Evicted { hash: h, parent: blk.parent, block: b, discard: blk.discard });
             }
             blk.ref_cnt = 1;
             blk.hits = 0;
@@ -135,14 +147,14 @@ impl BlockPool {
     }
 
     /// Drops one reference on each block; those left with none are free, the cached ones at
-    /// rank 0.
+    /// rank 0, to be saved.
     pub fn release(&mut self, blocks: &[u32]) {
-        self.release_ranked(blocks, &[]);
+        self.release_to(blocks, &[]);
     }
 
-    /// As `release`, with block `i` freed at `ranks[i]` (0 past its end). Among equals a
-    /// sequence's last blocks are reused before its first.
-    pub fn release_ranked(&mut self, blocks: &[u32], ranks: &[i64]) {
+    /// As `release`, with block `i` freed to `fates[i]` (the default past its end). Among equal
+    /// ranks a sequence's last blocks are reused before its first.
+    pub fn release_to(&mut self, blocks: &[u32], fates: &[Fate]) {
         for (i, &b) in blocks.iter().enumerate().rev() {
             let blk = &mut self.blocks[b as usize];
             debug_assert!(blk.ref_cnt > 0);
@@ -154,7 +166,9 @@ impl BlockPool {
                 self.plain.push(b);
                 continue;
             }
-            let place = (ranks.get(i).copied().unwrap_or(0), self.freed);
+            let fate = fates.get(i).copied().unwrap_or_default();
+            blk.discard = fate.discard;
+            let place = (fate.rank, self.freed);
             self.freed += 1;
             blk.place = Some(place);
             self.ranked.insert((place.0, place.1, b));
@@ -234,9 +248,10 @@ mod tests {
         for (i, &b) in a.iter().enumerate() {
             m.register(b, BlockHash(10 + i as u128), None);
         }
-        m.release_ranked(&a, &[5, 1, 9]);
+        m.release_to(&a, &[5, 1, 9].map(|rank| Fate { rank, discard: rank == 1 }));
         // The block with no rank given is at 0, then 1, 5, 9.
         assert_eq!(m.allocate(3).unwrap(), vec![a[3], a[1], a[0]]);
+        assert_eq!(m.take_evicted().iter().map(|e| e.discard).collect::<Vec<_>>(), vec![false, true, false]);
         assert_eq!(m.lookup(&BlockHash(12)), Some(a[2]));
         // A prefix that finds a block counts a hit and takes it out of the free blocks.
         m.acquire(a[2]);
