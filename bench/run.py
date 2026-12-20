@@ -5,9 +5,11 @@
 
 ENGINE is insystem, vllm or sglang, or any label with --serve CMD (a command that serves the model on port 8000).
 Suites: agentx (the default; AgentX through AIPerf, a fresh server per point), shapes (bench/serve_bench.py's
-regimes, a fresh server per repeat) and profile (`insystem bench --profile` per batch size). Each point appends one
-row to OUT/results.jsonl with the requests in flight sampled from the server's /metrics; a rerun skips the points
-already there. Needs a machine set up by tools/gpu-setup.sh and a python with aiohttp (~/venvs/aiperf/bin/python).
+regimes, a fresh server per repeat), profile (`insystem bench --profile` per batch size and per context length) and
+cold (launch with the engine's caches deleted to the first correct answer). Each point appends one row to
+OUT/results.jsonl; a served point's row has the requests in flight and, under `metrics`, the change of every metric
+on the server's /metrics over it. insystem also writes its step log beside the server log. A rerun skips the
+points already there. Needs a machine set up by tools/gpu-setup.sh and a python with aiohttp (~/venvs/aiperf/bin/python).
 INSYSTEM_ARGS replaces insystem's device arguments (default: --device cuda --kernels ~/kernels/sm_90a).
 """
 
@@ -33,7 +35,10 @@ PORT = 8000
 URL = f"http://127.0.0.1:{PORT}"
 BIN = ROOT / "target" / "release" / "insystem"
 INSYSTEM_ARGS = os.environ.get("INSYSTEM_ARGS", f"--device cuda --kernels {HOME}/kernels/sm_90a")
-RUNNING = re.compile(r"^(?:vllm:num_requests_running|sglang:num_running_reqs)\S*\s+(\S+)", re.M)
+RUNNING = ("vllm:num_requests_running", "sglang:num_running_reqs")
+SAMPLE = re.compile(r"^([A-Za-z_:][\w:]*)(?:\{[^}]*\})?\s+(\S+)", re.M)
+CACHES = (".cache/vllm", ".cache/torch", ".triton", ".cache/flashinfer", ".nv/ComputeCache")   # compiled at startup
+QUESTION = "What is 17 + 25? Reply with the number only."
 KEY = ("engine", "tier", "suite", "name", "load", "rep")
 
 
@@ -72,6 +77,7 @@ class Run:
         self.results = self.out / "results.jsonl"
         self.server_pin, self.client_pin = pins()
         self.serve = " ".join(x for x in (a.serve or serve_cmd(a.engine, a.model, self.grid), a.extra) if x)
+        self.step_log = a.engine == "insystem" and not a.serve
         commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True)
         self.base = {"engine": a.engine, "tier": a.tier, "model": a.model, "commit": commit.stdout.strip()}
         rows = [json.loads(x) for x in self.results.read_text().splitlines()] if self.results.exists() else []
@@ -86,7 +92,7 @@ class Run:
         row = {**self.base, "suite": suite, "name": name, "load": load, "rep": rep, **row}
         with open(self.results, "a") as f:
             f.write(json.dumps(row) + "\n")
-        print(json.dumps({k: row.get(k) for k in (*KEY, "in_flight_mean", "output_tok_s", "error")}), flush=True)
+        print(json.dumps({k: row.get(k) for k in (*KEY, "in_flight_mean", "output_tok_s", "first_correct_answer_s", "error")}), flush=True)
 
     def sh(self, cmd, log):
         """`cmd` run to its end with its output in `log`; its stdout, or None when it failed."""
@@ -101,7 +107,7 @@ class Run:
     @contextmanager
     def server(self, log):
         """The engine serving until the block ends."""
-        cmd = self.server_pin + self.serve
+        cmd = self.server_pin + self.serve + (f" --step-log {str(log)[:-len('server.log')]}steps.csv" if self.step_log else "")
         if self.a.dry_run:
             print(f"# server: {cmd}")
             yield
@@ -110,14 +116,14 @@ class Run:
         with open(log, "a") as f:
             p = subprocess.Popen(cmd, shell=True, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, env=env)
         try:
-            for _ in range(1800):
+            for _ in range(7200):
                 if p.poll() is not None:
                     raise SystemExit(f"the server exited with {p.returncode}; see {log}")
                 try:
                     urllib.request.urlopen(URL + "/v1/models", timeout=2)
                     break
                 except OSError:
-                    time.sleep(1)
+                    time.sleep(0.25)
             else:
                 raise SystemExit(f"the server did not come up in 30 minutes; see {log}")
             yield
@@ -144,7 +150,7 @@ class Run:
                    f"--max-context-length {self.grid['serve']['max_model_len']} --concurrency {c} "
                    f"--benchmark-duration {g['duration_s']} --random-seed {g['seed']} --ui simple "
                    f"--output-artifact-dir {art}")
-            with self.server(self.dir / f"agentx-c{c}.server.log"), InFlight() as flight:
+            with self.server(self.dir / f"agentx-c{c}.server.log"), Watch() as flight:
                 ok = self.sh(cmd, self.dir / f"agentx-c{c}.log") is not None
             if a.dry_run:
                 continue
@@ -171,7 +177,7 @@ class Run:
             with self.server(self.dir / f"shapes-rep{rep}.server.log"):
                 self.serve_bench(self.grid["warmup"], self.grid["warmup"]["concurrency"], None, log)
                 for name, spec, c in todo:
-                    with InFlight() as flight:
+                    with Watch() as flight:
                         row = self.serve_bench(spec, c, tier["prompts_per_conc"], log)
                     if not self.a.dry_run:
                         self.add("shapes", name, c, rep, {**flight.row(), **(row or {"error": "serve_bench failed"})})
@@ -179,46 +185,92 @@ class Run:
     def profile(self):
         if self.a.engine != "insystem":
             raise SystemExit("the profile suite is insystem's own bench; run it with ENGINE insystem")
-        p, d = self.grid["profile"], HOME / "models" / self.a.model.split("/")[-1]
-        for b in p["batch"].get(self.a.tier, []):
-            if self.done("profile", "profile", b):
+        p, tier = self.grid["profile"], self.a.tier
+        mixed = [("profile", b, p["max_model_len"], b, 2 * b, p["input_len"], p["output_len"]) for b in p["batch"].get(tier, [])]
+        c = p["context"]
+        long = [(f"context-n{n}", ln, c["max_model_len"], c["max_num_seqs"], n, ln, c["output_len"])
+                for n in c["prompts"].get(tier, []) for ln in c["input_len"].get(tier, [])]
+        d = HOME / "models" / self.a.model.split("/")[-1]
+        for name, load, max_len, seqs, prompts, isl, osl in mixed + long:
+            if self.done("profile", name, load):
                 continue
-            rows = self.dir / f"profile-b{b}.jsonl"
-            ok = self.sh(f"{BIN} bench --model {d} {INSYSTEM_ARGS} --max-model-len {p['max_model_len']} "
-                         f"--max-num-seqs {b} --adapt-every-s 0 --profile --num-prompts {2 * b} "
-                         f"--input-len {p['input_len']} --output-len {p['output_len']} {self.a.extra} --out {rows}",
-                         self.dir / f"profile-b{b}.txt") is not None
+            rows = self.dir / f"{name}-{load}.jsonl"
+            ok = self.sh(f"{BIN} bench --model {d} {INSYSTEM_ARGS} --max-model-len {max_len} --max-num-seqs {seqs} "
+                         f"--adapt-every-s 0 --profile --num-prompts {prompts} --input-len {isl} --output-len {osl} "
+                         f"{self.a.extra} --out {rows}", self.dir / f"{name}-{load}.txt") is not None
             if not self.a.dry_run:
                 row = json.loads(rows.read_text().splitlines()[-1]) if ok else {"error": "insystem bench failed"}
-                self.add("profile", "profile", b, 0, row)
+                self.add("profile", name, load, 0, row)
+
+    def cold(self):
+        body = json.dumps({"model": self.a.model, "messages": [{"role": "user", "content": QUESTION}],
+                           "max_tokens": 256, "temperature": 0}).encode()
+        for rep in range(self.grid["tiers"][self.a.tier]["repeats"]):
+            if self.done("cold", "cold", 0, rep):
+                continue
+            wipe = "rm -rf " + " ".join(str(HOME / c) for c in CACHES) + "; sync; echo 3 | sudo -n tee /proc/sys/vm/drop_caches"
+            self.sh(wipe, self.dir / f"cold-rep{rep}.log")
+            t0 = time.monotonic()
+            with self.server(self.dir / f"cold-rep{rep}.server.log"):
+                while not self.a.dry_run:
+                    req = urllib.request.Request(URL + "/v1/chat/completions", body, {"Content-Type": "application/json"})
+                    try:
+                        if "42" in urllib.request.urlopen(req, timeout=600).read().decode():
+                            break
+                    except OSError:
+                        pass
+                    time.sleep(0.25)
+            if not self.a.dry_run:
+                self.add("cold", "cold", 0, rep, {"first_correct_answer_s": time.monotonic() - t0})
 
 
-class InFlight:
-    """Requests running on the server, sampled each second from its /metrics over a `with` block."""
+def metrics():
+    """{name: (type, value)} of the server's /metrics, summed over labels, without histogram buckets."""
+    text = urllib.request.urlopen(URL + "/metrics", timeout=5).read().decode()
+    kinds = dict(x.split()[2:4] for x in text.splitlines() if x.startswith("# TYPE "))
+    out = {}
+    for name, v in SAMPLE.findall(text):
+        if name.endswith("_bucket"):
+            continue
+        kind = kinds.get(name) or kinds.get(re.sub(r"_(total|sum|count)$", "", name))
+        try:
+            out[name] = ("gauge" if kind == "gauge" else "counter", out.get(name, ("", 0.0))[1] + float(v))
+        except ValueError:
+            pass
+    return out
+
+
+class Watch:
+    """The server's metrics over a `with` block: requests running each second, every counter's change, gauges' last value."""
 
     def __enter__(self):
-        self.samples, self.stop = [], threading.Event()
+        self.samples, self.stop, self.after = [], threading.Event(), {}
+        self.before = self.read()
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.thread.start()
         return self
 
+    def read(self):
+        try:
+            return metrics()
+        except OSError:
+            return {}
+
     def loop(self):
         while not self.stop.wait(1):
-            try:
-                text = urllib.request.urlopen(URL + "/metrics", timeout=5).read().decode()
-            except OSError:
-                continue
-            got = RUNNING.findall(text)
+            got = [v for k, (_, v) in self.read().items() if k in RUNNING]
             if got:
-                self.samples.append(sum(map(float, got)))
+                self.samples.append(sum(got))
 
     def __exit__(self, *exc):
         self.stop.set()
         self.thread.join()
+        self.after = self.read()
 
     def row(self):
         s = self.samples
-        return {"in_flight_mean": statistics.mean(s) if s else None, "in_flight_max": max(s) if s else None}
+        change = {k: v if kind == "gauge" else v - self.before.get(k, (kind, 0.0))[1] for k, (kind, v) in sorted(self.after.items())}
+        return {"in_flight_mean": statistics.mean(s) if s else None, "in_flight_max": max(s) if s else None, "metrics": change}
 
 
 def agentx_row(d):
@@ -239,7 +291,7 @@ def agentx_row(d):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("engine")
-    ap.add_argument("--suite", nargs="+", choices=["agentx", "shapes", "profile"], default=["agentx"])
+    ap.add_argument("--suite", nargs="+", choices=["agentx", "shapes", "profile", "cold"], default=["agentx"])
     ap.add_argument("--tier", choices=["quick", "full"], default="quick")
     ap.add_argument("--model", default="openai/gpt-oss-20b")
     ap.add_argument("--out", default="~/results/bench")

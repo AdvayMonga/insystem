@@ -34,6 +34,11 @@
   },
   "profile": {
     "input_len": 1024, "output_len": 256, "max_model_len": 8192,
-    "batch": {"quick": [1, 64, 256, 1024], "full": [1, 16, 64, 128, 256, 512, 1024]}
+    "batch": {"quick": [1, 64, 256, 1024], "full": [1, 16, 64, 128, 256, 512, 1024]},
+    "context": {
+      "max_model_len": 131072, "max_num_seqs": 64, "output_len": 128,
+      "prompts": {"quick": [8], "full": [1, 8]},
+      "input_len": {"quick": [16384, 100000], "full": [1024, 16384, 65536, 100000]}
+    }
   }
 }
