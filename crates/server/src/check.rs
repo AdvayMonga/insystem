@@ -1,6 +1,7 @@
 //! Equivalence against a reference (Hugging Face transformers, fp32) written by
 //! `tools/reference.py`: greedy tokens must match, except after a step where the reference's top
-//! two log-probabilities are within the tolerance (a near-tie either side may take); log-probs of
+//! two log-probabilities are within twice the tolerance (a near-tie either side may take: each of
+//! the two may be off by the tolerance, in opposite directions); log-probs of
 //! matched tokens must be within the tolerance. The tolerance is `logprob_tol`. When the
 //! reference records how far transformers itself drifts in bf16 (`tools/precision_floor.py`),
 //! the mean difference must also be within that run's mean, and the tolerance on single tokens
@@ -48,10 +49,14 @@ struct Reference {
     bf16_mean: Option<f64>,
 }
 
+/// Whether two candidates `margin` apart in the reference may swap when each one's
+/// log-probability is within `tol` of the reference's.
+fn near_tie(margin: f32, tol: f32) -> bool {
+    margin < 2.0 * tol
+}
+
 pub fn run(a: CheckArgs) -> anyhow::Result<()> {
     let r: Reference = serde_json::from_str(&std::fs::read_to_string(&a.reference)?)?;
-    // Divergences where the reference's top-2 margin is below the tolerance are near-ties:
-    // logits off by that much can swap two candidates that close.
     let tol = a.logprob_tol.max(2.0 * r.bf16_floor);
     let mut eng = build_engine(&a.engine, false)?;
     let n = r.prompts.len();
@@ -88,7 +93,7 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
     for (i, (o, g)) in r.outputs.iter().cycle().zip(&got).enumerate() {
         for j in 0..o.tokens.len() {
             if g.0[j] != o.tokens[j] {
-                if o.margins[j] < tol {
+                if near_tie(o.margins[j], tol) {
                     ties += 1;
                 } else {
                     ok = false;
@@ -125,4 +130,15 @@ pub fn run(a: CheckArgs) -> anyhow::Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_candidates_swap_when_each_moves_by_the_tolerance() {
+        assert!(near_tie(0.388, 0.238));
+        assert!(!near_tie(0.48, 0.238));
+    }
 }
