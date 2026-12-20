@@ -108,10 +108,14 @@ pub struct EngineArgs {
     /// 2, 4, 8, then every 16. `max_num_seqs` is always one.
     #[arg(long, value_delimiter = ',')]
     pub decode_menu: Vec<usize>,
-    /// The setup the engine starts with (JSON: `name`, `values`, `script`); without it `serve`
-    /// takes the library's current setup, and otherwise the default values answer.
-    #[arg(long)]
+    /// The setup the engine starts with (JSON: `name`, `values`, `script`, `layout`); without it
+    /// `serve` takes the library's current setup, and otherwise the default values answer. The
+    /// sizes its layout names take the place of this command's.
+    #[arg(long, env = "INSYSTEM_SETUP")]
     pub setup: Option<PathBuf>,
+    /// The library's current setup, when `--setup` names none.
+    #[arg(skip)]
+    pub start: Option<insystem_core::Setup>,
     /// Requests the server holds beyond `max_num_seqs` (serve only); more are answered 429.
     #[arg(long, default_value_t = 1024)]
     pub max_queued_requests: usize,
@@ -198,8 +202,39 @@ pub enum DeviceKind {
     Cuda,
 }
 
-/// The engine `a` describes; with `publish_kv_events` it records prefix changes for routers.
+/// Bytes of KV one token of context takes in the cache or the store.
+pub fn kv_bytes_per_token(spec: &insystem_model::ModelSpec) -> usize {
+    spec.layers.iter().map(|l| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim).sum()
+}
+
+/// The setup `a`'s engine starts with: `--setup`'s, else the one given it.
+pub fn start_setup(a: &EngineArgs) -> anyhow::Result<Option<insystem_core::Setup>> {
+    match &a.setup {
+        Some(f) => Ok(Some(serde_json::from_str(&anyhow::Context::with_context(std::fs::read_to_string(f), || format!("--setup {}", f.display()))?)?)),
+        None => Ok(a.start.clone()),
+    }
+}
+
+/// `a` with the sizes `layout` names, for a model whose KV takes `bytes_per_token`.
+fn laid_out(a: &EngineArgs, layout: &insystem_core::Layout, bytes_per_token: usize) -> EngineArgs {
+    let gb = |tokens: usize| (tokens * bytes_per_token) as f64 / (1u64 << 30) as f64;
+    let mut a = a.clone();
+    a.max_num_seqs = layout.max_num_seqs.unwrap_or(a.max_num_seqs);
+    a.max_num_batched_tokens = layout.max_num_batched_tokens.unwrap_or(a.max_num_batched_tokens);
+    a.pipeline_depth = layout.pipeline_depth.or(a.pipeline_depth);
+    a.kv_cache_gb = layout.kv_tokens.map(gb).or(a.kv_cache_gb);
+    a.kv_store_gb = layout.store_tokens.map(gb).unwrap_or(a.kv_store_gb);
+    a
+}
+
+/// The engine `a` describes, with the sizes its starting setup's layout names; with
+/// `publish_kv_events` it records prefix changes for routers.
 pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<engine_thread::ServerEngine> {
+    let start = start_setup(a)?;
+    let a = &match &start {
+        Some(s) => laid_out(a, &s.layout, kv_bytes_per_token(&insystem_model::hf::load_spec(&a.model)?)),
+        None => a.clone(),
+    };
     anyhow::ensure!(a.role != Role::Prefill || a.kv_store_gb > 0.0, "--role prefill keeps KV in the block store: set --kv-store-gb");
     if a.threads > 0 {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(a.threads).build_global();
@@ -289,8 +324,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
         },
         exec,
     )?;
-    if let Some(f) = &a.setup {
-        let setup: insystem_core::Setup = serde_json::from_str(&std::fs::read_to_string(f)?)?;
+    if let Some(setup) = start {
         log::info("setup", serde_json::json!({"setup": setup}));
         engine.sched.set_policy(insystem_core::Policy::new(setup).map_err(anyhow::Error::msg)?);
     }

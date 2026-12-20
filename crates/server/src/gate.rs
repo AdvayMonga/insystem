@@ -1,10 +1,11 @@
 //! The real-hardware gate: a trace driven at a running engine over HTTP under a given setup,
-//! and the score the engine itself measured for it.
+//! and the score the engine itself measured for it. The engine may be a process the gate
+//! starts itself, so that it can be started again with another layout.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use insystem_core::Setup;
+use insystem_core::{Layout, Setup};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
@@ -54,6 +55,12 @@ impl Gate {
     pub async fn current(&self) -> anyhow::Result<(Setup, EngineFacts)> {
         let v = self.call(reqwest::Method::GET, "/admin/setup", None).await?;
         Ok((serde_json::from_value(v["setup"].clone())?, serde_json::from_value(v["facts"].clone())?))
+    }
+
+    /// The sizes the engine started with.
+    pub async fn layout(&self) -> anyhow::Result<Layout> {
+        let v = self.call(reqwest::Method::GET, "/admin/setup", None).await?;
+        Ok(serde_json::from_value(v["layout"].clone())?)
     }
 
     /// Puts `setup` into effect.
@@ -120,5 +127,63 @@ impl Gate {
             Recorded { t: l["start"].as_f64().unwrap_or(0.0), out: r["out"].as_u64().unwrap_or(1) as u32, hash_ids: r["hash_ids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect(), tail: r["tail"].as_u64().unwrap_or(0) as usize, greedy: r["greedy"].as_bool().unwrap_or(true) }
         });
         Ok(Run { score: serde_json::from_value(w["score"].clone())?, facts, cost: serde_json::from_value(w["cost"].clone())?, requests: requests.collect() })
+    }
+}
+
+/// An engine process the gate started, in a process group of its own.
+pub struct Started {
+    child: std::process::Child,
+}
+
+impl Started {
+    /// Runs `command` through the shell, with `INSYSTEM_SETUP` naming `setup`'s file when
+    /// there is one, and waits until the engine at `gate` answers; fails when the command
+    /// exits first or `wait` passes.
+    pub async fn start(command: &str, setup: Option<&std::path::Path>, gate: &Gate, wait: Duration) -> anyhow::Result<Self> {
+        use std::os::unix::process::CommandExt;
+        // The shell's group is ended when this process's end of its input closes, so the engine
+        // does not outlive a search that died.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(r#"exec 3<&0; ( read _ <&3; kill -TERM 0 ) & eval "$INSYSTEM_GATE_COMMAND" </dev/null"#).env("INSYSTEM_GATE_COMMAND", command).stdin(std::process::Stdio::piped()).process_group(0);
+        match setup {
+            Some(f) => cmd.env("INSYSTEM_SETUP", f),
+            None => cmd.env_remove("INSYSTEM_SETUP"),
+        };
+        let mut started = Self { child: cmd.spawn()? };
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Some(status) = started.child.try_wait()? {
+                anyhow::bail!("the gate command ended before its engine answered: {status}");
+            }
+            if gate.current().await.is_ok() {
+                return Ok(started);
+            }
+            anyhow::ensure!(tokio::time::Instant::now() < until, "the gate's engine did not answer within {} s", wait.as_secs());
+        }
+    }
+
+    /// Ends the command and everything it started, and waits until all of it is gone.
+    pub fn stop(&mut self) {
+        drop(self.child.stdin.take());
+        let group = format!("-{}", self.child.id());
+        let signal = |name: &str| std::process::Command::new("kill").args([name, "--", &group]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+        signal("-TERM");
+        for _ in 0..300 {
+            let _ = self.child.try_wait();
+            // Signal 0 reaches the group while any process of it is left.
+            if !signal("-0") {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        signal("-KILL");
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

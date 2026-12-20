@@ -16,7 +16,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use insystem_core::{Constraint, Policy, Request, RequestOutput, SamplingParams, Setup};
+use insystem_core::{Constraint, Request, RequestOutput, SamplingParams, Setup};
 use serde_json::{json, Value};
 use tokio::sync::mpsc as amp;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -124,6 +124,10 @@ pub struct ServeArgs {
     /// `INSYSTEM_LIBRARY` name the recording and the library.
     #[arg(long)]
     search_command: Option<String>,
+    /// Shell command run when a saved setup with another layout would serve the traffic better:
+    /// `INSYSTEM_SETUP` names its file, for an engine started in this one's place to take.
+    #[arg(long)]
+    swap_command: Option<String>,
 }
 
 pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
@@ -155,6 +159,12 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
             None
         }
     };
+    let library = opts.library.as_deref().map(crate::library::Library::open).transpose()?;
+    // Without `--setup`, the library's current setup.
+    if args.setup.is_none() {
+        args.start = library.as_ref().and_then(|lib| lib.current().and_then(|name| lib.entries().ok()?.into_iter().find(|e| e.setup.name == name)).map(|e| e.setup));
+    }
+    let asked = crate::start_setup(&args)?.map(|s| s.layout).unwrap_or_default();
     // The server publishes prefix changes at /kv/events.
     let engine = crate::build_engine(&args, true)?;
     let max_model_len = engine.sched.cfg.max_model_len;
@@ -168,14 +178,6 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
         None => None,
     };
     let target = opts.target.as_deref().map(crate::target::Target::load).transpose()?.unwrap_or_default();
-    let library = opts.library.as_deref().map(crate::library::Library::open).transpose()?;
-    let saved = |lib: &crate::library::Library| lib.current().and_then(|name| lib.entries().ok()?.into_iter().find(|e| e.setup.name == name)).map(|e| e.setup);
-    // Without `--setup`, the library's current setup.
-    let mut engine = engine;
-    if let Some(setup) = library.as_ref().filter(|_| args.setup.is_none()).and_then(saved) {
-        log::info("setup", json!({"setup": setup}));
-        engine.sched.set_policy(Policy::new(setup).map_err(anyhow::Error::msg)?);
-    }
     let adapt = library.as_ref().filter(|_| opts.adapt_every_s > 0).map(|library| crate::adapt::AdaptConfig {
         every: std::time::Duration::from_secs(opts.adapt_every_s),
         target,
@@ -185,11 +187,12 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
         search_after: opts.search_after,
         search_min_gap: std::time::Duration::from_secs(opts.search_min_gap_s),
         search_command: opts.search_command.clone(),
+        swap_command: opts.swap_command.clone(),
         keep: std::time::Duration::from_secs(opts.adapt_every_s * 10),
     });
     let status = adapt.as_ref().map(|_| crate::adapt::Status::default());
     let stall = (args.stall_timeout_s > 0).then(|| std::time::Duration::from_secs(args.stall_timeout_s));
-    let engine = engine_thread::spawn(engine, opts.record || adapt.is_some(), stall);
+    let engine = engine_thread::spawn(engine, opts.record || adapt.is_some(), stall, asked);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let api_key = opts.api_key.filter(|k| !k.is_empty());
     let transfer = Transfer::new(&args.kv_peers, &rt.block_on(engine.kv_info())?, api_key.as_deref())?;

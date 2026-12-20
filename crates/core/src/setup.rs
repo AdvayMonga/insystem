@@ -17,6 +17,9 @@
 //! [`RequestFacts`] and `p` those of [`PartFacts`]. Scripts run in a box: no files, no clock, no state between calls, and a
 //! bound on the work of one call. The scheduler holds every answer to what the engine can do,
 //! so a policy changes how fast requests are served and never what they are answered.
+//!
+//! A setup may also name a [`Layout`]: sizes an engine takes when it starts. A running engine
+//! takes a setup only when its layout is the one the engine started with.
 
 use rhai::{Dynamic, Engine, Map, Scope, AST};
 use serde::{Deserialize, Serialize};
@@ -237,7 +240,71 @@ impl Values {
     }
 }
 
-/// A setup as it is stored and sent: its values, and the source of its script if it has one.
+/// Sizes an engine takes when it starts; a field left out is the engine's own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    /// Most sequences the engine runs.
+    #[serde(default)]
+    pub max_num_seqs: Option<usize>,
+    /// Most tokens the engine takes in one step.
+    #[serde(default)]
+    pub max_num_batched_tokens: Option<usize>,
+    /// Steps the engine keeps in flight.
+    #[serde(default)]
+    pub pipeline_depth: Option<usize>,
+    /// Tokens the KV cache holds.
+    #[serde(default)]
+    pub kv_tokens: Option<usize>,
+    /// Tokens the block store holds.
+    #[serde(default)]
+    pub store_tokens: Option<usize>,
+}
+
+impl Layout {
+    /// Whether an engine started with `engine` already has every size this layout names.
+    pub fn fits(&self, engine: &Layout) -> bool {
+        let same = |want: Option<usize>, has: Option<usize>| want.is_none() || want == has;
+        same(self.max_num_seqs, engine.max_num_seqs)
+            && same(self.max_num_batched_tokens, engine.max_num_batched_tokens)
+            && same(self.pipeline_depth, engine.pipeline_depth)
+            && same(self.kv_tokens, engine.kv_tokens)
+            && same(self.store_tokens, engine.store_tokens)
+    }
+
+    /// Whether an engine like `engine` could be started with this layout: every size in its
+    /// range, and the cache and the store together within what `engine`'s take.
+    pub fn check(&self, engine: &Layout) -> Result<(), String> {
+        let within = |name: &str, v: Option<usize>, lo: usize, hi: usize| match v {
+            Some(v) if v < lo || v > hi => Err(format!("layout: {name} is {v}, not {lo} to {hi}")),
+            _ => Ok(()),
+        };
+        within("max_num_seqs", self.max_num_seqs, 1, MAX_LAYOUT_SEQS)?;
+        within("max_num_batched_tokens", self.max_num_batched_tokens, 16, MAX_LAYOUT_STEP_TOKENS)?;
+        within("pipeline_depth", self.pipeline_depth, 1, MAX_LAYOUT_DEPTH)?;
+        let (kv, store) = (engine.kv_tokens.unwrap_or(0), engine.store_tokens.unwrap_or(0));
+        within("kv_tokens", self.kv_tokens, 1, usize::MAX)?;
+        let asked = self.kv_tokens.unwrap_or(kv).saturating_add(self.store_tokens.unwrap_or(store));
+        if asked > kv + store {
+            return Err(format!("layout: kv_tokens and store_tokens come to {asked}, more than the {} the engine's memory holds", kv + store));
+        }
+        Ok(())
+    }
+
+    /// This layout, with `engine`'s sizes where it names none.
+    pub fn over(&self, engine: &Layout) -> Layout {
+        Layout {
+            max_num_seqs: self.max_num_seqs.or(engine.max_num_seqs),
+            max_num_batched_tokens: self.max_num_batched_tokens.or(engine.max_num_batched_tokens),
+            pipeline_depth: self.pipeline_depth.or(engine.pipeline_depth),
+            kv_tokens: self.kv_tokens.or(engine.kv_tokens),
+            store_tokens: self.store_tokens.or(engine.store_tokens),
+        }
+    }
+}
+
+/// A setup as it is stored and sent: its values, the source of its script if it has one, and
+/// the layout it needs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Setup {
@@ -247,6 +314,8 @@ pub struct Setup {
     pub values: Values,
     #[serde(default)]
     pub script: Option<String>,
+    #[serde(default)]
+    pub layout: Layout,
 }
 
 /// Work one call of a script may do, in the script engine's operations.
@@ -255,6 +324,10 @@ const MAX_OPERATIONS: u64 = 20_000;
 const MAX_FAILURES: u32 = 8;
 /// Steps a request waits, with room to run it, before it is admitted whatever the policy says.
 pub const MAX_WAITED_STEPS: usize = 256;
+/// The most a layout may name for sequences, a step's tokens and steps in flight.
+pub const MAX_LAYOUT_SEQS: usize = 4096;
+pub const MAX_LAYOUT_STEP_TOKENS: usize = 65536;
+pub const MAX_LAYOUT_DEPTH: usize = 4;
 /// Most parts of one finished request a policy is asked about.
 pub const MAX_PARTS: usize = 8;
 /// Prompts under way are given at least this share of a step's tokens: one in this many.
@@ -289,7 +362,7 @@ impl Default for Policy {
 
 impl Policy {
     pub fn values(values: Values) -> Self {
-        Self { setup: Setup { name: String::new(), values, script: None }, script: None, failures: 0, max_drafts: MAX_DRAFTS, errors: 0, last_error: None }
+        Self { setup: Setup { values, ..Default::default() }, script: None, failures: 0, max_drafts: MAX_DRAFTS, errors: 0, last_error: None }
     }
 
     /// Compiles `setup`'s script; fails when it does not compile, defines none of the functions
@@ -469,7 +542,7 @@ mod tests {
     #[test]
     fn a_script_answers_from_the_facts_and_values_fill_what_it_leaves_out() {
         let script = "fn step(f) { if f.decode_rows >= 64 && f.steps_since_admission < 3 { #{admit: 0} } else { #{admit: f.waiting, prompt_tokens: 512} } }";
-        let mut p = Policy::new(Setup { name: "gather".into(), values: Values { drafts: 1, ..Default::default() }, script: Some(script.into()) }).unwrap();
+        let mut p = Policy::new(Setup { name: "gather".into(), values: Values { drafts: 1, ..Default::default() }, script: Some(script.into()), ..Default::default() }).unwrap();
         assert_eq!(p.choose(&facts()), StepChoice { admit: 0, prompt_tokens: usize::MAX, drafts: 1, step_tokens: 2048, reserve_tokens: None });
         assert_eq!(p.choose(&StepFacts { steps_since_admission: 3, ..facts() }), StepChoice { admit: 3, prompt_tokens: 512, drafts: 1, step_tokens: 2048, reserve_tokens: None });
         assert_eq!(p.errors, 0);
@@ -536,5 +609,20 @@ mod tests {
         let s: Setup = serde_json::from_str(r#"{"name": "a", "values": {"admit_every": 4}}"#).unwrap();
         assert_eq!(s.values, Values { admit_every: 4, ..Default::default() });
         assert!(serde_json::from_str::<Setup>(r#"{"valuez": {}}"#).is_err());
+    }
+
+    #[test]
+    fn a_layout_fits_an_engine_that_has_every_size_it_names() {
+        let engine = Layout { max_num_seqs: Some(64), max_num_batched_tokens: Some(2048), pipeline_depth: Some(2), kv_tokens: Some(1 << 20), store_tokens: Some(0) };
+        assert!(Layout::default().fits(&engine));
+        assert!(Layout { max_num_seqs: Some(64), ..Default::default() }.fits(&engine));
+        let bigger = Layout { store_tokens: Some(1 << 18), ..Default::default() };
+        assert!(!bigger.fits(&engine));
+        assert_eq!(bigger.over(&engine), Layout { store_tokens: Some(1 << 18), ..engine });
+        assert!(Layout { kv_tokens: Some(1 << 19), store_tokens: Some(1 << 19), max_num_seqs: Some(512), ..Default::default() }.check(&engine).is_ok());
+        assert!(bigger.check(&engine).is_err() && Layout { max_num_seqs: Some(0), ..Default::default() }.check(&engine).is_err());
+        let setup: Setup = serde_json::from_str(r#"{"name": "s", "layout": {"kv_tokens": 4096}}"#).unwrap();
+        assert_eq!(setup.layout.kv_tokens, Some(4096));
+        assert!(serde_json::from_str::<Setup>(r#"{"layout": {"block_size": 32}}"#).is_err());
     }
 }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use insystem_core::{Engine, ExportedBlock, GroupSpec, KvEvent, KvKind, Located, Policy, Request, RequestId, RequestOutput, Setup, SharedStore, WorkloadProfile};
+use insystem_core::{Engine, ExportedBlock, GroupSpec, KvEvent, KvKind, Layout, Located, Policy, Request, RequestId, RequestOutput, Setup, SharedStore, WorkloadProfile};
 use insystem_kvkey::BlockHash;
 use insystem_core::Executor;
 use insystem_kernels::KernelSet;
@@ -100,7 +100,8 @@ impl EngineHandle {
         self.ask(Cmd::GetSetup).await
     }
 
-    /// Puts `setup` into effect; fails, changing nothing, when its script is refused. Returns
+    /// Puts `setup` into effect; fails, changing nothing, when its script is refused or its
+    /// layout is not the engine's. Returns
     /// the count of setups applied since start.
     pub async fn set_setup(&self, setup: Setup) -> Result<Result<u64, String>, Stopped> {
         self.ask(|reply| Cmd::SetSetup { setup, reply }).await
@@ -178,6 +179,29 @@ pub struct EngineFacts {
     /// Steps the engine keeps in flight.
     #[serde(default = "one")]
     pub pipeline_depth: usize,
+    /// Bytes of KV one token of context takes in the cache or the store; 0 when not known.
+    #[serde(default)]
+    pub kv_bytes_per_token: usize,
+}
+
+impl EngineFacts {
+    /// These sizes as a layout.
+    pub fn layout(&self) -> Layout {
+        Layout { max_num_seqs: Some(self.max_num_seqs), max_num_batched_tokens: Some(self.max_num_batched_tokens), pipeline_depth: Some(self.pipeline_depth), kv_tokens: Some(self.kv_tokens), store_tokens: Some(self.store_tokens) }
+    }
+
+    /// The sizes of an engine like this one started with `layout`.
+    pub fn laid_out(&self, layout: &Layout) -> EngineFacts {
+        let l = layout.over(&self.layout());
+        EngineFacts {
+            max_num_seqs: l.max_num_seqs.unwrap_or(self.max_num_seqs),
+            max_num_batched_tokens: l.max_num_batched_tokens.unwrap_or(self.max_num_batched_tokens),
+            pipeline_depth: l.pipeline_depth.unwrap_or(self.pipeline_depth),
+            kv_tokens: l.kv_tokens.unwrap_or(self.kv_tokens),
+            store_tokens: l.store_tokens.unwrap_or(self.store_tokens),
+            ..*self
+        }
+    }
 }
 
 fn one() -> usize {
@@ -191,6 +215,8 @@ pub struct Window {
     pub requests: Vec<Recorded>,
     pub profile: WorkloadProfile,
     pub facts: EngineFacts,
+    /// The sizes the engine started with, as setups name them.
+    pub layout: Layout,
     pub setup: Setup,
     pub version: u64,
 }
@@ -265,6 +291,7 @@ fn facts(engine: &ServerEngine) -> EngineFacts {
         block_size: spec.block_size,
         vocab_size: engine.exec.spec().vocab_size,
         pipeline_depth: engine.depth(),
+        kv_bytes_per_token: crate::kv_bytes_per_token(engine.exec.spec()),
     }
 }
 
@@ -340,7 +367,9 @@ fn watch(hb: Arc<Heartbeat>, limit: Duration) {
 /// Runs `engine` on its own thread, called through the returned handle. With `record`, it keeps
 /// the requests it serves for `window`. A panic on that thread, a failed step, or (with `stall_limit`) no progress for that
 /// long while busy exits the process.
-pub fn spawn(engine: ServerEngine, record: bool, stall_limit: Option<Duration>) -> EngineHandle {
+/// Runs `engine` on its own thread. `asked` is the layout it was started with: a setup is taken
+/// only when its layout names no other size.
+pub fn spawn(engine: ServerEngine, record: bool, stall_limit: Option<Duration>, asked: Layout) -> EngineHandle {
     let (tx, rx) = mpsc::channel::<Cmd>();
     let hb = Arc::new(Heartbeat::new());
     if let Some(limit) = stall_limit {
@@ -349,7 +378,7 @@ pub fn spawn(engine: ServerEngine, record: bool, stall_limit: Option<Duration>) 
     std::thread::Builder::new()
         .name("engine".into())
         .spawn(move || {
-            let run = std::panic::AssertUnwindSafe(|| serve(engine, record, rx, &hb));
+            let run = std::panic::AssertUnwindSafe(|| serve(engine, record, rx, &hb, asked));
             if let Err(p) = std::panic::catch_unwind(run) {
                 let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
                 crate::log::error("engine thread panicked; exiting", serde_json::json!({"panic": msg}));
@@ -360,7 +389,8 @@ pub fn spawn(engine: ServerEngine, record: bool, stall_limit: Option<Duration>) 
     EngineHandle(tx)
 }
 
-fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &Heartbeat) {
+fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &Heartbeat, asked: Layout) {
+    let layout = asked.over(&facts(&engine).layout());
     let mut streams: HashMap<RequestId, amp::UnboundedSender<RequestOutput>> = HashMap::new();
     let mut log = EventLog { events: VecDeque::new(), next: 0 };
     let mut version = 0u64;
@@ -427,10 +457,11 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                 }
                 Cmd::GetSetup(reply) => {
                     let p = engine.sched.policy();
-                    let _ = reply.send(serde_json::json!({"setup": p.setup(), "version": version, "script_errors": p.errors, "last_error": p.last_error, "facts": facts(&engine), "profile": engine.sched.profile}));
+                    let _ = reply.send(serde_json::json!({"setup": p.setup(), "version": version, "script_errors": p.errors, "last_error": p.last_error, "facts": facts(&engine), "layout": layout, "profile": engine.sched.profile}));
                 }
                 Cmd::SetSetup { setup, reply } => {
-                    let applied = Policy::new(setup).map(|p| {
+                    let fits = if setup.layout.fits(&layout) { Ok(setup) } else { Err(format!("layout: this engine started with {}; a setup with another layout needs an engine started with it", serde_json::json!(layout))) };
+                    let applied = fits.and_then(Policy::new).map(|p| {
                         engine.sched.set_policy(p);
                         version += 1;
                         crate::log::info("setup", serde_json::json!({"version": version, "setup": engine.sched.policy().setup()}));
@@ -446,7 +477,7 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                     measured.busy_seconds = profile.step_seconds.iter().sum();
                     live.since = now;
                     live.ids = 0;
-                    let _ = reply.send(Window { measured, requests: std::mem::take(&mut live.done), profile, facts: facts(&engine), setup: engine.sched.policy().setup().clone(), version });
+                    let _ = reply.send(Window { measured, requests: std::mem::take(&mut live.done), profile, facts: facts(&engine), layout, setup: engine.sched.policy().setup().clone(), version });
                 }
                 Cmd::KvEvents { after, reply } => {
                     log.push(engine.take_events());

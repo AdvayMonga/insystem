@@ -7,6 +7,8 @@
 //! current              the name of the setup in effect
 //! recordings/T.jsonl   recent traffic kept for a search, with T.json beside it
 //! search-wanted.json   written when the score fell and stayed down
+//! swap-wanted.json     the saved setup an engine should be started with, written when it
+//!                      would serve the traffic better and its layout is not the engine's
 //! ```
 //!
 //! A setup added to the library replaces every saved setup it beats on that setup's own
@@ -15,7 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use insystem_core::profile::bucket_rows;
-use insystem_core::{Setup, WorkloadProfile};
+use insystem_core::{Layout, Setup, WorkloadProfile};
 use serde::{Deserialize, Serialize};
 
 use crate::engine_thread::EngineFacts;
@@ -81,8 +83,10 @@ impl Cost {
     }
 }
 
-/// The replay arguments of an engine with sizes `facts` and step times `cost`.
-pub fn sim_args(facts: &EngineFacts, cost: &Cost) -> ReplayArgs {
+/// The replay arguments of an engine with sizes `facts` and step times `cost`, started with
+/// `layout`.
+pub fn sim_args(facts: &EngineFacts, cost: &Cost, layout: &Layout) -> ReplayArgs {
+    let facts = &facts.laid_out(layout);
     let mut a = ReplayArgs::defaults();
     a.max_num_seqs = facts.max_num_seqs;
     a.max_num_batched_tokens = facts.max_num_batched_tokens;
@@ -98,9 +102,10 @@ pub fn sim_args(facts: &EngineFacts, cost: &Cost) -> ReplayArgs {
     a
 }
 
-/// The score `setup` gets on `sessions` replayed with `args`; none when nothing finished.
-pub fn sim_score(sessions: &[Session], block_size: usize, args: &ReplayArgs, setup: &Setup, target: &Target) -> anyhow::Result<Option<Score>> {
-    let r = replay::simulate(sessions, block_size, args, setup)?;
+/// The score `setup` gets on `sessions` replayed on an engine with sizes `facts` and step times
+/// `cost` started with the setup's layout; none when nothing finished.
+pub fn sim_score(sessions: &[Session], block_size: usize, facts: &EngineFacts, cost: &Cost, setup: &Setup, target: &Target) -> anyhow::Result<Option<Score>> {
+    let r = replay::simulate(sessions, block_size, &sim_args(facts, cost, &setup.layout), setup)?;
     Ok((r.requests > 0).then(|| target.score(&r.measured())))
 }
 
@@ -157,8 +162,8 @@ impl Library {
                 continue;
             }
             let (sessions, block) = self.recording(&old.setup.name)?;
-            let args = sim_args(&old.facts, &old.cost);
-            let (new, kept) = (sim_score(&sessions, block, &args, &entry.setup, target)?, sim_score(&sessions, block, &args, &old.setup, target)?);
+            let score = |setup: &Setup| sim_score(&sessions, block, &old.facts, &old.cost, setup, target);
+            let (new, kept) = (score(&entry.setup)?, score(&old.setup)?);
             if let (Some(new), Some(kept)) = (new, kept) {
                 if new.beats(&kept, 0.0) {
                     self.remove(&old.setup.name)?;
@@ -192,6 +197,13 @@ impl Library {
 
     pub fn set_current(&self, name: &str) -> anyhow::Result<()> {
         Ok(std::fs::write(self.dir.join("current"), name)?)
+    }
+
+    /// Writes `setup` as the one an engine should be started with. Returns the file's path.
+    pub fn want_swap(&self, setup: &Setup) -> anyhow::Result<PathBuf> {
+        let path = self.dir.join("swap-wanted.json");
+        std::fs::write(&path, serde_json::to_string_pretty(setup)?)?;
+        Ok(path)
     }
 
     /// Keeps `recording` for a search, with the engine's sizes, step times and `note` beside
@@ -233,9 +245,9 @@ mod tests {
     }
 
     fn entry(name: &str, admit_every: usize) -> Entry {
-        let facts = EngineFacts { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, decode_reserve_tokens: 64, kv_tokens: 200_000, store_tokens: 0, block_size: 16, vocab_size: 1000, pipeline_depth: 1 };
+        let facts = EngineFacts { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, decode_reserve_tokens: 64, kv_tokens: 200_000, store_tokens: 0, block_size: 16, vocab_size: 1000, pipeline_depth: 1, kv_bytes_per_token: 0 };
         let cost = Cost { decode_step: vec![(1, 0.002), (64, 0.008)], mixed_step: vec![(64, 0.02)], prefill_token_s: Some(0.0001), draft_shapes: vec![] };
-        Entry { setup: Setup { name: name.into(), values: Values { admit_every, ..Default::default() }, script: None }, score: None, facts, cost }
+        Entry { setup: Setup { name: name.into(), values: Values { admit_every, ..Default::default() }, ..Default::default() }, score: None, facts, cost }
     }
 
     #[test]
@@ -274,5 +286,15 @@ mod tests {
         let path = lib.want_search(&steady[..10], &entry("x", 1).facts, &entry("x", 1).cost, serde_json::json!({}));
         assert_eq!(replay::load(&path.unwrap(), 0, 1.0).unwrap().0.len(), 10);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_setup_is_replayed_on_an_engine_of_its_layout() {
+        let e = entry("a", 1);
+        let layout = Layout { kv_tokens: Some(50_000), store_tokens: Some(8_000), max_num_seqs: Some(16), ..Default::default() };
+        let args = sim_args(&e.facts, &e.cost, &layout);
+        assert_eq!((args.kv_tokens, args.store_tokens, args.max_num_seqs, args.max_num_batched_tokens), (50_000, 8_000, 16, 512));
+        assert_eq!(sim_args(&e.facts, &e.cost, &Layout::default()).kv_tokens, 200_000);
+        assert!(Layout::default().fits(&e.facts.layout()) && !layout.fits(&e.facts.layout()));
     }
 }

@@ -8,6 +8,11 @@
 //! the score the setup had when it was accepted, it keeps the recent traffic in the library and
 //! writes the flag that asks for a search, at most once per `search_min_gap`.
 //!
+//! A saved setup whose layout is not the engine's is replayed as on an engine started with that
+//! layout. The engine cannot switch to it: when it beats the current setup and every saved
+//! setup the engine could switch to, the loop writes it to the library as the setup an engine
+//! should be started with and runs the swap command, at most once per `search_min_gap`.
+//!
 //! A replay is acted on only when it puts the current setup on the same side of the limits as
 //! the window just served did. A setup that was undone is not switched to again for
 //! `search_min_gap`, or until its replay scores apart from the replay it was switched to on:
@@ -22,7 +27,7 @@ use insystem_core::{Setup, WorkloadProfile};
 use serde_json::{json, Value};
 
 use crate::engine_thread::{EngineHandle, Window};
-use crate::library::{sim_args, sim_score, Cost, Library};
+use crate::library::{sim_score, Cost, Library};
 use crate::record::Recorded;
 use crate::replay;
 use crate::target::{Score, Target};
@@ -41,6 +46,8 @@ pub struct AdaptConfig {
     pub search_min_gap: Duration,
     /// Run when a search is asked for, with the recording's path in `INSYSTEM_RECORDING`.
     pub search_command: Option<String>,
+    /// Run when a setup of another layout is wanted, with its file's path in `INSYSTEM_SETUP`.
+    pub swap_command: Option<String>,
     /// Seconds of recent requests kept for a search.
     pub keep: Duration,
 }
@@ -108,6 +115,7 @@ struct State {
     /// The arrival time the run of low windows starts at.
     low_since: f64,
     searched: Option<Instant>,
+    swap_asked: Option<Instant>,
     /// Set when the loop itself applied a setup in the last step.
     applied: bool,
     counts: Counts,
@@ -119,6 +127,7 @@ struct Counts {
     switches: u64,
     undone: u64,
     searches: u64,
+    swaps_wanted: u64,
 }
 
 /// What the loop last saw and did, for `/admin/adapt`.
@@ -206,12 +215,13 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
         // The replays run off the serving threads.
         let scores = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(Setup, Option<Score>)>> {
             let sessions = replay::recorded(&requests);
-            let args = sim_args(&facts, &sim_cost);
-            std::iter::once(current).chain(saved).map(|s| Ok((s.clone(), sim_score(&sessions, facts.block_size, &args, &s, &target)?))).collect()
+            std::iter::once(current).chain(saved).map(|s| Ok((s.clone(), sim_score(&sessions, facts.block_size, &facts, &sim_cost, &s, &target)?))).collect()
         })
         .await??;
         replayed = scores.iter().map(|(s, score)| json!({"setup": s.name, "score": score})).collect();
-        match pick(&live, &scores, &mut st.rejected, cfg.switch_margin) {
+        // The setups this engine can switch to; the current one is the first.
+        let open: Vec<(Setup, Option<Score>)> = scores.iter().filter(|(s, _)| s.layout.fits(&w.layout)).cloned().collect();
+        match pick(&live, &open, &mut st.rejected, cfg.switch_margin) {
             Some((setup, score)) => {
                 crate::log::info("setup switch", json!({"from": w.setup.name, "to": setup.name, "replayed_current": scores[0].1, "replayed_new": score, "live": live}));
                 apply(engine, st, setup.clone()).await?;
@@ -220,6 +230,15 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
                 did = "switched";
             }
             None => {
+                let elsewhere = pick(&live, &scores, &mut st.rejected, cfg.switch_margin).filter(|(s, _)| !s.layout.fits(&w.layout));
+                if let Some((setup, score)) = elsewhere.filter(|_| st.swap_asked.is_none_or(|t| t.elapsed() >= cfg.search_min_gap)) {
+                    let path = cfg.library.want_swap(setup)?;
+                    crate::log::info("swap wanted", json!({"setup": setup.name, "layout": setup.layout, "replayed_current": scores[0].1, "replayed_new": score, "live": live}));
+                    launch(&cfg.swap_command, "swap command", &[("INSYSTEM_SETUP", &path), ("INSYSTEM_LIBRARY", &cfg.library.dir().to_path_buf())]);
+                    st.swap_asked = Some(Instant::now());
+                    st.counts.swaps_wanted += 1;
+                    did = "swap wanted";
+                }
                 let reference = *st.reference.get_or_insert(live);
                 let is_low = reference.beats(&live, cfg.search_drop);
                 if is_low && st.low == 0 {
@@ -232,7 +251,7 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
                     let (library, facts, kept, note) = (cfg.library.clone(), w.facts, cost.clone(), json!({"setup": w.setup, "score": live, "reference": reference, "target": cfg.target}));
                     let path = tokio::task::spawn_blocking(move || library.want_search(&recent, &facts, &kept, note)).await??;
                     crate::log::info("search wanted", json!({"recording": path, "score": live, "reference": reference}));
-                    launch(cfg, &path);
+                    launch(&cfg.search_command, "search command", &[("INSYSTEM_RECORDING", &path), ("INSYSTEM_LIBRARY", &cfg.library.dir().to_path_buf())]);
                     st.searched = Some(Instant::now());
                     st.low = 0;
                     st.counts.searches += 1;
@@ -245,11 +264,12 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
     Ok(json!({"counts": st.counts, "setup": w.setup, "live": live, "reference": st.reference, "low_windows": st.low, "replayed": replayed, "rejected": st.rejected.iter().map(|r| r.setup.name.as_str()).collect::<Vec<_>>(), "cost": cost, "did": did}))
 }
 
-fn launch(cfg: &AdaptConfig, recording: &PathBuf) {
-    let Some(cmd) = &cfg.search_command else { return };
-    let spawned = std::process::Command::new("sh").arg("-c").arg(cmd).env("INSYSTEM_RECORDING", recording).env("INSYSTEM_LIBRARY", cfg.library.dir()).stdin(std::process::Stdio::null()).spawn();
+/// Starts `command`, if there is one, with `env` set, and does not wait for it.
+fn launch(command: &Option<String>, what: &str, env: &[(&str, &PathBuf)]) {
+    let Some(cmd) = command else { return };
+    let spawned = std::process::Command::new("sh").arg("-c").arg(cmd).envs(env.iter().map(|(k, v)| (k, v.as_os_str()))).stdin(std::process::Stdio::null()).spawn();
     if let Err(e) = spawned {
-        crate::log::warn("search command", json!({"error": e.to_string()}));
+        crate::log::warn(what, json!({"error": e.to_string()}));
     }
 }
 

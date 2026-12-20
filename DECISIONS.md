@@ -674,16 +674,27 @@ measured.
   the waiting. When the cache has no room: which running request goes back to wait. When a
   request finishes, for each part of what it leaves cached (a run of blocks alike in hits,
   holders and whether the store has them): the rank its blocks are evicted at, and whether it
-  is saved to the block store now, on eviction, or not at all. A setup answers with values, or with a script (`step`, `rank`,
-  `victim`, `keep`) over the facts of the engine and of the request, run in a box (no files,
-  clock or state; a bound on work). The facts are one table per kind (`STEP_FACTS`,
-  `REQUEST_FACTS`, `PART_FACTS`): a field added there reaches scripts and the agents' brief together.
+  is saved to the block store now, on eviction, or not at all. A setup answers with values,
+  or with a script (`step`, `rank`, `victim`, `keep`) over the facts of the engine and of the
+  request, run in a box (no files, clock or state; a bound on work). The facts are one table
+  per kind (`STEP_FACTS`, `REQUEST_FACTS`, `PART_FACTS`): a field added there reaches scripts
+  and the agents' brief together.
   The scheduler keeps every guarantee itself: a waiting request is admitted within 256 steps
   at the front or 256 requests admitted past it, a prompt under way always advances, a
   request with work in the step being planned is not preempted in it, and a failing script
   falls back to the values. A setup changes when things run and what stays cached, never an
   answer. New decision points are added the same way: facts in, a choice out, a bound in the
   engine.
+- **Layout.** A setup may name sizes an engine takes only when it starts (`Layout`: most
+  sequences, a step's tokens, steps in flight, tokens the cache and the store hold). Nothing is
+  resized in a running engine: an engine started with a setup takes its layout in place of its
+  flags, and refuses to load a setup that names another. The simulator replays a setup on an
+  engine of its layout; the search starts the gate's engine again for each layout it measures
+  (`--gate-command`), so a layout is saved only after an engine really started and served
+  with it. The cache and the store of a layout together stay within what the engine's own
+  take. A layout goes live by an engine started in the running one's place: when a saved
+  setup of another layout beats everything the engine can switch to, the adapt loop writes it
+  to `swap-wanted.json` and runs `--swap-command`.
 - **Target.** A TOML file names the metric to maximize and the limits (`server/target.rs`).
   A stretch of serving is scored: limits kept first, then the metric. `tokens_per_dollar`
   counts GPU time spent running steps, so setups differ under traffic that leaves the GPU idle.
