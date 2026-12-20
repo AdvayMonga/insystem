@@ -33,7 +33,7 @@ PORT = 8000
 URL = f"http://127.0.0.1:{PORT}"
 BIN = ROOT / "target" / "release" / "insystem"
 INSYSTEM_ARGS = os.environ.get("INSYSTEM_ARGS", f"--device cuda --kernels {HOME}/kernels/sm_90a")
-RUNNING = re.compile(r"^(?:vllm:num_requests_running|sglang:num_running_reqs)\S*\s+(\S+)", re.M)
+RUNNING = re.compile(r"^(?:vllm:num_requests_running|sglang:num_running_reqs|llamacpp:requests_processing)\S*\s+(\S+)", re.M)
 KEY = ("engine", "tier", "suite", "name", "load", "rep")
 
 

@@ -1,0 +1,14 @@
+{
+  "seed": 0,
+  "tiers": {
+    "quick": {"repeats": 1, "prompts_per_conc": 4},
+    "full": {"repeats": 1, "prompts_per_conc": 4}
+  },
+  "warmup": {"workload": "fixed", "isl": 128, "osl": 16, "prompts_per_conc": 2, "concurrency": 4},
+  "shapes": {
+    "saturated": {"workload": "fixed", "isl": 128, "osl": 64,
+                  "concurrency": {"quick": [1, 16], "full": [1, 4, 16, 32]}},
+    "shared_prefix_multi_turn": {"workload": "agentic", "prefix": 1024, "turns": 4, "turn_tokens": 128, "osl": 32,
+                                 "concurrency": {"quick": [8], "full": [4, 8]}}
+  }
+}
