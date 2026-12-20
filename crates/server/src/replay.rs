@@ -68,6 +68,9 @@ pub struct ReplayArgs {
     pub router: Router,
     #[arg(long, value_enum, default_value_t = StoreScope::Engine)]
     pub store_scope: StoreScope,
+    /// Turn prefix caching off (vLLM's `--no-enable-prefix-caching`).
+    #[arg(long)]
+    pub no_prefix_caching: bool,
     /// Simulated time at which engine 0 fails: its cache and its own store are lost and its
     /// requests are sent again through the router.
     #[arg(long)]
@@ -276,7 +279,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
         max_num_seqs: a.max_num_seqs,
         max_num_batched_tokens: a.max_num_batched_tokens,
         max_model_len: a.max_model_len,
-        enable_prefix_caching: true,
+        enable_prefix_caching: !a.no_prefix_caching,
         eos_token_ids: vec![],
         num_speculative_tokens: 0,
         pipeline_depth: 1,
@@ -447,6 +450,7 @@ pub fn run(a: ReplayArgs) -> anyhow::Result<()> {
             "store_scope": format!("{:?}", a.store_scope),
             "fail_at": a.fail_at,
             "concurrency": a.concurrency,
+            "prefix_caching": !a.no_prefix_caching,
             "kv_tokens": a.kv_tokens,
             "store_tokens": a.store_tokens,
             "disk_tokens": a.disk_tokens,
