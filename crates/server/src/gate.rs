@@ -133,6 +133,7 @@ impl Gate {
 /// An engine process the gate started, in a process group of its own.
 pub struct Started {
     child: std::process::Child,
+    stopped: bool,
 }
 
 impl Started {
@@ -149,7 +150,7 @@ impl Started {
             Some(f) => cmd.env("INSYSTEM_SETUP", f),
             None => cmd.env_remove("INSYSTEM_SETUP"),
         };
-        let mut started = Self { child: cmd.spawn()? };
+        let mut started = Self { child: cmd.spawn()?, stopped: false };
         let until = tokio::time::Instant::now() + wait;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -165,6 +166,9 @@ impl Started {
 
     /// Ends the command and everything it started, and waits until all of it is gone.
     pub fn stop(&mut self) {
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
+        }
         drop(self.child.stdin.take());
         let group = format!("-{}", self.child.id());
         let signal = |name: &str| std::process::Command::new("kill").args([name, "--", &group]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());

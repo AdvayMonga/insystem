@@ -81,6 +81,8 @@ struct Bench {
     command: Option<String>,
     wait: Duration,
     process: Option<Started>,
+    /// The layout the engine this search started was started with.
+    started: Option<Layout>,
     /// The sizes the engine answering now started with.
     layout: Layout,
     setup_file: PathBuf,
@@ -89,10 +91,11 @@ struct Bench {
 impl Bench {
     async fn open(gate: Gate, command: Option<String>, wait: Duration) -> anyhow::Result<Self> {
         let setup_file = std::env::temp_dir().join(format!("insystem-gate-setup-{}.json", std::process::id()));
-        let mut bench = Self { gate, command, wait, process: None, layout: Layout::default(), setup_file };
+        let mut bench = Self { gate, command, wait, process: None, started: None, layout: Layout::default(), setup_file };
         if let Some(cmd) = bench.command.clone() {
             anyhow::ensure!(bench.gate.current().await.is_err(), "--gate-command: an engine already answers at the gate");
             bench.process = Some(Started::start(&cmd, None, &bench.gate, bench.wait).await?);
+            bench.started = Some(Layout::default());
         }
         bench.layout = bench.gate.layout().await?;
         Ok(bench)
@@ -103,17 +106,21 @@ impl Bench {
         self.command.is_some() || setup.layout.fits(&self.layout)
     }
 
+    /// Whether measuring `setup` starts the engine again.
+    fn moves(&self, setup: &Setup) -> bool {
+        self.command.is_some() && self.started.as_ref() != Some(&setup.layout)
+    }
+
     /// Makes the engine one that takes `setup`, starting it again with the setup's layout when
-    /// its own is another. Returns whether it was started.
+    /// it was started with another. Returns whether it was started.
     async fn ready(&mut self, setup: &Setup) -> anyhow::Result<bool> {
-        if self.process.is_some() && setup.layout.fits(&self.layout) {
-            return Ok(false);
-        }
-        let Some(cmd) = self.command.clone() else {
+        if !self.moves(setup) && (self.process.is_some() || self.command.is_none()) {
             anyhow::ensure!(setup.layout.fits(&self.layout), "the engine at the gate has another layout and no --gate-command starts it again");
             return Ok(false);
-        };
+        }
+        let cmd = self.command.clone().expect("an engine is started again only by its command");
         self.process = None;
+        self.started = None;
         // The engine that was stopped must be gone before the next one is asked whether it is up.
         let until = tokio::time::Instant::now() + Duration::from_secs(120);
         while self.gate.current().await.is_ok() {
@@ -122,6 +129,7 @@ impl Bench {
         }
         std::fs::write(&self.setup_file, serde_json::to_string(setup)?)?;
         self.process = Some(Started::start(&cmd, Some(&self.setup_file), &self.gate, self.wait).await?);
+        self.started = Some(setup.layout);
         self.layout = self.gate.layout().await?;
         Ok(true)
     }
@@ -341,7 +349,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
     let owned = bench.command.is_some();
     // Setups the engine running now takes are measured first, so that it is started again least.
     let mut candidates: Vec<&Attempt> = ranked.iter().filter(|t| bench.can_run(&t.setup)).take(a.gate_top).copied().collect();
-    candidates.sort_by_key(|t| !t.setup.layout.fits(&bench.layout));
+    candidates.sort_by_cached_key(|t| (bench.moves(&t.setup), serde_json::to_string(&t.setup.layout).unwrap_or_default()));
     let warm = Arc::new(sessions[..sessions.len().div_ceil(10)].to_vec());
     let at_gate = async {
         let base = match baseline_run {
@@ -352,7 +360,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
         let mut measured = vec![json!({"setup": baseline.name, "by": "current", "score": base_score})];
         let mut best: Option<(Setup, Score, crate::gate::Run)> = None;
         for (i, t) in candidates.iter().enumerate() {
-            let moved = !t.setup.layout.fits(&bench.layout);
+            let moved = bench.moves(&t.setup);
             let ran = async {
                 if bench.ready(&t.setup).await? {
                     gate.run(&t.setup, warm.clone(), block, a.concurrency, &format!("{salt}-warm-{}", i + 1), &target).await?;

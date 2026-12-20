@@ -268,8 +268,10 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
 fn launch(command: &Option<String>, what: &str, env: &[(&str, &PathBuf)]) {
     let Some(cmd) = command else { return };
     let spawned = std::process::Command::new("sh").arg("-c").arg(cmd).envs(env.iter().map(|(k, v)| (k, v.as_os_str()))).stdin(std::process::Stdio::null()).spawn();
-    if let Err(e) = spawned {
-        crate::log::warn(what, json!({"error": e.to_string()}));
+    match spawned {
+        // Reaped when it ends, on a thread of its own.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => crate::log::warn(what, json!({"error": e.to_string()})),
     }
 }
 

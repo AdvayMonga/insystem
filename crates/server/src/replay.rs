@@ -22,7 +22,7 @@
 //!
 //! A line with `start` is a recorded request (`record.rs`): it is issued at that time whatever
 //! the concurrency, and its block ids are the engine's own, equal across requests that share a
-//! prefix. `--setup` gives the setup the scheduler runs; drafts are not simulated.
+//! prefix. `--setup` gives the setup the scheduler runs.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -231,7 +231,7 @@ struct SimExecutor {
     busy: f64,
     last: f64,
     /// Steps submitted and not yet waited for, each with the clock at its end.
-    results: VecDeque<(StepResult, f64)>,
+    results: VecDeque<(StepResult, f64, f64)>,
     /// The clock at the end of the last step waited for.
     finished_at: f64,
 }
@@ -246,15 +246,15 @@ impl Executor for SimExecutor {
         let t = self.cost.step_time(&delta, &plan, self.spec.block_size);
         self.clock += t;
         self.busy += t;
-        self.last = t;
         let sampled = vec![Sampled { token: 0, logprob: 0.0, top: vec![] }; plan.num_sampled()];
-        self.results.push_back((self.rows.finish(&plan, &sampled)?, self.clock));
+        self.results.push_back((self.rows.finish(&plan, &sampled)?, self.clock, t));
         Ok(())
     }
 
     fn wait(&mut self) -> anyhow::Result<StepResult> {
-        let (result, at) = self.results.pop_front().ok_or_else(|| anyhow::anyhow!("wait with no step submitted"))?;
+        let (result, at, took) = self.results.pop_front().ok_or_else(|| anyhow::anyhow!("wait with no step submitted"))?;
         self.finished_at = at;
+        self.last = took;
         Ok(result)
     }
 

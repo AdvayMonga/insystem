@@ -115,6 +115,7 @@ impl BlockPool {
         if let Some((rank, at)) = blk.place.take() {
             self.ranked.remove(&(rank, at, b));
         }
+        blk.discard = false;
         blk.ref_cnt += 1;
         blk.hits += 1;
     }
@@ -139,6 +140,7 @@ impl BlockPool {
                 self.cached.remove(&h);
                 self.evicted.push(Evicted { hash: h, parent: blk.parent, block: b, discard: blk.discard });
             }
+            blk.discard = false;
             blk.ref_cnt = 1;
             blk.hits = 0;
             out.push(b);
@@ -286,5 +288,18 @@ mod tests {
         m.acquire(a[2]);
         assert_eq!(m.cached(a[2]).map(|c| (c.hits, c.holders)), Some((1, 1)));
         assert_eq!(m.num_free(), 0);
+    }
+
+    #[test]
+    fn a_block_taken_again_is_no_longer_one_to_discard() {
+        let mut m = BlockPool::new(2, true);
+        let a = m.allocate(2).unwrap();
+        m.register(a[0], BlockHash(1), None);
+        m.register(a[1], BlockHash(2), Some(BlockHash(1)));
+        m.release_to(&a, &[Fate { rank: 0, discard: true }; 2]);
+        assert_eq!(m.cached_blocks().iter().map(|e| e.discard).collect::<Vec<_>>(), vec![true, true]);
+        m.acquire(a[0]);
+        let of = |m: &BlockPool, h| m.cached_blocks().iter().find(|e| e.hash == BlockHash(h)).map(|e| e.discard);
+        assert_eq!((of(&m, 1), of(&m, 2)), (Some(false), Some(true)));
     }
 }

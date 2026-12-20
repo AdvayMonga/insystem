@@ -201,6 +201,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     });
     let status = adapt.as_ref().map(|_| crate::adapt::Status::default());
     let stall = (args.stall_timeout_s > 0).then(|| std::time::Duration::from_secs(args.stall_timeout_s));
+    let max_num_seqs = engine.sched.cfg.max_num_seqs;
     let engine = engine_thread::spawn(engine, opts.record || adapt.is_some(), stall, asked);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let api_key = opts.api_key.filter(|k| !k.is_empty());
@@ -208,7 +209,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     // Without a store there is no KV to serve peers.
     let grace = if info.store_blocks > 0 { grace } else { 0 };
     let transfer = Transfer::new(&args.kv_peers, &args.kv_peer_dns, &info, api_key.as_deref())?;
-    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: args.max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer, target, adapt: status.clone(), library });
+    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer, target, adapt: status.clone(), library });
     rt.block_on(async move {
         if let Some((cfg, status)) = adapt.zip(status) {
             tokio::spawn(crate::adapt::run(app.engine.clone(), cfg, status));
@@ -431,7 +432,7 @@ async fn take_window(State(app): State<Shared>, Json(body): Json<Value>) -> Resp
     let mut out = json!({"seconds": w.measured.seconds, "busy_seconds": w.measured.busy_seconds, "output_tokens": w.measured.output_tokens, "requests": w.measured.requests, "score": score, "target": target, "setup": w.setup, "version": w.version, "facts": w.facts, "cost": cost});
     if body.get("requests").and_then(Value::as_bool).unwrap_or(false) {
         let t0 = w.requests.iter().map(|r| r.t).fold(f64::INFINITY, f64::min);
-        out["recording"] = w.requests.iter().map(|r| json!({"block_size": w.facts.block_size, "start": r.t - t0, "requests": [{"t": 0.0, "out": r.out, "hash_ids": r.hash_ids, "tail": r.tail}]})).collect();
+        out["recording"] = w.requests.iter().map(|r| json!({"block_size": w.facts.block_size, "start": r.t - t0, "requests": [{"t": 0.0, "out": r.out, "hash_ids": r.hash_ids, "tail": r.tail, "greedy": r.greedy}]})).collect();
     }
     Json(out).into_response()
 }

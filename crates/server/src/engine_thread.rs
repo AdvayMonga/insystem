@@ -181,6 +181,9 @@ pub struct EngineFacts {
     pub decode_reserve_tokens: usize,
     pub kv_tokens: usize,
     pub store_tokens: usize,
+    /// Tokens the store's disk tier holds.
+    #[serde(default)]
+    pub disk_tokens: usize,
     pub block_size: usize,
     pub vocab_size: usize,
     /// Steps the engine keeps in flight.
@@ -272,6 +275,9 @@ impl Live {
             return;
         }
         let t = self.tracks.remove(&o.id).expect("tracked");
+        if o.finished == Some(insystem_core::FinishReason::Abort) {
+            return;
+        }
         let Some(first) = t.first else { return };
         if t.tokens > 1 && self.measured.gaps.len() < WINDOW_REQUESTS {
             self.measured.gaps.push((now - first).as_secs_f64() / (t.tokens - 1) as f64);
@@ -295,6 +301,7 @@ fn facts(engine: &ServerEngine) -> EngineFacts {
         decode_reserve_tokens: cfg.decode_reserve_tokens,
         kv_tokens: kv_blocks * spec.block_size,
         store_tokens: spec.store_blocks * spec.block_size,
+        disk_tokens: spec.disk_blocks * spec.block_size,
         block_size: spec.block_size,
         vocab_size: engine.exec.spec().vocab_size,
         pipeline_depth: engine.depth(),
@@ -372,10 +379,9 @@ fn watch(hb: Arc<Heartbeat>, limit: Duration) {
 }
 
 /// Runs `engine` on its own thread, called through the returned handle. With `record`, it keeps
-/// the requests it serves for `window`. A panic on that thread, a failed step, or (with `stall_limit`) no progress for that
-/// long while busy exits the process.
-/// Runs `engine` on its own thread. `asked` is the layout it was started with: a setup is taken
-/// only when its layout names no other size.
+/// the requests it serves for `window`. `asked` is the layout it was started with: a setup is
+/// taken only when its layout names no other size. A panic on that thread, a failed step, or
+/// (with `stall_limit`) no progress for that long while busy exits the process.
 pub fn spawn(engine: ServerEngine, record: bool, stall_limit: Option<Duration>, asked: Layout) -> EngineHandle {
     let (tx, rx) = mpsc::channel::<Cmd>();
     let hb = Arc::new(Heartbeat::new());

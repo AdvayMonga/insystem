@@ -118,7 +118,6 @@ pub struct Engine<E: Executor> {
     pub exec: E,
     pub stats: EngineStats,
     depth: usize,
-    /// Shape of each step in flight, oldest first, and when the last result came back.
     /// Steps submitted and not yet waited for: what each computes and when it was submitted.
     inflight: std::collections::VecDeque<(StepShape, Instant)>,
     /// One line per finished step: `decode,prefill_seqs,prefill_tokens,drafts,seconds`.

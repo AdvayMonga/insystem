@@ -180,8 +180,8 @@ pub struct Scheduler {
     /// The waiting sequence that last failed admission for lack of blocks, and the free blocks
     /// then; it is not tried again until more are free.
     blocked: Option<(RequestId, usize)>,
-    /// Blocks to release once the result of the given step has returned.
-    /// The count is the leading entries whose cached blocks are reused last.
+    /// Blocks to release once the result of the given step has returned, and what becomes of
+    /// each.
     deferred_free: Vec<(u64, Tables, Vec<Fate>)>,
     /// Sequences the executor must drop, sent with the next step.
     to_drop: Vec<RequestId>,
@@ -428,10 +428,10 @@ impl Scheduler {
     fn save_evicted(&mut self) {
         let evicted = self.kv.take_evicted();
         let primary = self.kv.primary() as u32;
-        for (c, _) in &evicted {
+        for (c, _, _) in &evicted {
             self.ghost.evicted(c.hash, c.group == primary);
         }
-        self.save(evicted);
+        self.save(evicted.into_iter().filter(|e| !e.2).map(|(c, parent, _)| (c, parent)).collect());
     }
 
     /// Saves every block the cache holds to the store, and from now on each finished
@@ -646,7 +646,7 @@ impl Scheduler {
                 continue;
             };
             parts += 1;
-            let alike = |j: usize| entries[j].is_some_and(|d| parts == MAX_PARTS || (d.hits == c.hits && d.holders == c.holders && stored[j] == stored[k]));
+            let alike = |j: usize| entries[j].is_some_and(|d| parts >= MAX_PARTS || (d.hits == c.hits && d.holders == c.holders && stored[j] == stored[k]));
             let end = (k + 1..entries.len()).find(|&j| !alike(j)).unwrap_or(entries.len());
             let part = PartFacts {
                 start_tokens: k * block,
@@ -763,7 +763,7 @@ impl Scheduler {
         f.cached_kv_permille = self.kv.num_cached().iter().sum::<usize>() * 1000 / total;
         f.cache_hit_permille = self.cache_hits.permille();
         let store = self.store.lock().expect("store index lock");
-        f.store_used_permille = store.len() * 1000 / store.capacity().max(1);
+        f.store_used_permille = (store.len() - store.disk_len()) * 1000 / store.capacity().max(1);
         drop(store);
         f.draft_accept_permille = self.draft_hits.permille();
         f.preemptions = self.num_preemptions as usize;
@@ -1043,15 +1043,16 @@ impl Scheduler {
     /// of it; one passed `MAX_WAITED_STEPS` times goes to the front.
     fn passed_by(&mut self, arrival: u64) {
         let mut overdue = Vec::new();
-        for (i, w) in self.waiting.iter_mut().enumerate() {
+        for w in self.waiting.iter_mut() {
             if w.arrival < arrival && w.rank != FRONT {
                 w.passed += 1;
                 if w.passed >= MAX_WAITED_STEPS {
-                    overdue.push(i);
+                    overdue.push(w.id);
                 }
             }
         }
-        for i in overdue.into_iter().rev() {
+        for id in overdue {
+            let i = self.waiting.iter().position(|w| w.id == id).expect("a waiting sequence");
             let mut w = self.waiting.remove(i).expect("index of a waiting sequence");
             w.rank = FRONT;
             self.enqueue(w);
@@ -1937,6 +1938,22 @@ mod tests {
         }
         let at = done.iter().position(|&id| id == 1).expect("the long request ran");
         assert!((MAX_WAITED_STEPS - 1..=MAX_WAITED_STEPS + 1).contains(&at), "ran after {at} others");
+    }
+
+    /// Requests that become overdue together all go to the front, in arrival order.
+    #[test]
+    fn requests_overdue_together_all_go_to_the_front() {
+        let mut s = sched(4096, 16, 0);
+        scripted(&mut s, "fn rank(f, r) { r.prompt_tokens }");
+        for (id, n) in [(1, 9), (2, 8), (3, 2)] {
+            s.add(req(id, n, 1)).unwrap();
+        }
+        assert_eq!(s.waiting.iter().map(|w| w.id).collect::<Vec<_>>(), [3, 2, 1]);
+        for w in s.waiting.iter_mut().filter(|w| w.id != 3) {
+            w.passed = MAX_WAITED_STEPS - 1;
+        }
+        s.passed_by(u64::MAX);
+        assert_eq!(s.waiting.iter().map(|w| (w.id, w.rank == FRONT)).collect::<Vec<_>>(), [(1, true), (2, true), (3, false)]);
     }
 
     /// The policy picks the sequence that gives up its room, and all still finish.

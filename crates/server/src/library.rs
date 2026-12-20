@@ -94,6 +94,7 @@ pub fn sim_args(facts: &EngineFacts, cost: &Cost, layout: &Layout) -> ReplayArgs
     a.decode_reserve_tokens = facts.decode_reserve_tokens;
     a.kv_tokens = facts.kv_tokens;
     a.store_tokens = facts.store_tokens;
+    a.disk_tokens = facts.disk_tokens;
     a.pipeline_depth = facts.pipeline_depth;
     a.cost.decode_step = cost.decode_step.clone();
     a.cost.mixed_step = cost.mixed_step.clone();
@@ -245,7 +246,7 @@ mod tests {
     }
 
     fn entry(name: &str, admit_every: usize) -> Entry {
-        let facts = EngineFacts { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, decode_reserve_tokens: 64, kv_tokens: 200_000, store_tokens: 0, block_size: 16, vocab_size: 1000, pipeline_depth: 1, kv_bytes_per_token: 0 };
+        let facts = EngineFacts { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, decode_reserve_tokens: 64, kv_tokens: 200_000, store_tokens: 0, disk_tokens: 0, block_size: 16, vocab_size: 1000, pipeline_depth: 1, kv_bytes_per_token: 0 };
         let cost = Cost { decode_step: vec![(1, 0.002), (64, 0.008)], mixed_step: vec![(64, 0.02)], prefill_token_s: Some(0.0001), draft_shapes: vec![] };
         Entry { setup: Setup { name: name.into(), values: Values { admit_every, ..Default::default() }, ..Default::default() }, score: None, facts, cost }
     }
