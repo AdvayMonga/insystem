@@ -3,3 +3,4 @@ target/
 /local/
 __pycache__/
 /kernels/build/
+/customers/
