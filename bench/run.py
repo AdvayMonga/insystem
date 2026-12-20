@@ -9,11 +9,12 @@ regimes, a fresh server per repeat), profile (`insystem bench --profile` per bat
 cold (launch with the engine's caches deleted to the first correct answer). Each point appends one row to
 OUT/results.jsonl; a served point's row has the requests in flight and, under `metrics`, the change of every metric
 on the server's /metrics over it. insystem also writes its step log beside the server log. A rerun skips the
-points already there. Needs a machine set up by tools/gpu-setup.sh and a python with aiohttp (~/venvs/aiperf/bin/python).
+points already there, matched by engine, model, tier and point: give each variant of an engine's flags its own OUT. Needs a machine set up by tools/gpu-setup.sh and a python with aiohttp (~/venvs/aiperf/bin/python).
 INSYSTEM_ARGS replaces insystem's device arguments (default: --device cuda --kernels ~/kernels/sm_90a).
 """
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -35,11 +36,11 @@ PORT = 8000
 URL = f"http://127.0.0.1:{PORT}"
 BIN = ROOT / "target" / "release" / "insystem"
 INSYSTEM_ARGS = os.environ.get("INSYSTEM_ARGS", f"--device cuda --kernels {HOME}/kernels/sm_90a")
-RUNNING = ("vllm:num_requests_running", "sglang:num_running_reqs")
+RUNNING = ("vllm:num_requests_running", "sglang:num_running_reqs", "llamacpp:requests_processing")
 SAMPLE = re.compile(r"^([A-Za-z_:][\w:]*)(?:\{[^}]*\})?\s+(\S+)", re.M)
 CACHES = (".cache/vllm", ".cache/torch", ".triton", ".cache/flashinfer", ".nv/ComputeCache")   # compiled at startup
 QUESTION = "What is 17 + 25? Reply with the number only."
-KEY = ("engine", "tier", "suite", "name", "load", "rep")
+KEY = ("engine", "model", "tier", "suite", "name", "load", "rep")
 
 
 def serve_cmd(engine, model, grid):
@@ -61,10 +62,21 @@ def serve_cmd(engine, model, grid):
     return f"{cmd} {grid['recipes'].get(model, {}).get(engine, '')}".strip()
 
 
-def pins():
-    """(server, client) `taskset` prefixes giving each half of the cores, or empty where that cannot be done."""
+def rows(path):
+    """The rows of a results file; a line cut short by a killed run is skipped."""
+    out = []
+    for line in path.read_text().splitlines() if path.exists() else []:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def pins(off):
+    """(server, client) `taskset` prefixes giving each half of the cores, or empty when off or it cannot be done."""
     n = os.cpu_count() or 1
-    if n < 4 or not shutil.which("taskset"):
+    if off or n < 4 or not shutil.which("taskset"):
         return "", ""
     return f"taskset -c 0-{n // 2 - 1} ", f"taskset -c {n // 2}-{n - 1} "
 
@@ -75,18 +87,17 @@ class Run:
         self.out = Path(a.out).expanduser()
         self.dir = self.out / f"{a.engine}-{a.tier}"
         self.results = self.out / "results.jsonl"
-        self.server_pin, self.client_pin = pins()
+        self.server_pin, self.client_pin = pins(a.no_pin)
         self.serve = " ".join(x for x in (a.serve or serve_cmd(a.engine, a.model, self.grid), a.extra) if x)
         self.step_log = a.engine == "insystem" and not a.serve
         commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True)
         self.base = {"engine": a.engine, "tier": a.tier, "model": a.model, "commit": commit.stdout.strip()}
-        rows = [json.loads(x) for x in self.results.read_text().splitlines()] if self.results.exists() else []
-        self.finished = {tuple(r[k] for k in KEY) for r in rows if "error" not in r}
+        self.finished = {tuple(r.get(k) for k in KEY) for r in rows(self.results) if "error" not in r}
         if not a.dry_run:
             self.dir.mkdir(parents=True, exist_ok=True)
 
     def done(self, suite, name, load, rep=0):
-        return (self.a.engine, self.a.tier, suite, name, load, rep) in self.finished
+        return (self.a.engine, self.a.model, self.a.tier, suite, name, load, rep) in self.finished
 
     def add(self, suite, name, load, rep, row):
         row = {**self.base, "suite": suite, "name": name, "load": load, "rep": rep, **row}
@@ -106,11 +117,11 @@ class Run:
 
     @contextmanager
     def server(self, log):
-        """The engine serving until the block ends."""
+        """The engine serving until the block ends; yields its process (None on a dry run)."""
         cmd = self.server_pin + self.serve + (f" --step-log {str(log)[:-len('server.log')]}steps.csv" if self.step_log else "")
         if self.a.dry_run:
             print(f"# server: {cmd}")
-            yield
+            yield None
             return
         env = {**os.environ, "PATH": f"{HOME}/venvs/{self.a.engine}/bin:{os.environ['PATH']}"}   # engines compile at startup
         with open(log, "a") as f:
@@ -126,7 +137,7 @@ class Run:
                     time.sleep(0.25)
             else:
                 raise SystemExit(f"the server did not come up in 30 minutes; see {log}")
-            yield
+            yield p
         finally:
             if p.poll() is None:
                 os.killpg(p.pid, signal.SIGTERM)
@@ -209,19 +220,22 @@ class Run:
             if self.done("cold", "cold", 0, rep):
                 continue
             wipe = "rm -rf " + " ".join(str(HOME / c) for c in CACHES) + "; sync; echo 3 | sudo -n tee /proc/sys/vm/drop_caches"
-            self.sh(wipe, self.dir / f"cold-rep{rep}.log")
-            t0 = time.monotonic()
-            with self.server(self.dir / f"cold-rep{rep}.server.log"):
-                while not self.a.dry_run:
+            if self.sh(wipe, self.dir / f"cold-rep{rep}.log") is None:
+                raise SystemExit("cold start needs sudo without a password, to drop the page cache")
+            t0, row = time.monotonic(), None
+            with self.server(self.dir / f"cold-rep{rep}.server.log") as p:
+                while not self.a.dry_run and row is None:
                     req = urllib.request.Request(URL + "/v1/chat/completions", body, {"Content-Type": "application/json"})
                     try:
                         if "42" in urllib.request.urlopen(req, timeout=600).read().decode():
-                            break
-                    except OSError:
+                            row = {"first_correct_answer_s": time.monotonic() - t0}
+                    except (OSError, http.client.HTTPException):
                         pass
+                    if row is None and p.poll() is not None:
+                        row = {"error": f"the server exited with {p.returncode}"}
                     time.sleep(0.25)
-            if not self.a.dry_run:
-                self.add("cold", "cold", 0, rep, {"first_correct_answer_s": time.monotonic() - t0})
+            if row:
+                self.add("cold", "cold", 0, rep, row)
 
 
 def metrics():
@@ -253,7 +267,7 @@ class Watch:
     def read(self):
         try:
             return metrics()
-        except OSError:
+        except Exception:   # no /metrics, a page cut short, a line that is not a sample
             return {}
 
     def loop(self):
@@ -285,6 +299,7 @@ def agentx_row(d):
             "interactivity_p90": 1 / itl90 if itl90 else None,
             "ttft_p50": get("time_to_first_token", "p50", 1e-3), "ttft_p90": get("time_to_first_token", "p90", 1e-3),
             "itl_p50": get("inter_token_latency", "p50", 1e-3), "cache_hit_rate": cache,
+            "effective_concurrency": get("effective_concurrency"),
             "invalid": d.get("runtime_submission_invalid_reasons") or []}
 
 
@@ -298,6 +313,7 @@ def main():
     ap.add_argument("--grid", default=str(ROOT / "bench" / "grid.json"))
     ap.add_argument("--serve", help="a command serving the model on port 8000, in place of the engine's own launch")
     ap.add_argument("--extra", default="", help="arguments added to the engine's launch (and to insystem bench)")
+    ap.add_argument("--no-pin", action="store_true", help="leave the server and the client on every core")
     ap.add_argument("--dry-run", action="store_true", help="print the commands of every point and run nothing")
     a = ap.parse_args()
     if not a.serve and a.engine not in ("insystem", "vllm", "sglang"):
