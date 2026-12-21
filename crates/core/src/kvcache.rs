@@ -17,7 +17,7 @@
 use insystem_kvkey::BlockHash;
 use serde::{Deserialize, Serialize};
 
-use crate::kv::BlockPool;
+use crate::kv::{BlockPool, Cached, Fate};
 use crate::store::{BlockCopy, KvEvent, Medium};
 
 /// A table entry whose block was given back or never needed.
@@ -49,7 +49,7 @@ pub struct KvCache {
     pub publish_events: bool,
     events: Vec<KvEvent>,
     /// Cached blocks of every group taken for reuse, with their parents.
-    evicted: Vec<(BlockCopy, Option<BlockHash>)>,
+    evicted: Vec<(BlockCopy, Option<BlockHash>, bool)>,
     /// Cached blocks taken for reuse in each group, since start.
     pub evicted_blocks: Vec<u64>,
 }
@@ -88,9 +88,10 @@ impl KvCache {
         std::mem::take(&mut self.events)
     }
 
-    /// Cached blocks taken for reuse since the last call. Their contents stay intact until the
-    /// step they were allocated for runs, so they can still be saved to the store.
-    pub fn take_evicted(&mut self) -> Vec<(BlockCopy, Option<BlockHash>)> {
+    /// Cached blocks taken for reuse since the last call, each with its parent and whether it
+    /// was freed not to be saved. Their contents stay intact until the step they were allocated
+    /// for runs, so they can still be saved to the store.
+    pub fn take_evicted(&mut self) -> Vec<(BlockCopy, Option<BlockHash>, bool)> {
         self.note_evictions();
         std::mem::take(&mut self.evicted)
     }
@@ -105,7 +106,7 @@ impl KvCache {
             if g == self.primary && self.publish_events {
                 self.events.push(KvEvent::BlockRemoved { block_hashes: gone.iter().map(|e| e.hash).collect(), medium: Medium::Device });
             }
-            self.evicted.extend(gone.iter().map(|e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent)));
+            self.evicted.extend(gone.iter().map(|e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent, e.discard)));
         }
     }
 
@@ -126,6 +127,11 @@ impl KvCache {
         vec![Vec::new(); self.pools.len()]
     }
 
+    /// Blocks in each group.
+    pub fn num_blocks(&self) -> Vec<usize> {
+        self.pools.iter().map(|p| p.num_blocks()).collect()
+    }
+
     /// Free blocks in each group.
     pub fn num_free(&self) -> Vec<usize> {
         self.pools.iter().map(BlockPool::num_free).collect()
@@ -136,9 +142,9 @@ impl KvCache {
         self.pools.iter().map(BlockPool::num_cached).collect()
     }
 
-    /// Every cached block of every group, with its parent.
+    /// Every cached block of every group, with its parent, but those freed not to be saved.
     pub fn cached(&self) -> Vec<(BlockCopy, Option<BlockHash>)> {
-        self.pools.iter().enumerate().flat_map(|(g, p)| p.cached_blocks().into_iter().map(move |e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent))).collect()
+        self.pools.iter().enumerate().flat_map(|(g, p)| p.cached_blocks().into_iter().filter(|e| !e.discard).map(move |e| (BlockCopy { hash: e.hash, group: g as u32, block: e.block }, e.parent))).collect()
     }
 
     pub fn reset_prefix_cache(&mut self) {
@@ -260,10 +266,33 @@ impl KvCache {
     }
 
     pub fn release(&mut self, tables: &Tables) {
+        self.release_to(tables, &[]);
+    }
+
+    /// As `release`, with the cached blocks of entry `k` freed to `fates[k]` (the default past
+    /// its end).
+    pub fn release_to(&mut self, tables: &Tables, fates: &[Fate]) {
         for (p, t) in self.pools.iter_mut().zip(tables) {
-            let live: Vec<u32> = t.iter().copied().filter(|&b| b != NULL_BLOCK).collect();
-            p.release(&live);
+            let (live, to): (Vec<u32>, Vec<Fate>) = t.iter().enumerate().filter(|(_, &b)| b != NULL_BLOCK).map(|(k, &b)| (b, fates.get(k).copied().unwrap_or_default())).unzip();
+            p.release_to(&live, &to);
         }
+    }
+
+    /// What the primary group knows of each entry of `tables` that is the cached block of its
+    /// hash.
+    pub fn cached_entries(&self, tables: &Tables) -> Vec<Option<Cached>> {
+        let p = &self.pools[self.primary];
+        tables[self.primary].iter().map(|&b| if b == NULL_BLOCK { None } else { p.cached(b) }).collect()
+    }
+
+    /// Sets the time blocks registered from now on are born at.
+    pub fn set_time(&mut self, now_ms: u64) {
+        self.pools.iter_mut().for_each(|p| p.now_ms = now_ms);
+    }
+
+    /// Cached blocks of the primary group reused for something else so far.
+    pub fn evictions(&self) -> u64 {
+        self.evicted_blocks[self.primary]
     }
 
     /// Takes the blocks no query at `pos` or later needs out of `tables` and returns them for

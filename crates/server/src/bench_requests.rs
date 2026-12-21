@@ -55,14 +55,14 @@ pub fn run(mut a: BenchArgs, requests: &Path) -> anyhow::Result<()> {
     let mut eng = build_engine(&a.engine, false)?;
     let room = eng.sched.cfg.max_model_len;
 
-    let mut queue = std::collections::VecDeque::new();
+    let mut fit = Vec::new();
     let mut skipped = 0usize;
     for line in std::io::BufReader::new(std::fs::File::open(requests)?).lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        if a.limit > 0 && queue.len() == a.limit {
+        if a.limit > 0 && fit.len() == a.limit {
             break;
         }
         let (prompt, out) = request(&codec, &serde_json::from_str(&line)?, a.max_output_tokens)?;
@@ -70,9 +70,17 @@ pub fn run(mut a: BenchArgs, requests: &Path) -> anyhow::Result<()> {
             skipped += 1;
             continue;
         }
-        let id = queue.len() as u64 + 1;
-        queue.push_back(Request { id, prompt, cache_salt: None, constraint: None, params: SamplingParams { max_tokens: out as u32, ignore_eos: true, temperature: 0.0, ..Default::default() } });
+        fit.push((prompt, out));
     }
+    // A limit above the corpus serves the corpus again, each pass under its own cache salt.
+    let n = if fit.is_empty() { 0 } else { a.limit.max(fit.len()) };
+    let mut queue: std::collections::VecDeque<Request> = (0..n)
+        .map(|i| {
+            let (prompt, out) = fit[i % fit.len()].clone();
+            let cache_salt = (i >= fit.len()).then(|| format!("pass {}", i / fit.len()));
+            Request { id: i as u64 + 1, prompt, cache_salt, constraint: None, params: SamplingParams { max_tokens: out as u32, ignore_eos: true, temperature: 0.0, ..Default::default() } }
+        })
+        .collect();
     anyhow::ensure!(!queue.is_empty(), "no request fits in {room} positions");
     let n_req = queue.len();
     let n_in: usize = queue.iter().map(|r| r.prompt.len()).sum();

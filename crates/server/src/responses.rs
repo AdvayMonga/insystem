@@ -72,7 +72,7 @@ pub fn to_chat(body: &Value) -> Result<Value, String> {
                     }
                     "reasoning" => {
                         let text = item_text(it.get("content")).ok().filter(|t| !t.is_empty()).map_or_else(|| item_text(it.get("summary")), Ok)?;
-                        reasoning = Some(reasoning.unwrap_or_default() + &text);
+                        reasoning = Some(reasoning.unwrap_or_default() + text.as_str());
                     }
                     "function_call" => {
                         let call = json!({"id": it.get("call_id"), "type": "function",

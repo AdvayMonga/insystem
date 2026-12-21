@@ -8,6 +8,12 @@ mod http;
 mod hub;
 mod replay;
 mod responses;
+mod search;
+mod adapt;
+mod gate;
+mod library;
+mod record;
+mod target;
 mod answer;
 mod grammar;
 mod log;
@@ -72,6 +78,8 @@ enum Cmd {
     Check(check::CheckArgs),
     /// Replay agentic traces through the scheduler and KV cache with a simulated executor
     Replay(replay::ReplayArgs),
+    /// Find a setup for a stretch of traffic: agents propose, the simulator screens, a real engine decides
+    Search(search::SearchArgs),
     /// Route requests to engines, keeping each session on the engine it started on
     Router(router::RouterArgs),
     /// Print the model spec and the compiled forward program.
@@ -97,6 +105,14 @@ pub struct EngineArgs {
     pub lora: Option<PathBuf>,
     #[arg(long, default_value_t = 64)]
     pub max_num_seqs: usize,
+    /// The setup the engine starts with (JSON: `name`, `values`, `script`, `layout`); without it
+    /// `serve` takes the library's current setup, and otherwise the default values answer. The
+    /// sizes its layout names take the place of this command's.
+    #[arg(long, env = "INSYSTEM_SETUP")]
+    pub setup: Option<PathBuf>,
+    /// The library's current setup, when `--setup` names none.
+    #[arg(skip)]
+    pub start: Option<insystem_core::Setup>,
     /// Requests the server holds beyond `max_num_seqs` (serve only); more are answered 429.
     #[arg(long, default_value_t = 1024)]
     pub max_queued_requests: usize,
@@ -169,13 +185,10 @@ pub struct EngineArgs {
     /// Time every op of the forward pass.
     #[arg(long)]
     pub profile: bool,
-    /// Draft tokens per greedy sequence per step, proposed by n-gram lookup (0 = off).
+    /// Draft tokens per greedy sequence per step, proposed by n-gram lookup (0 = off). A setup's
+    /// own `drafts` takes its place.
     #[arg(long, default_value_t = 0)]
     pub num_speculative_tokens: usize,
-    /// Seconds between plans made from the measured workload (serve only; 0 = keep the settings
-    /// given). A plan sets the speculation depth.
-    #[arg(long, default_value_t = 60)]
-    pub adapt_every_s: u64,
     /// Steps in flight: 2 schedules the next step while one runs. Defaults to 2 on CUDA and 1 on
     /// the CPU, whose executor runs a step inside submit.
     #[arg(long)]
@@ -200,8 +213,39 @@ pub enum DeviceKind {
     Cuda,
 }
 
-/// The engine `a` describes; with `publish_kv_events` it records prefix changes for routers.
+/// Bytes of KV one token of context takes in the cache or the store.
+pub fn kv_bytes_per_token(spec: &insystem_model::ModelSpec) -> usize {
+    spec.layers.iter().map(|l| 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim).sum()
+}
+
+/// The setup `a`'s engine starts with: `--setup`'s, else the one given it.
+pub fn start_setup(a: &EngineArgs) -> anyhow::Result<Option<insystem_core::Setup>> {
+    match &a.setup {
+        Some(f) => Ok(Some(serde_json::from_str(&anyhow::Context::with_context(std::fs::read_to_string(f), || format!("--setup {}", f.display()))?)?)),
+        None => Ok(a.start.clone()),
+    }
+}
+
+/// `a` with the sizes `layout` names, for a model whose KV takes `bytes_per_token`.
+fn laid_out(a: &EngineArgs, layout: &insystem_core::Layout, bytes_per_token: usize) -> EngineArgs {
+    let gb = |tokens: usize| (tokens * bytes_per_token) as f64 / (1u64 << 30) as f64;
+    let mut a = a.clone();
+    a.max_num_seqs = layout.max_num_seqs.unwrap_or(a.max_num_seqs);
+    a.max_num_batched_tokens = layout.max_num_batched_tokens.or(a.max_num_batched_tokens);
+    a.pipeline_depth = layout.pipeline_depth.or(a.pipeline_depth);
+    a.kv_cache_gb = layout.kv_tokens.map(gb).or(a.kv_cache_gb);
+    a.kv_store_gb = layout.store_tokens.map(gb).unwrap_or(a.kv_store_gb);
+    a
+}
+
+/// The engine `a` describes, with the sizes its starting setup's layout names; with
+/// `publish_kv_events` it records prefix changes for routers.
 pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<engine_thread::ServerEngine> {
+    let start = start_setup(a)?;
+    let a = &match &start {
+        Some(s) => laid_out(a, &s.layout, kv_bytes_per_token(&insystem_model::hf::load_spec(&a.model)?)),
+        None => a.clone(),
+    };
     anyhow::ensure!(a.role != Role::Prefill || a.kv_store_gb > 0.0, "--role prefill keeps KV in the block store: set --kv-store-gb");
     anyhow::ensure!(a.kv_disk_gb <= 0.0 || (a.kv_store_gb > 0.0 && a.kv_disk_dir.is_some()), "--kv-disk-gb needs --kv-store-gb and --kv-disk-dir");
     let kv_disk_bytes = (a.kv_disk_gb * (1u64 << 30) as f64) as usize;
@@ -298,6 +342,10 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
         },
         exec,
     )?;
+    if let Some(setup) = start {
+        log::info("setup", serde_json::json!({"setup": setup}));
+        engine.sched.set_policy(insystem_core::Policy::new(setup).map_err(anyhow::Error::msg)?);
+    }
     engine.step_log = step_log.map(|f| Box::new(std::io::LineWriter::new(f)) as _);
     Ok(engine)
 }
@@ -350,6 +398,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Bench(a) => bench::run(a),
         Cmd::Check(a) => check::run(a),
         Cmd::Replay(a) => replay::run(a),
+        Cmd::Search(a) => search::run(a),
         Cmd::Router(a) => router::run(a),
         Cmd::Inspect { model } => {
             let spec = insystem_model::hf::load_spec(&model)?;

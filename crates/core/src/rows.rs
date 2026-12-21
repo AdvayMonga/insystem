@@ -44,6 +44,8 @@ pub struct Rows {
     /// Tokens the executor's buffers hold for one step; drafts are cut to fit.
     pub max_step_tokens: usize,
     rows: HashMap<RequestId, Row>,
+    /// Drafts for a row asked for up to this many, in place of the n-gram drafter's.
+    pub drafter: Option<Box<dyn FnMut(usize) -> Vec<u32> + Send>>,
 }
 
 /// Seed of one draw: depends only on the sequence's seed and the output position.
@@ -85,7 +87,7 @@ pub fn propose(tokens: &[u32], k: usize) -> Vec<u32> {
 
 impl Rows {
     pub fn new(block_size: usize, num_groups: usize) -> Self {
-        Self { block_size, num_groups, max_step_tokens: usize::MAX, rows: HashMap::new() }
+        Self { block_size, num_groups, max_step_tokens: usize::MAX, rows: HashMap::new(), drafter: None }
     }
 
     pub fn len(&self) -> usize {
@@ -131,7 +133,15 @@ impl Rows {
             let n = s.num_tokens as usize;
             ensure!(n > 0 && start + n <= row.tokens.len(), "seq {}: {n} tokens from {start} of {}", s.id, row.tokens.len());
             let reaches_end = start + n == row.tokens.len();
-            row.drafts = if reaches_end && s.max_drafts > 0 && row.sampling.temperature <= 0.0 && row.pending.is_empty() { propose(&row.tokens, (s.max_drafts as usize).min(spare)) } else { Vec::new() };
+            row.drafts = if reaches_end && s.max_drafts > 0 && row.sampling.temperature <= 0.0 && row.pending.is_empty() {
+                let most = (s.max_drafts as usize).min(spare);
+                match &mut self.drafter {
+                    Some(draft) => draft(most),
+                    None => propose(&row.tokens, most),
+                }
+            } else {
+                Vec::new()
+            };
             spare -= row.drafts.len();
             let q = n + row.drafts.len();
             ensure!(row.blocks.iter().all(|t| (start + q).div_ceil(bs) <= t.len()), "seq {}: {} positions need more blocks", s.id, start + q);

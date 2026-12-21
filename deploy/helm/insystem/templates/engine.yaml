@@ -8,6 +8,10 @@ data:
     {{- range $k, $v := .Values.engine.config }}
     {{ $k }} = {{ toJson $v }}
     {{- end }}
+  {{- with .Values.target }}
+  target.toml: |
+    {{- . | nindent 4 }}
+  {{- end }}
 ---
 # Engines as a StatefulSet behind a headless service, which lists each ready engine for the router.
 apiVersion: v1
@@ -77,6 +81,12 @@ spec:
             - --addr=0.0.0.0:8000
             - --log-json
             - --model=/model
+            {{- if .Values.target }}
+            - --target=/etc/insystem/target.toml
+            {{- end }}
+            {{- if .Values.library.pvc }}
+            - --library=/library
+            {{- end }}
             # Sessions moved off a draining engine resume from its KV (D64); needs kv-store-gb.
             - --kv-peer-dns={{ include "insystem.name" . }}-engine-peers:8000
             - --drain-grace-s={{ .Values.engine.drainGraceSeconds }}
@@ -114,6 +124,10 @@ spec:
               {{- end }}
             - name: config
               mountPath: /etc/insystem
+            {{- if .Values.library.pvc }}
+            - name: library
+              mountPath: /library
+            {{- end }}
             - name: shm
               mountPath: /dev/shm
       volumes:
@@ -135,6 +149,11 @@ spec:
         - name: shm
           emptyDir:
             medium: Memory
+        {{- if .Values.library.pvc }}
+        - name: library
+          persistentVolumeClaim:
+            claimName: {{ .Values.library.pvc }}
+        {{- end }}
       {{- with .Values.engine.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
       {{- end }}

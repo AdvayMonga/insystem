@@ -36,7 +36,7 @@ pub struct BenchArgs {
     /// With `--requests`: requests in flight at once.
     #[arg(long, default_value_t = 16)]
     pub concurrency: usize,
-    /// With `--requests`: requests used, in file order (0: all).
+    /// With `--requests`: requests served, in file order, the file read again past its end (0: the file once).
     #[arg(long, default_value_t = 0)]
     pub limit: usize,
     /// With `--requests`: the longest answer, in tokens.

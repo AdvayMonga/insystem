@@ -224,7 +224,7 @@ class Run:
                 continue
             rows = self.dir / f"{name}-{load}.jsonl"
             ok = self.sh(f"{BIN} bench --model {d} {INSYSTEM_ARGS} --max-model-len {max_len} --max-num-seqs {seqs} "
-                         f"--adapt-every-s 0 --profile --num-prompts {prompts} --input-len {isl} --output-len {osl} "
+                         f"--profile --num-prompts {prompts} --input-len {isl} --output-len {osl} "
                          f"{self.a.extra} --out {rows}", self.dir / f"{name}-{load}.txt") is not None
             if not self.a.dry_run:
                 row = json.loads(rows.read_text().splitlines()[-1]) if ok else {"error": "insystem bench failed"}

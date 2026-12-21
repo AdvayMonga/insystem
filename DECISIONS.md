@@ -48,11 +48,12 @@ latency steady while long prompts are processed and gives the matmuls more rows,
 (and GPU) raises arithmetic intensity. The attention kernel handles ragged mixed batches, so
 nothing else needs to know which kind of token it is.
 
-**D7. Paged KV cache with hash-chained prefix caching and LRU eviction of free blocks.**
+**D7. Paged KV cache with hash-chained prefix caching and ranked eviction of free blocks.**
 Blocks of 16 tokens; a full block's id is a hash of its parent's hash and its tokens; freed
-blocks keep their hash at the tail of a free list and can be taken back by a later request with
-the same prefix; allocation takes from the head. Uncached freed blocks go to the head so they are
-reused first. This is vLLM V1's design; it is O(1) per block and needs no tree. AgentX-style
+blocks keep their hash and can be taken back by a later request with the same prefix.
+Allocation takes free blocks with no hash first, then free cached blocks lowest rank first,
+the earliest freed among equals; the rank is the setup's (D71), 0 by default, which is LRU.
+The hashing is vLLM V1's design and needs no tree. AgentX-style
 traffic (a long context re-sent every turn) is mostly prefix hits, so this is the first-order
 feature for that benchmark.
 
@@ -117,9 +118,9 @@ top-2 margin at every step** (`tools/reference.py`). `insystem check` runs all p
 batch (so batching, chunking and prefix caching are exercised), requires every greedy token to
 match except after a near-tie in the reference (margin < 0.02), and log-probs to match within
 0.05. Tiny random-weight models of each architecture (`tools/make_tiny.py`) cover the adapters
-and the MoE path. A divergence counts as a near-tie when the reference's top-2 margin is below 0.05,
-the same as the log-probability tolerance: logits that may each be off by that much can swap
-two candidates that close.
+and the MoE path. A divergence counts as a near-tie when the reference's top-2 margin is below
+twice the log-probability tolerance: two candidates that may each be off by the tolerance, in
+opposite directions, can swap when they are that close.
 
 **D19. The autoresearch metric is offline saturated throughput** (`insystem bench`, as
 `vllm bench throughput`): 16 prompts, input 128, output 64, range ratio 0.8, all submitted at
@@ -305,15 +306,15 @@ flight a prompt sent again was prefilled again (64 of ~800 tokens cached), where
 in 20 ms. Equal counts halve the tokens the cache holds for a model whose layers alternate, and
 every one of them can be resumed.
 
-**D67. The step's token budget is 2,048 on a GPU and belongs to the plan.** At 512 every
+**D67. The step's token budget is 2,048 on a GPU and belongs to the setup.** At 512 every
 admission stall under load was the budget: on an H200 with gpt-oss-20b, 1,024 clients of 1K
 prompts waited 54 s for a first token. A sweep without speculation (512 / 2,048 / 4,096 / 8,192):
 output at 1,024 clients 6.9K / 9.7K / 10.0K / 10.1K tokens/s with time per token 36 / 74 / 81 /
 83 ms; 8K prompts at 32 clients reached their first token in 13.1 / 6.5 / 1.3 / 1.1 s; 64 clients
 and fewer did not change. 2,048 takes most of the short-prompt gain; long prompts want more and
-pay for it in time per token, so the plan carries `max_num_batched_tokens`
-(`POST /admin/plan`), bounded by the launch value because step buffers are sized for it (8,192
-costs 6.6% of the KV cache). The CPU keeps 512: a chunk there holds decode rows far longer.
+pay for it in time per token, so a setup chooses each step's tokens (`step_tokens`, D71),
+bounded by the launch value because step buffers are sized for it (8,192 costs 6.6% of the KV
+cache). The CPU keeps 512: a chunk there holds decode rows far longer.
 
 ## Agentic traffic, measured
 
@@ -430,7 +431,7 @@ between tokens 171 ms against 10.6 ms):
   exceed the 0.238 limit by up to 0.02 in one to four layouts, at the same mean (0.012 to 0.016).
 
 **D70. A drafting row is charged the drafts rows have been feeding, not the most it may feed.**
-The step budget charged every row that may draft its token plus the plan's speculation depth,
+The step budget charged every row that may draft its token plus the setup's draft depth,
 so at depth 6 a 512-token step admitted 73 rows whether or not any of them had a draft to
 offer, and 256 clients of 1K prompts waited 34 s for a first token (2 s without speculation).
 The scheduler now charges the mean drafts per drafting row over recent steps, rounded up, once
@@ -471,18 +472,8 @@ with 503, finishes what it holds, then closes; the router treats a 503 as an eng
 down and retries the request on another. A panic on any thread ends the process, so the
 supervisor restarts an engine rather than leaving a server without a working engine thread.
 
-**D44. The engine re-plans its speculation depth from the workload it measures.** Whether
-n-gram drafts pay depends on the traffic (agents re-emitting files and tool output: often;
-fresh prose: rarely) and on what an extra row costs on this hardware, and both change while a
-server runs. The engine records step time by rows, and checks every fourth greedy token what
-the drafter would have proposed eight tokens earlier, so draft hits are known with speculation
-off. Every `--adapt-every-s` it fits step time as `a + b·rows` over decode-sized steps and picks
-the depth with the most expected decode tokens per second, changing only for a 5% gain. Decode
-steps of a single size give no slope; then, if right drafts would gain 25% with free rows, it
-tries depth 4 for one window so the next has the cost. On Qwen3-0.6B (CPU, 4 streams) copying
-code went from 62 to 139 tok/s with no flags set, and prose turned speculation back off. Kernel
-choice is in the plan too but no planner chooses it yet: on this CPU AMX is fastest at every
-shape measured (1 to 256 rows).
+**D44. Replaced by D71.** The engine still measures step times by rows and, in the shadow, how
+often the n-gram drafter would have been right; what it does with them is D71.
 
 **D45. Grammars bound whitespace, and the server is tested end to end on a random model.** A
 JSON grammar that allows any whitespace lets a model fill its output with it; a random-weight
@@ -729,6 +720,62 @@ another engine. So the compatibility is in the binary, not in a wrapper script:
   cache path (`/root/.cache/huggingface`). The `cuda` image keeps its unprivileged user.
 What does not carry over is stated, not hidden: one GPU, the model families of D39, no vision
 input, no LoRA.
+
+**D71. The engine's choices are a setup, loaded live, judged against a stated target, and found
+by search; no rule in the engine picks them.** What serves one kind of traffic best (how
+requests are gathered before admission, how many prompt tokens ride beside decode rows, draft
+depth) changes with the traffic, and a formula written for it is right for the cases its author
+measured.
+- **Decision points.** The scheduler asks a policy at four points (`core/setup.rs`). Each
+  step: how many waiting requests to admit, how many prompt tokens the step computes, how many
+  tokens it holds (up to `--max-num-batched-tokens`), how many drafts per row, and how much
+  cache room an admitted request is promised. When a request arrives: where it stands among
+  the waiting. When the cache has no room: which running request goes back to wait. When a
+  request finishes, for each part of what it leaves cached (a run of blocks alike in hits,
+  holders and whether the store has them): the rank its blocks are evicted at, and whether it
+  is saved to the block store now, on eviction, or not at all. A setup answers with values,
+  or with a script (`step`, `rank`, `victim`, `keep`) over the facts of the engine and of the
+  request, run in a box (no files, clock or state; a bound on work). The facts are one table
+  per kind (`STEP_FACTS`, `REQUEST_FACTS`, `PART_FACTS`): a field added there reaches scripts
+  and the agents' brief together.
+  The scheduler keeps every guarantee itself: a waiting request is admitted within 256 steps
+  at the front or 256 requests admitted past it, a prompt under way always advances, a
+  request with work in the step being planned is not preempted in it, and a failing script
+  falls back to the values. A setup changes when things run and what stays cached, never an
+  answer. New decision points are added the same way: facts in, a choice out, a bound in the
+  engine.
+- **Layout.** A setup may name sizes an engine takes only when it starts (`Layout`: most
+  sequences, a step's tokens, steps in flight, tokens the cache and the store hold). Nothing is
+  resized in a running engine: an engine started with a setup takes its layout in place of its
+  flags, and refuses to load a setup that names another. The simulator replays a setup on an
+  engine of its layout; the search starts the gate's engine again for each layout it measures
+  (`--gate-command`), so a layout is saved only after an engine really started and served
+  with it. The cache and the store of a layout together stay within what the engine's own
+  take. A layout goes live by an engine started in the running one's place: when a saved
+  setup of another layout beats everything the engine can switch to, the adapt loop writes it
+  to `swap-wanted.json` and runs `--swap-command`.
+- **Target.** A TOML file names the metric to maximize and the limits (`server/target.rs`).
+  A stretch of serving is scored: limits kept first, then the metric. `tokens_per_dollar`
+  counts GPU time spent running steps, so setups differ under traffic that leaves the GPU idle.
+- **Recording and replay.** The engine keeps the requests it serves as a trace (arrival, output
+  length, block hashes) and its step times by size. `replay` runs a recording through the real
+  scheduler under any setup with those step times. Drafts are not simulated.
+- **Two clocks** (`server/adapt.rs`, with `--library DIR`). Each window: replay it under every
+  saved setup and switch when one beats the current in the same replay; the next window is
+  compared with the one before the change and the change is undone if the score fell. A replay
+  is acted on only when it puts the current setup on the same side of the limits as the window
+  just served did. A setup that was undone stays out until its replay scores apart from the
+  replay it was switched to on: it is rejected on that traffic, not on any other. When the
+  score stays below what the setup had when accepted, the recent traffic is kept and a search
+  is asked for, at most once per `--search-min-gap-s`. No agent runs otherwise.
+- **Search** (`insystem search`). Agents get the interface, the target, the engine's sizes and
+  step times, the traffic's counts, and every setup tried with its replayed result; nothing
+  else. Proposals are compiled and replayed; the best are served on a real engine beside the
+  setup it runs, and the traffic's winner there is saved: a proposal that beat that setup by `--gate-margin`, else that setup itself. A saved setup replaces every saved setup it
+  beats in a replay of that setup's own recording: one setup per kind of traffic, and nothing
+  kept of what lost.
+- **Deployment.** The library is a directory on a volume shared by the replicas; each replica
+  runs its own loop. A new binary is the only thing that restarts a container.
 
 **D63. The router finds engines through DNS, so engines scale without restarting it.** The
 router's session table lives in its memory (D35), so a restart to change `--engine` flags

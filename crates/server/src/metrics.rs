@@ -135,7 +135,7 @@ impl Metrics {
         let _ = writeln!(out, "insystem_kv_store_evicted_blocks_total{{medium=\"store\"}} {}\ninsystem_kv_store_evicted_blocks_total{{medium=\"disk\"}} {}", kv("store_evicted"), kv("disk_evicted"));
         engine_hist(&mut out, stats, "/kv_stats/reuse_distance", DISTANCE_BOUNDS, "insystem_kv_reuse_distance_evictions", "Blocks the KV cache gave up between giving a block up and a request asking for it again.", "");
         let _ = writeln!(out, "# HELP insystem_admission_stalls_total Scheduling passes that left requests waiting, by what stopped admission.\n# TYPE insystem_admission_stalls_total counter");
-        for reason in ["kv", "budget", "seqs", "preempted"] {
+        for reason in ["kv", "budget", "seqs", "preempted", "setup"] {
             let n = stats.pointer(&format!("/admission_stalls/{reason}")).and_then(Value::as_f64).unwrap_or(0.0);
             let _ = writeln!(out, "insystem_admission_stalls_total{{reason=\"{reason}\"}} {n}");
         }
@@ -167,9 +167,8 @@ impl Metrics {
         gauge("insystem_kv_store_blocks", "Block store entries in memory.", f("kv_store_entries"));
         gauge("insystem_kv_disk_blocks", "Block store entries on disk.", f("kv_disk_entries"));
         gauge("insystem_kv_disk_usage_ratio", "Share of the disk tier's entries in use.", if f("kv_disk_capacity") > 0.0 { f("kv_disk_entries") / f("kv_disk_capacity") } else { 0.0 });
-        gauge("insystem_plan_version", "Plans applied since start.", stats.pointer("/plan/version").and_then(Value::as_f64).unwrap_or(0.0));
-        gauge("insystem_plan_speculative_tokens", "Draft tokens per step in the current plan.", stats.pointer("/plan/num_speculative_tokens").and_then(Value::as_f64).unwrap_or(0.0));
-        gauge("insystem_plan_max_batched_tokens", "Tokens one step may compute in the current plan.", stats.pointer("/plan/max_num_batched_tokens").and_then(Value::as_f64).unwrap_or(0.0));
+        gauge("insystem_setup_version", "Setups applied since start.", stats.pointer("/setup/version").and_then(Value::as_f64).unwrap_or(0.0));
+        gauge("insystem_setup_script_errors", "Calls the current setup's script failed.", stats.pointer("/setup/script_errors").and_then(Value::as_f64).unwrap_or(0.0));
         let arr = |k: &str| stats.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
         let _ = writeln!(out, "# HELP insystem_kv_group_usage_ratio Share of a KV group's blocks in use.\n# TYPE insystem_kv_group_usage_ratio gauge");
         for (g, (t, free)) in arr("kv_total_blocks").iter().zip(arr("kv_free_blocks")).enumerate() {

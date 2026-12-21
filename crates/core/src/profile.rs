@@ -1,8 +1,9 @@
-//! The workload an engine is serving, measured as it runs, and the plan chosen for it.
+//! The workload an engine is serving, measured as it runs.
 //!
-//! The profile keeps what the plan's choices depend on: how long a step of a given size takes
-//! on this engine, and how often the n-gram drafter would be right on this traffic. Draft hits
-//! are measured in the shadow, whether speculation is on or not, so a plan can turn it on.
+//! The profile counts what happened over a window of steps: how long steps of each size took,
+//! alone and beside prompt tokens, how requests arrived, and how often the n-gram drafter would
+//! have been right. Draft hits are measured in the shadow, whether drafts are on or not. Nothing
+//! here decides anything: the numbers are read by whoever chooses the engine's setup.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,52 @@ pub struct WorkloadProfile {
     pub decode_seqs: u64,
     /// `draft_runs[r]`: shadow drafts whose first `r` tokens were right and no more.
     pub draft_runs: Vec<u64>,
+    /// `draft_shapes[l * (MAX_DRAFTS + 1) + r]`: shadow drafts of `l` tokens whose first `r`
+    /// were right and no more.
+    #[serde(default)]
+    pub draft_shapes: Vec<u64>,
+    /// Per bucket of decode tokens: steps that only decoded, and steps that also computed prompt
+    /// tokens, with their total times.
+    #[serde(default)]
+    pub pure_count: Vec<u64>,
+    #[serde(default)]
+    pub pure_seconds: Vec<f64>,
+    #[serde(default)]
+    pub mixed_count: Vec<u64>,
+    #[serde(default)]
+    pub mixed_seconds: Vec<f64>,
+    /// Per bucket, the prompt tokens of the steps that also computed some.
+    #[serde(default)]
+    pub mixed_tokens: Vec<f64>,
+    /// Per bucket, the decode tokens of the steps that only decoded, and of the others.
+    #[serde(default)]
+    pub pure_rows: Vec<u64>,
+    #[serde(default)]
+    pub mixed_rows: Vec<u64>,
+    /// Steps that computed prompt tokens and decoded nothing: their count, time and tokens.
+    #[serde(default)]
+    pub prefill_count: u64,
+    #[serde(default)]
+    pub prefill_seconds: f64,
+    #[serde(default)]
+    pub prefill_tokens: u64,
+    /// Steps scheduled with sequences decoding: their decode rows, the requests they admitted,
+    /// the prompt tokens of those, and how many also carried a prompt already under way.
+    #[serde(default)]
+    pub schedules: u64,
+    #[serde(default)]
+    pub decode_rows: u64,
+    #[serde(default)]
+    pub admitted: u64,
+    #[serde(default)]
+    pub admitted_tokens: u64,
+    #[serde(default)]
+    pub continuing: u64,
+}
+
+/// Rows the largest step of bucket `b` has.
+pub fn bucket_rows(b: usize) -> usize {
+    1 << b
 }
 
 fn bucket(rows: usize) -> usize {
@@ -32,7 +79,29 @@ fn bucket(rows: usize) -> usize {
 
 impl WorkloadProfile {
     pub fn new() -> Self {
-        Self { step_count: vec![0; BUCKETS], step_seconds: vec![0.0; BUCKETS], decode_steps: 0, decode_seqs: 0, draft_runs: vec![0; MAX_DRAFTS + 1] }
+        Self {
+            step_count: vec![0; BUCKETS],
+            step_seconds: vec![0.0; BUCKETS],
+            decode_steps: 0,
+            decode_seqs: 0,
+            draft_runs: vec![0; MAX_DRAFTS + 1],
+            draft_shapes: vec![0; (MAX_DRAFTS + 1) * (MAX_DRAFTS + 1)],
+            pure_count: vec![0; BUCKETS],
+            pure_seconds: vec![0.0; BUCKETS],
+            mixed_count: vec![0; BUCKETS],
+            mixed_seconds: vec![0.0; BUCKETS],
+            mixed_tokens: vec![0.0; BUCKETS],
+            pure_rows: vec![0; BUCKETS],
+            mixed_rows: vec![0; BUCKETS],
+            prefill_count: 0,
+            prefill_seconds: 0.0,
+            prefill_tokens: 0,
+            schedules: 0,
+            decode_rows: 0,
+            admitted: 0,
+            admitted_tokens: 0,
+            continuing: 0,
+        }
     }
 
     /// A step of `rows` rows that took `seconds`.
@@ -40,6 +109,40 @@ impl WorkloadProfile {
         let b = bucket(rows).min(BUCKETS - 1);
         self.step_count[b] += 1;
         self.step_seconds[b] += seconds;
+    }
+
+    /// A step of `decode` decode tokens (one per row, and its drafts) and `prefill_tokens` prompt
+    /// tokens that took `seconds`.
+    pub fn record_shape(&mut self, decode: usize, prefill_tokens: usize, seconds: f64) {
+        if decode == 0 {
+            if prefill_tokens > 0 {
+                self.prefill_count += 1;
+                self.prefill_seconds += seconds;
+                self.prefill_tokens += prefill_tokens as u64;
+            }
+            return;
+        }
+        let b = bucket(decode).min(BUCKETS - 1);
+        let (count, time, rows) = if prefill_tokens == 0 { (&mut self.pure_count, &mut self.pure_seconds, &mut self.pure_rows) } else { (&mut self.mixed_count, &mut self.mixed_seconds, &mut self.mixed_rows) };
+        count[b] += 1;
+        time[b] += seconds;
+        if rows.len() < BUCKETS {
+            rows.resize(BUCKETS, 0);
+        }
+        rows[b] += decode as u64;
+        if prefill_tokens > 0 {
+            self.mixed_tokens[b] += prefill_tokens as f64;
+        }
+    }
+
+    /// A step scheduled with `decode` rows that admitted `admitted` requests computing `tokens`
+    /// prompt tokens; `continuing` when it also carried a prompt already under way.
+    pub fn record_schedule(&mut self, decode: usize, admitted: usize, tokens: usize, continuing: bool) {
+        self.schedules += 1;
+        self.decode_rows += decode as u64;
+        self.admitted += admitted as u64;
+        self.admitted_tokens += tokens as u64;
+        self.continuing += continuing as u64;
     }
 
     /// A decode step with `seqs` greedy sequences that may take drafts.
@@ -56,127 +159,60 @@ impl WorkloadProfile {
             return;
         }
         let (before, after) = tokens.split_at(n - MAX_DRAFTS);
-        let run = propose(before, MAX_DRAFTS).iter().zip(after).take_while(|(a, b)| a == b).count();
+        let draft = propose(before, MAX_DRAFTS);
+        let run = draft.iter().zip(after).take_while(|(a, b)| a == b).count();
         self.draft_runs[run] += 1;
+        if self.draft_shapes.len() < (MAX_DRAFTS + 1) * (MAX_DRAFTS + 1) {
+            self.draft_shapes.resize((MAX_DRAFTS + 1) * (MAX_DRAFTS + 1), 0);
+        }
+        self.draft_shapes[draft.len() * (MAX_DRAFTS + 1) + run] += 1;
+    }
+
+    /// Adds what `other` counted.
+    pub fn add(&mut self, other: &WorkloadProfile) {
+        fn each<T: Copy + std::ops::AddAssign>(a: &mut [T], b: &[T]) {
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += *y;
+            }
+        }
+        each(&mut self.step_count, &other.step_count);
+        each(&mut self.step_seconds, &other.step_seconds);
+        each(&mut self.draft_runs, &other.draft_runs);
+        if self.draft_shapes.len() < other.draft_shapes.len() {
+            self.draft_shapes.resize(other.draft_shapes.len(), 0);
+        }
+        each(&mut self.draft_shapes, &other.draft_shapes);
+        each(&mut self.pure_count, &other.pure_count);
+        each(&mut self.pure_seconds, &other.pure_seconds);
+        each(&mut self.mixed_count, &other.mixed_count);
+        each(&mut self.mixed_seconds, &other.mixed_seconds);
+        each(&mut self.mixed_tokens, &other.mixed_tokens);
+        for (mine, theirs) in [(&mut self.pure_rows, &other.pure_rows), (&mut self.mixed_rows, &other.mixed_rows)] {
+            if mine.len() < theirs.len() {
+                mine.resize(theirs.len(), 0);
+            }
+            each(mine, theirs);
+        }
+        self.decode_steps += other.decode_steps;
+        self.decode_seqs += other.decode_seqs;
+        self.prefill_count += other.prefill_count;
+        self.prefill_seconds += other.prefill_seconds;
+        self.prefill_tokens += other.prefill_tokens;
+        self.schedules += other.schedules;
+        self.decode_rows += other.decode_rows;
+        self.admitted += other.admitted;
+        self.admitted_tokens += other.admitted_tokens;
+        self.continuing += other.continuing;
     }
 
     pub fn draft_samples(&self) -> u64 {
         self.draft_runs.iter().sum()
     }
-
-    /// Expected tokens a greedy sequence gains per decode step with up to `k` drafts.
-    pub fn tokens_per_step(&self, k: usize) -> f64 {
-        let n = self.draft_samples() as f64;
-        if n == 0.0 {
-            return 1.0;
-        }
-        // P(run >= i) for i in 1..=k.
-        1.0 + (1..=k).map(|i| self.draft_runs[i..].iter().sum::<u64>() as f64 / n).sum::<f64>()
-    }
-
-    /// Step time as `a + b * rows`, fitted by least squares over the buckets of up to
-    /// `max_rows` rows with at least `min_steps` steps, at their geometric midpoints; none when
-    /// fewer than two such buckets.
-    pub fn step_time(&self, min_steps: u64, max_rows: usize) -> Option<(f64, f64)> {
-        let pts: Vec<(f64, f64, f64)> = (0..=bucket(max_rows).min(BUCKETS - 1))
-            .filter(|&b| self.step_count[b] >= min_steps)
-            .map(|b| {
-                let lo = if b == 0 { 1.0 } else { (1u64 << (b - 1)) as f64 + 1.0 };
-                let hi = (1u64 << b) as f64;
-                ((lo * hi).sqrt(), self.step_seconds[b] / self.step_count[b] as f64, self.step_count[b] as f64)
-            })
-            .collect();
-        if pts.len() < 2 {
-            return None;
-        }
-        let w: f64 = pts.iter().map(|p| p.2).sum();
-        let mx = pts.iter().map(|p| p.0 * p.2).sum::<f64>() / w;
-        let my = pts.iter().map(|p| p.1 * p.2).sum::<f64>() / w;
-        let sxx: f64 = pts.iter().map(|p| p.2 * (p.0 - mx).powi(2)).sum();
-        let sxy: f64 = pts.iter().map(|p| p.2 * (p.0 - mx) * (p.1 - my)).sum();
-        let b = (sxy / sxx).max(0.0);
-        Some((my - b * mx, b))
-    }
-}
-
-/// The settings an engine runs with that depend on its workload.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Plan {
-    /// Counts the plans an engine has applied; set by the engine.
-    #[serde(default)]
-    pub version: u64,
-    pub num_speculative_tokens: usize,
-    /// Tokens one step may compute, prefill and decode together; capped at the launch value.
-    #[serde(default)]
-    pub max_num_batched_tokens: Option<usize>,
-    /// Kernels to switch to, checked on a probe batch before they are used.
-    #[serde(default)]
-    pub matmul: Option<String>,
-    #[serde(default)]
-    pub attention: Option<String>,
-    /// Why: decode tokens per second expected under this plan and under the current one.
-    #[serde(default)]
-    pub expected: Option<(f64, f64)>,
-}
-
-/// Steps a bucket needs before its time is trusted.
-const MIN_STEPS: u64 = 20;
-/// Shadow drafts needed before draft hits are trusted.
-const MIN_DRAFTS: u64 = 200;
-/// Gain a new speculation depth must promise over the current one.
-const MIN_GAIN: f64 = 1.05;
-
-/// Depth tried when the profile has no step costs beyond one size.
-const TRIAL_DRAFTS: usize = 4;
-/// Gain over no drafts that drafting would give if extra rows were free, for a trial.
-const TRIAL_GAIN: f64 = 1.25;
-
-/// The speculation depth that maximizes expected decode throughput on `p`, or `current` when
-/// the profile cannot tell or the gain is under 5%. Decode steps of one size give no cost for
-/// larger ones: then a depth is tried if right drafts would pay well, so the next profile has
-/// its cost.
-pub fn plan(p: &WorkloadProfile, current: usize) -> Plan {
-    let keep = Plan { version: 0, num_speculative_tokens: current, max_num_batched_tokens: None, matmul: None, attention: None, expected: None };
-    if p.draft_samples() < MIN_DRAFTS || p.decode_steps == 0 {
-        return keep;
-    }
-    let seqs = p.decode_seqs as f64 / p.decode_steps as f64;
-    let Some((a, b)) = p.step_time(MIN_STEPS, (seqs * (1 + MAX_DRAFTS) as f64).ceil() as usize) else {
-        if current == 0 && p.tokens_per_step(TRIAL_DRAFTS) >= TRIAL_GAIN {
-            return Plan { num_speculative_tokens: TRIAL_DRAFTS, ..keep };
-        }
-        return keep;
-    };
-    let rate = |k: usize| seqs * p.tokens_per_step(k) / (a + b * seqs * (1 + k) as f64);
-    let best = (0..=MAX_DRAFTS).max_by(|&x, &y| rate(x).total_cmp(&rate(y))).unwrap_or(current);
-    let (new, old) = (rate(best), rate(current));
-    if best == current || new < old * MIN_GAIN {
-        return Plan { expected: Some((old, old)), ..keep };
-    }
-    Plan { num_speculative_tokens: best, expected: Some((new, old)), ..keep }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn profile(step: impl Fn(usize) -> f64, repeat: bool) -> WorkloadProfile {
-        let mut p = WorkloadProfile::new();
-        for rows in [8, 16, 32, 64] {
-            for _ in 0..50 {
-                p.record_step(rows, step(rows));
-            }
-        }
-        for _ in 0..100 {
-            p.record_decode(8);
-        }
-        // Repeating text is drafted right; a counter never repeats.
-        let toks: Vec<u32> = (0..400).map(|i| if repeat { i % 37 } else { i }).collect();
-        for n in 20..toks.len() {
-            p.record_draft(&toks[..n]);
-        }
-        p
-    }
 
     #[test]
     fn buckets() {
@@ -184,25 +220,23 @@ mod tests {
     }
 
     #[test]
-    fn speculation_follows_the_traffic() {
-        // Memory-bound decode: extra rows cost little, so drafts pay when they are right.
-        let flat = |rows: usize| 0.010 + 1e-4 * rows as f64;
-        assert!(plan(&profile(flat, true), 0).num_speculative_tokens >= 4);
-        assert_eq!(plan(&profile(flat, false), 4).num_speculative_tokens, 0);
-        // Compute-bound: rows cost as much as tokens, so even right drafts gain nothing.
-        let steep = |rows: usize| 1e-3 * rows as f64;
-        assert_eq!(plan(&profile(steep, true), 0).num_speculative_tokens, 0);
-        // Too little data: keep what runs.
-        assert_eq!(plan(&WorkloadProfile::new(), 3).num_speculative_tokens, 3);
-        // Steps of one size: try drafts when they would be right, else keep.
-        let one_size = |repeat| {
-            let mut p = profile(flat, repeat);
-            p.step_count = vec![0; BUCKETS];
-            p.record_step(8, 0.01);
-            p.step_count[3] = 100;
-            p
-        };
-        assert_eq!(plan(&one_size(true), 0).num_speculative_tokens, TRIAL_DRAFTS);
-        assert_eq!(plan(&one_size(false), 0).num_speculative_tokens, 0);
+    fn steps_are_counted_by_decode_rows_alone_and_beside_prompt_tokens() {
+        let mut p = WorkloadProfile::new();
+        p.record_shape(64, 0, 0.010);
+        p.record_shape(60, 0, 0.012);
+        p.record_shape(64, 100, 0.030);
+        p.record_shape(0, 512, 0.040);
+        assert_eq!((p.pure_count[6], p.mixed_count[6]), (2, 1));
+        assert!((p.pure_seconds[6] - 0.022).abs() < 1e-12);
+        assert_eq!(p.mixed_tokens[6], 100.0);
+        assert_eq!((p.prefill_count, p.prefill_tokens, p.prefill_seconds), (1, 512, 0.040));
+        p.record_schedule(64, 2, 30, true);
+        assert_eq!((p.schedules, p.decode_rows, p.admitted, p.admitted_tokens, p.continuing), (1, 64, 2, 30, 1));
+        // A repeating text is drafted right.
+        let toks: Vec<u32> = (0..400).map(|i| i % 37).collect();
+        for n in 20..toks.len() {
+            p.record_draft(&toks[..n]);
+        }
+        assert!(p.draft_runs[MAX_DRAFTS] > 300);
     }
 }

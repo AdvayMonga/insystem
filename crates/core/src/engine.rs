@@ -113,12 +113,13 @@ impl StepShape {
 }
 
 pub struct Engine<E: Executor> {
+    started: Instant,
     pub sched: Scheduler,
     pub exec: E,
     pub stats: EngineStats,
     depth: usize,
-    /// Shape of each step in flight, oldest first, and when the last result came back.
-    inflight: std::collections::VecDeque<StepShape>,
+    /// Steps submitted and not yet waited for: what each computes and when it was submitted.
+    inflight: std::collections::VecDeque<(StepShape, Instant)>,
     /// One line per finished step: `decode,prefill_seqs,prefill_tokens,drafts,seconds`.
     pub step_log: Option<Box<dyn std::io::Write + Send>>,
     last_result: Option<Instant>,
@@ -162,7 +163,7 @@ impl<E: Executor> Engine<E> {
             kv,
             store,
         );
-        Ok(Self { sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth, inflight: Default::default(), step_log: None, last_result: None, queued: HashMap::new() })
+        Ok(Self { started: Instant::now(), sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth, inflight: Default::default(), step_log: None, last_result: None, queued: HashMap::new() })
     }
 
     /// The store's entries for the prefix `hashes`, up to its first hash the store lacks.
@@ -286,11 +287,16 @@ impl<E: Executor> Engine<E> {
             let hist = if prompt { &mut self.stats.step_tokens_mixed } else { &mut self.stats.step_tokens_decode };
             hist.observe(STEP_BOUNDS, (shape.decode + shape.prefill_tokens) as f64);
         }
-        self.inflight.push_back(shape);
+        self.inflight.push_back((shape, Instant::now()));
         self.exec.submit(delta)
     }
 
+    fn tell_time(&mut self) {
+        self.sched.now_s = self.exec.now().unwrap_or_else(|| self.started.elapsed().as_secs_f64());
+    }
+
     pub fn add_request(&mut self, req: Request) -> anyhow::Result<()> {
+        self.tell_time();
         self.stats.prompt_tokens += req.prompt.len() as u64;
         let id = req.id;
         self.sched.add(req)?;
@@ -308,6 +314,11 @@ impl<E: Executor> Engine<E> {
         self.sched.take_events()
     }
 
+    /// Steps kept in flight.
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
     pub fn has_work(&self) -> bool {
         self.sched.has_work() || !self.sched.aborted.is_empty()
     }
@@ -316,6 +327,7 @@ impl<E: Executor> Engine<E> {
     /// what it produced.
     pub fn step(&mut self) -> anyhow::Result<Vec<RequestOutput>> {
         let t0 = Instant::now();
+        self.tell_time();
         while self.sched.num_inflight() < self.depth {
             let delta = self.sched.schedule();
             let now = Instant::now();
@@ -337,16 +349,18 @@ impl<E: Executor> Engine<E> {
         }
         let res = self.exec.wait()?;
         let t2 = Instant::now();
-        // A step's time is the gap between results while the executor stays busy, or the time
-        // from its scheduling for the first; its rows are its tokens and the drafts it ran.
-        let shape = self.inflight.pop_front().unwrap_or_default();
+        // A step's time runs from the result before it, or from its own submission if that came
+        // later; its rows are its tokens and the drafts it ran.
+        let (shape, submitted) = self.inflight.pop_front().unwrap_or((StepShape::default(), t0));
         let drafts = res.seqs.iter().map(|s| s.num_drafts as usize).sum::<usize>();
-        let seconds = (t2 - self.last_result.unwrap_or(t0)).as_secs_f64();
+        let seconds = self.exec.step_seconds().unwrap_or((t2 - self.last_result.map_or(submitted, |r| r.max(submitted))).as_secs_f64());
         self.sched.profile.record_step((shape.decode + shape.prefill_tokens) as usize + drafts, seconds);
+        self.sched.profile.record_shape(shape.decode as usize + drafts, shape.prefill_tokens as usize, seconds);
         if let Some(log) = &mut self.step_log {
             writeln!(log, "{},{},{},{drafts},{seconds:.6}", shape.decode, shape.prefill_seqs, shape.prefill_tokens)?;
         }
         self.last_result = Some(t2);
+        self.sched.step_took(seconds);
         let results = self.sched.update(&res)?;
         self.stats.sampled_tokens += results.iter().map(|r| r.new_tokens.len() as u64).sum::<u64>();
         self.stats.cached_prompt_tokens += results.iter().map(|r| r.num_cached_tokens as u64).sum::<u64>();
