@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The one way to run a benchmark: an engine, suites and a tier; loads and server settings come from bench/grid.json.
 
-    bench/run.py ENGINE [--suite agentx shapes profile] [--tier quick|full] [--out DIR] [--dry-run]
+    bench/run.py ENGINE [--suite agentx shapes grammar profile cold] [--tier quick|full] [--out DIR] [--dry-run]
 
 ENGINE is insystem, vllm or sglang, or any label with --serve CMD (a command that serves the model on port 8000).
 Suites: agentx (the default; AgentX through AIPerf, a fresh server per point), shapes (bench/serve_bench.py's
-regimes, a fresh server per repeat), profile (`insystem bench --profile` per batch size and per context length) and
+regimes, a fresh server per repeat), grammar (one shape with and without a JSON schema on every answer), profile (`insystem bench --profile` per batch size and per context length) and
 cold (launch with the engine's caches deleted to the first correct answer). Each point appends one row to
 OUT/results.jsonl; a served point's row has the requests in flight and, under `metrics`, the change of every metric
 on the server's /metrics over it. insystem also writes its step log beside the server log. A rerun skips the
@@ -193,6 +193,23 @@ class Run:
                     if not self.a.dry_run:
                         self.add("shapes", name, c, rep, {**flight.row(), **(row or {"error": "serve_bench failed"})})
 
+    def grammar(self):
+        """The grid's grammar shape at each concurrency, free ("plain") and held to bench/schema.json ("schema")."""
+        tier, g = self.grid["tiers"][self.a.tier], self.grid["grammar"]
+        specs = {"plain": g["shape"], "schema": {**g["shape"], "schema": ROOT / "bench" / "schema.json"}}
+        for rep in range(tier["repeats"]):
+            todo = [(n, c) for c in g["concurrency"][self.a.tier] for n in specs if not self.done("grammar", n, c, rep)]
+            if not todo:
+                continue
+            log = self.dir / f"grammar-rep{rep}.log"
+            with self.server(self.dir / f"grammar-rep{rep}.server.log"):
+                self.serve_bench(self.grid["warmup"], self.grid["warmup"]["concurrency"], None, log)
+                for name, c in todo:
+                    with Watch() as flight:
+                        row = self.serve_bench(specs[name], c, tier["prompts_per_conc"], log)
+                    if not self.a.dry_run:
+                        self.add("grammar", name, c, rep, {**flight.row(), **(row or {"error": "serve_bench failed"})})
+
     def profile(self):
         if self.a.engine != "insystem":
             raise SystemExit("the profile suite is insystem's own bench; run it with ENGINE insystem")
@@ -306,7 +323,7 @@ def agentx_row(d):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("engine")
-    ap.add_argument("--suite", nargs="+", choices=["agentx", "shapes", "profile", "cold"], default=["agentx"])
+    ap.add_argument("--suite", nargs="+", choices=["agentx", "shapes", "grammar", "profile", "cold"], default=["agentx"])
     ap.add_argument("--tier", choices=["quick", "full"], default="quick")
     ap.add_argument("--model", default="openai/gpt-oss-20b")
     ap.add_argument("--out", default="~/results/bench")

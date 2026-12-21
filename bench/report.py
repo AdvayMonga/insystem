@@ -6,7 +6,7 @@
 Repeats of a point are averaged. The matched table gives each engine's highest output tok/s among the points whose
 p90 interactivity (tok/s per user) is at least the level, with the load that reached it; failed and invalid points
 are listed, not dropped. Profile rows print the slowest ops per batch (decode steps) and per context length (steps that
-prefill); cold rows print the launch time.
+prefill); cold rows print the launch time; grammar rows add what share of the free throughput the schema keeps.
 """
 
 import argparse
@@ -65,7 +65,7 @@ def main():
             for engine, loads in sorted(engines.items()):
                 print(f"| {engine} | {loads[0]['reps']} | {fmt(loads[0].get('first_correct_answer_s'), 1)} |")
             continue
-        print(f"\n## {name}\n\n| engine | load | reps | " + " | ".join(c[1] for c in COLS) + " |")
+        print(f"\n## {'grammar: ' * (suite == 'grammar')}{name}\n\n| engine | load | reps | " + " | ".join(c[1] for c in COLS) + " |")
         print("|---|---|---|" + "---|" * len(COLS))
         for engine, loads in sorted(engines.items()):
             for load, p in sorted(loads.items()):
@@ -81,6 +81,13 @@ def main():
                           if (p.get("interactivity_p90") or 0) >= level and p.get("output_tok_s") is not None]
                     cells.append("-" if not ok else f"{max(ok)[0]:,.0f} ({max(ok)[1]})")
                 print(f"| {level:g} | " + " | ".join(cells) + " |")
+    free, held = pts.get(("grammar", "plain"), {}), pts.get(("grammar", "schema"), {})
+    if free and held:
+        print("\n## grammar: out tok/s with the schema / without\n\n| engine | load | plain | schema | kept |\n|---|---|---|---|---|")
+        for engine in sorted(set(free) & set(held)):
+            for load in sorted(set(free[engine]) & set(held[engine])):
+                p, s = free[engine][load].get("output_tok_s"), held[engine][load].get("output_tok_s")
+                print(f"| {engine} | {load} | {fmt(p, 0)} | {fmt(s, 0)} | {'-' if not p or s is None else f'{s / p:.0%}'} |")
     if bad:
         print("\n## failed or invalid points\n\n| engine | suite | name | load | rep | why |\n|---|---|---|---|---|---|")
         for r in bad:

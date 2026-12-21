@@ -5,6 +5,7 @@
     "full": {"repeats": 1, "prompts_per_conc": 4}
   },
   "warmup": {"workload": "fixed", "isl": 128, "osl": 16, "prompts_per_conc": 2, "concurrency": 4},
+  "grammar": {"shape": {"workload": "fixed", "isl": 128, "osl": 64}, "concurrency": {"quick": [1, 16], "full": [1, 16]}},
   "shapes": {
     "saturated": {"workload": "fixed", "isl": 128, "osl": 64,
                   "concurrency": {"quick": [1, 16], "full": [1, 4, 16, 32]}},

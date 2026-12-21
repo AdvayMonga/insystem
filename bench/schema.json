@@ -1,0 +1,15 @@
+{
+  "type": "array",
+  "minItems": 32,
+  "items": {
+    "type": "object",
+    "properties": {
+      "tool": {"enum": ["read", "edit", "search", "run"]},
+      "path": {"type": "string"},
+      "line": {"type": "integer"},
+      "recursive": {"type": "boolean"}
+    },
+    "required": ["tool", "path", "line", "recursive"],
+    "additionalProperties": false
+  }
+}

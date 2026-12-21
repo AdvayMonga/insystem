@@ -32,6 +32,10 @@
     "overload": {"workload": "fixed", "isl": 1024, "osl": 256, "prompts_per_conc": 1,
                  "concurrency": {"full": [4096]}}
   },
+  "grammar": {
+    "shape": {"workload": "fixed", "isl": 1024, "osl": 256},
+    "concurrency": {"quick": [1, 64, 256, 1024], "full": [1, 16, 64, 256, 1024]}
+  },
   "profile": {
     "input_len": 1024, "output_len": 256, "max_model_len": 8192,
     "batch": {"quick": [1, 64, 256, 1024], "full": [1, 16, 64, 128, 256, 512, 1024]},
