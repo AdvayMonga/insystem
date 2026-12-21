@@ -4,7 +4,9 @@ Two workloads:
 
 * `fixed`: InferenceX's fixed-sequence method. For each concurrency C, 10*C requests of random
   token ids are sent with at most C in flight and no pacing; lengths are uniform in
-  [range_ratio * len, len]; ignore_eos is set so every request makes its full output.
+  [range_ratio * len, len]; ignore_eos is set so every request makes its full output. With
+  --schema FILE every answer is held to that JSON schema (`response_format`) instead, and runs
+  until the schema or max_tokens ends it.
 * `trace`: replays a WekaTrace file (one session per line): C sessions at once, each
   step sent after the one before it finishes plus its gap (capped by --max-gap), prompts as
   token ids made per hash block, so equal blocks are equal tokens; --session-header sends
@@ -42,9 +44,12 @@ def pct(xs, p):
     return xs[f] + (xs[c] - xs[f]) * (k - f)
 
 
-async def one_request(session, url, model, prompt, max_tokens, headers=None):
+async def one_request(session, url, model, prompt, max_tokens, headers=None, schema=None):
     body = {"model": model, "prompt": prompt, "max_tokens": max_tokens, "temperature": 0.0, "stream": True,
             "ignore_eos": True, "stream_options": {"include_usage": True}, "cache_prompt": True, "return_token_ids": True}
+    if schema:
+        del body["ignore_eos"]
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "bench", "schema": schema}}
     t0 = time.perf_counter()
     times = []
     out_ids = []
@@ -118,16 +123,17 @@ async def run_fixed(a, conc, rng):
     n = a.prompts_per_conc * conc
     reqs = [([rng.randrange(a.vocab) for _ in range(rng.randint(lo(a.isl), a.isl))], rng.randint(lo(a.osl), a.osl)) for _ in range(n)]
     sem = asyncio.Semaphore(conc)
+    schema = json.load(open(a.schema)) if a.schema else None
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None), connector=unlimited()) as s:
         async def go(p, o):
             async with sem:
-                return await one_request(s, a.base_url, a.model, p, o)
+                return await one_request(s, a.base_url, a.model, p, o, schema=schema)
         # Warm-up: one request per slot, not measured.
         await asyncio.gather(*[go([rng.randrange(a.vocab) for _ in range(16)], 4) for _ in range(min(conc, 4))])
         t0 = time.perf_counter()
         res = await asyncio.gather(*[go(p, o) for p, o in reqs])
         wall = time.perf_counter() - t0
-    return summarize(a.label, "fixed", conc, res, wall, {"isl": a.isl, "osl": a.osl, "range_ratio": a.range_ratio})
+    return summarize(a.label, "fixed", conc, res, wall, {"isl": a.isl, "osl": a.osl, "range_ratio": a.range_ratio, "schema": a.schema})
 
 
 async def run_agentic(a, conc, rng):
@@ -198,6 +204,7 @@ def main():
     ap.add_argument("--turn-tokens", type=int, default=128)
     ap.add_argument("--think-ms", type=int, default=0)
     ap.add_argument("--vocab", type=int, default=150000)
+    ap.add_argument("--schema", help="fixed: a JSON schema file every answer is held to")
     ap.add_argument("--trace", help="trace: WekaTrace JSON lines")
     ap.add_argument("--sessions", type=int, default=0, help="trace: sessions replayed; 0 means all")
     ap.add_argument("--max-gap", type=float, default=60.0, help="trace: longest pause between steps, s")
