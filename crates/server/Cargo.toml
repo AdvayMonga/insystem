@@ -36,7 +36,7 @@ memmap2 = "0.9"
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 llguidance = "1.9.1"
 toktrie_hf_tokenizers = "1.9.1"
-anthropic = "0.2.0"
+anthropic = "0.3.0"
 getrandom = "0.4"
 
 [dev-dependencies]
