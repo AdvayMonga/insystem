@@ -36,6 +36,16 @@
     "shape": {"workload": "fixed", "isl": 1024, "osl": 256},
     "concurrency": {"quick": [1, 64, 256, 1024], "full": [1, 16, 64, 256, 1024]}
   },
+  "elastic": {
+    "phases": [
+      {"name": "chat", "duration_s": 180, "rate": 16, "isl": 1024, "osl": 256},
+      {"name": "long_context", "duration_s": 180, "rate": 2, "isl": 32768, "osl": 64},
+      {"name": "long_output", "duration_s": 180, "rate": 4, "isl": 512, "osl": 1024},
+      {"name": "chat_again", "duration_s": 180, "rate": 16, "isl": 1024, "osl": 256}
+    ],
+    "scale": {"quick": [1], "full": [0.5, 1, 2]}
+  },
+  "traffic": {"max_s": 900},
   "profile": {
     "input_len": 1024, "output_len": 256, "max_model_len": 8192,
     "batch": {"quick": [1, 64, 256, 1024], "full": [1, 16, 64, 128, 256, 512, 1024]},

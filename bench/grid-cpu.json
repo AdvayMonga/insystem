@@ -6,6 +6,15 @@
   },
   "warmup": {"workload": "fixed", "isl": 128, "osl": 16, "prompts_per_conc": 2, "concurrency": 4},
   "grammar": {"shape": {"workload": "fixed", "isl": 128, "osl": 64}, "concurrency": {"quick": [1, 16], "full": [1, 16]}},
+  "elastic": {
+    "phases": [
+      {"name": "chat", "duration_s": 60, "rate": 0.5, "isl": 128, "osl": 32},
+      {"name": "long_context", "duration_s": 60, "rate": 0.1, "isl": 1024, "osl": 16},
+      {"name": "chat_again", "duration_s": 60, "rate": 0.5, "isl": 128, "osl": 32}
+    ],
+    "scale": {"quick": [1], "full": [1, 2]}
+  },
+  "traffic": {"max_s": 300},
   "shapes": {
     "saturated": {"workload": "fixed", "isl": 128, "osl": 64,
                   "concurrency": {"quick": [1, 16], "full": [1, 4, 16, 32]}},
