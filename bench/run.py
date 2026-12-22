@@ -22,6 +22,7 @@ import os
 import random
 import re
 import resource
+import shlex
 import shutil
 import signal
 import statistics
@@ -175,7 +176,7 @@ class Run:
     def serve_bench(self, spec, conc, prompts_per_conc, log):
         """One serve_bench.py run of a grid shape at one concurrency: its result row, or None when it failed."""
         args = {**spec, "concurrency": conc, "prompts_per_conc": spec.get("prompts_per_conc", prompts_per_conc)}
-        flags = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in args.items())
+        flags = " ".join(f"--{k.replace('_', '-')} {shlex.quote(str(v))}" for k, v in args.items())
         out = self.sh(f"{self.client_pin}{sys.executable} {ROOT}/bench/serve_bench.py --base-url {URL} "
                       f"--model {self.a.model} --label {self.a.engine} --seed {self.grid['seed']} {flags}", log)
         return json.loads(out.splitlines()[-1]) if out else None
@@ -220,6 +221,10 @@ class Run:
             self.serve_bench(self.grid["warmup"], self.grid["warmup"]["concurrency"], None, log)
             with Watch() as flight:
                 row = self.serve_bench({"workload": "open", **spec}, 1, 1, log)
+            if row and not row["requests"]:
+                row["error"] = f"no request answered: {row['first_error']}"
+            elif row and row["errors"]:
+                row["invalid"] = f"{row['errors']} of {row['sent']} requests failed: {row['first_error']}"
             if not self.a.dry_run:
                 self.add(suite, name, load, rep, {**flight.row(), **(row or {"error": "serve_bench failed"})})
 
@@ -248,8 +253,9 @@ class Run:
             raise SystemExit("the traffic suite needs --traffic FILE: the requests.jsonl of Whetstone's `lab traffic import`")
         path = Path(self.a.traffic).expanduser().resolve()
         for rep in range(self.grid["tiers"][self.a.tier]["repeats"]):
-            if not self.done("traffic", path.parent.name, 1, rep):
-                self.open_loop("traffic", path.parent.name, 1, rep, {"schedule": path, "max_s": self.grid["traffic"]["max_s"]})
+            name = f"{path.parent.name}/{path.name}"
+            if not self.done("traffic", name, 1, rep):
+                self.open_loop("traffic", name, 1, rep, {"schedule": path, "max_s": self.grid["traffic"]["max_s"]})
 
     def profile(self):
         if self.a.engine != "insystem":

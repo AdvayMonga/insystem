@@ -167,12 +167,15 @@ def schedule(a, rng):
     """--schedule's requests as (time s, prompt, max_tokens, ignore_eos, phase), in time order, up to --max-s."""
     out = []
     for line in open(a.schedule):
+        if not line.strip():
+            continue
         r = json.loads(line)
         if "turn_arrivals_s" in r:      # a logged conversation: turn j is the history up to its end
             ends = r.get("turn_ends") or [i + 1 for i, m in enumerate(r["messages"]) if m["role"] == "user"]
-            lens = r.get("expected_turn_output_tokens")
+            lens = r.get("expected_turn_output_tokens") or []
             for j, (e, t) in enumerate(zip(ends, r["turn_arrivals_s"])):
-                out.append((t, r["messages"][:e], lens[j] if lens else r.get("max_tokens") or 2048, bool(lens), "log"))
+                fixed = lens[j] if j < len(lens) else 0     # 0: the answer ends itself, within max_tokens
+                out.append((t, r["messages"][:e], fixed or r.get("max_tokens") or 2048, bool(fixed), "log"))
         else:
             out.append((r["t"], [rng.randrange(a.vocab) for _ in range(r["isl"])], r["osl"], True, r.get("phase", "")))
     return sorted((x for x in out if not a.max_s or x[0] < a.max_s), key=lambda x: x[0])

@@ -33,7 +33,9 @@ def points(rows):
     for (suite, name, engine, load), rs in reps.items():
         mean = {k: statistics.mean(r[k] for r in rs if r.get(k) is not None) for k in rs[0]
                 if any(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for r in rs)}
-        out[suite, name][engine][load] = {**rs[0], **mean, "reps": len(rs)}
+        phases = {ph: {k: statistics.mean(xs) if (xs := [r["phases"][ph][k] for r in rs if r["phases"][ph][k] is not None]) else None
+                       for k in v} for ph, v in (rs[0].get("phases") or {}).items()}
+        out[suite, name][engine][load] = {**rs[0], **mean, "reps": len(rs), **({"phases": phases} if phases else {})}
     return out
 
 
@@ -75,7 +77,7 @@ def main():
             for engine, loads in sorted(engines.items()):
                 for load, p in sorted(loads.items()):
                     for ph, v in (p.get("phases") or {}).items():
-                        print(f"| {engine} | {load} | {ph} | {v['sent']} | {v['requests']} | {fmt(v['ttft_p50'], 3)} | "
+                        print(f"| {engine} | {load} | {ph} | {fmt(v['sent'], 0)} | {fmt(v['requests'], 0)} | {fmt(v['ttft_p50'], 3)} | "
                               f"{fmt(v['ttft_p90'], 3)} | {fmt(v['interactivity_p90'], 1)} |")
         if len(engines) > 1:
             names = sorted(engines)
