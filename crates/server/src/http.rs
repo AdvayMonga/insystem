@@ -208,7 +208,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     let info = rt.block_on(engine.kv_info())?;
     // Without a store there is no KV to serve peers.
     let grace = if info.store_blocks > 0 { grace } else { 0 };
-    let transfer = Transfer::new(&args.kv_peers, &args.kv_peer_dns, &info, api_key.as_deref())?;
+    let transfer = Transfer::new(&args.kv_peers, &args.kv_peer_dns, &info, api_key.as_deref(), args.kv_fetch_bytes)?;
     let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer, target, adapt: status.clone(), library });
     rt.block_on(async move {
         if let Some((cfg, status)) = adapt.zip(status) {

@@ -172,13 +172,13 @@ fn parse_shift(s: &str) -> Result<(f64, usize), String> {
     Ok((t.parse().map_err(|e| format!("{e}"))?, n.parse().map_err(|e| format!("{e}"))?))
 }
 
-fn parse_step(s: &str) -> Result<(usize, f64), String> {
+pub fn parse_step(s: &str) -> Result<(usize, f64), String> {
     let (rows, t) = s.split_once(':').ok_or("expected rows:seconds")?;
     Ok((rows.parse().map_err(|e| format!("{e}"))?, t.parse().map_err(|e| format!("{e}"))?))
 }
 
 impl CostModel {
-    fn step_time(&self, d: &StepDelta, plan: &insystem_core::BatchPlan, block_size: usize) -> f64 {
+    pub fn step_time(&self, d: &StepDelta, plan: &insystem_core::BatchPlan, block_size: usize) -> f64 {
         let mut flops = 0.0;
         let mut kv_read = 0.0;
         let measured = !self.decode_step.is_empty();

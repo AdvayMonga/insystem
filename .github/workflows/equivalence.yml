@@ -56,6 +56,8 @@ jobs:
           for m in tok/*/; do python tools/template_parity.py --model "$m" --request tests/chat/tools.json; done
       - name: server end to end (API, structured output, router, drain)
         run: python tools/e2e.py --bin target/release/insystem --tokenizer tok/Qwen3-1.7B
+      - name: distributed paths with real KV bytes (fetch as store and as bytes, prefill killed, handoff)
+        run: python tools/bytes_check.py --bin target/release/insystem --shape llama-3.1-8b --lengths 256,1024 --concurrency 2 --link-gbit 2
       - name: soak under mixed load with an engine killed and restarted
         run: python tools/soak.py --bin target/release/insystem --tokenizer tok/Qwen3-1.7B --minutes 1
       - run: python tools/make_tiny.py --out tiny

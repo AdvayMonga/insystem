@@ -952,3 +952,43 @@ at the first stage it fails.
 - **Not built:** the trial of a passing edit on a real engine, and the swap. "Best a setup can
   do" is the best saved setup, not the result of a new setup search. The agent path has not
   been run.
+
+**D76. The distributed paths run with real KV bytes and no forward pass** (`serve --device
+bytes`, `server/bytes.rs`). The simulator (D33) keeps no KV bytes and charges store traffic as
+bytes over one link speed, and its router is its own; the paths between engines (KV fetch store
+to store and as bytes, the prefill engine failing, a draining engine handing a session over)
+ran only with a model small enough for the CPU, whose KV is a few kilobytes per token. This
+executor is the other cut: everything but the forward pass is the serving engine.
+- **What is real:** the engine thread, the scheduler, the HTTP server, the router, the block
+  store (`ShmStore`, its disk tier), the fetch protocol and the bytes themselves, at the sizes
+  the model's `config.json` gives (131 kB per token for an 8B Llama). **What is not:** a step
+  waits its modelled time (`CostModel`, without its link term, since the traffic is really
+  spent), counted from when the modelled GPU is free, so steps in flight overlap host work as
+  on CUDA; every sampled token is one fixed token that does not end the sequence.
+- **Blocks say which prefix they hold.** A block a step completes is filled with a pattern
+  seeded by the tokens before its end. When a sequence starts with tokens already computed (a
+  prefix hit, a load, a fetch), each of their blocks is checked: its first four values, its
+  last, and one in 1024 between. A mismatch is logged and counted (`/stats` `kernels`). So a
+  fetch that delivers another prefix's bytes, or bytes cut short, is caught without a model to
+  give a wrong answer. Drafts are off: they would be judged against made-up tokens.
+- **The fingerprint names the executor,** so an engine with real KV never takes these blocks.
+- **`--kv-fetch-bytes`** makes an engine fetch a same-machine peer's KV as bytes, which is the
+  path between machines; `tools/bytes_check.py` puts a relay of a set bandwidth in front of the
+  peer for a link's speed.
+- **Measured** on a 2-core cloud VM, 8B Llama shape, one 1,024-token prompt (132 MB of KV): the
+  fetch took 228 ms store to store (0.57 GB/s), 452 ms as bytes over loopback and 1,190 ms as
+  bytes over 2 Gbit/s; two at once took 452 ms each store to store. The simulator's default
+  link term (25 GB/s) gives 5 ms. Every check passed: 4 fetch shapes on each path, the prefill
+  engine killed mid-fetch (the request is computed and answered), and a drained engine's
+  session resumed on another engine from fetched KV.
+- **Found:** an engine short of store drops fetched blocks before their request is admitted.
+  With a 0.62 GB store, one of two 1,024-token prompts fetched at once had all 63 of its blocks
+  fetched and none cached when it ran, every time; with 1.5 GB both were cached. Nothing holds
+  a fetched prefix for the request that asked for it. `bytes_check.py` sizes the store for what
+  a run fetches, so its times are of fetches that are used.
+- **Not covered:** anything on the GPU (the forward pass, CUDA IPC, copies between host and
+  device, a fetch competing with a forward pass for memory bandwidth), RDMA, tensor-parallel
+  ranks, and stores larger than the machine's memory: two engines at a time each fill a cache
+  and a store. The store's pages are first touched during a fetch, as on any engine that has
+  not filled its store yet.
+- **Not built:** replay taking the measured fetch times in place of its link term.
