@@ -1952,4 +1952,72 @@ mod tests {
             assert_eq!(s.num_preemptions > 0, preempts, "reserve {reserve}: {} preemptions", s.num_preemptions);
         }
     }
+
+    /// Prints what a step costs the scheduler with 512 sequences decoding, under no script,
+    /// under scripts, and what a script that planned every row itself would cost.
+    #[test]
+    #[ignore]
+    fn overhead_at_512() {
+        use std::time::{Duration, Instant};
+        let run = |script: Option<&str>| {
+            let mut s = Scheduler::new(
+                SchedulerConfig { max_num_seqs: 512, max_num_batched_tokens: 2048, max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
+                KvCache::new(16, &[GroupSpec { kind: KvKind::Full, num_blocks: 512 * 64 }], true),
+                StoreIndex::handle(0, 0),
+            );
+            if let Some(script) = script {
+                scripted(&mut s, script);
+            }
+            let mut x = FakeExec::new(&s, &[KvKind::Full]);
+            for id in 1..=512u64 {
+                s.add(Request { id, prompt: (0..32).map(|t| (t * id as u32) % 97 + 1).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 400, ignore_eos: true, ..Default::default() } }).unwrap();
+            }
+            let (mut plan, mut update, mut steps) = (Duration::ZERO, Duration::ZERO, 0u32);
+            for step in 0..140 {
+                let t = Instant::now();
+                let d = s.schedule();
+                let planned = t.elapsed();
+                x.submit(&d);
+                let r = x.wait();
+                let t = Instant::now();
+                s.update(&r).unwrap();
+                if step >= 40 {
+                    assert_eq!(d.seqs.len(), 512);
+                    plan += planned;
+                    update += t.elapsed();
+                    steps += 1;
+                }
+            }
+            (plan / steps, update / steps, s.policy().errors)
+        };
+        let step = "fn step(f) { let a = if f.waiting > 8 { f.waiting / 2 } else { f.waiting }; #{admit: a, drafts: if f.draft_accept_permille > 300 { 4 } else { 0 }, step_tokens: f.max_step_tokens, reserve_tokens: f.reserve_tokens} }";
+        let all = format!("{step} fn rank(f, r) {{ r.prompt_tokens - r.cached_tokens }} fn victim(f, r) {{ r.kv_tokens }} fn keep(f, r, p) {{ #{{rank: p.hits}} }}");
+        for (name, script) in [("no script", None), ("step", Some(step)), ("step, rank, victim, keep", Some(all.as_str()))] {
+            let (plan, update, errors) = run(script);
+            println!("{name}: schedule {plan:?}, update {update:?} per step, {errors} script errors");
+        }
+
+        // A script handed every row and answering for each.
+        let mut engine = rhai::Engine::new_raw();
+        engine.set_max_operations(0);
+        engine.set_max_expr_depths(0, 0);
+        engine.register_global_module(rhai::packages::Package::as_shared_module(&rhai::packages::StandardPackage::new()));
+        // Each row: tokens within the budget, drafts, the blocks it needs against those free.
+        let ast = engine
+            .compile("fn plan(rows) { let out = []; let budget = 2048; let free = 100000; for r in rows { if budget == 0 { break; } let n = 1; let k = 0; if r.left > 1 { n = if r.left < budget { r.left } else { budget }; } else if r.greedy > 0 && budget > 4 { k = 4; } let need = (r.kv_tokens + n + k + 15) / 16 - r.kv_tokens / 16; if need > free { continue; } free -= need; budget -= n; out.push(#{id: r.id, tokens: n, drafts: k, blocks: need}); } out }")
+            .unwrap();
+        let rows = |n: i64| -> rhai::Array { (0..n).map(|i| rhai::Dynamic::from_map([("id", i), ("left", i % 3), ("greedy", i % 2), ("kv_tokens", 400 + i), ("age_steps", i), ("output_tokens", i * 2)].into_iter().map(|(k, v)| (k.into(), rhai::Dynamic::from_int(v))).collect())).collect() };
+        for n in [64, 512, 4096] {
+            let t = Instant::now();
+            let mut built = Duration::ZERO;
+            for _ in 0..50 {
+                let b = Instant::now();
+                let arg = rows(n);
+                built += b.elapsed();
+                let out: rhai::Array = engine.call_fn(&mut rhai::Scope::new(), &ast, "plan", (arg,)).unwrap();
+                assert!(!out.is_empty());
+            }
+            println!("whole pass over {n} rows in a script: {:?} per step, {:?} of it building the rows", t.elapsed() / 50, built / 50);
+        }
+    }
 }
