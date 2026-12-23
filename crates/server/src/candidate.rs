@@ -2,7 +2,8 @@
 //!
 //! A source edit is taken further only if it beats what a setup can already do. The edit may
 //! touch the files in `ALLOWED` alone: the scheduler, the cache and the policy. It is built,
-//! proved (`insystem prove`, whose oracle and cases the edit cannot touch), and then scored by
+//! proved (`insystem prove`, whose oracle and cases the edit cannot touch, with answers that
+//! must be the unedited engine's), and then scored by
 //! `insystem score` on every workload in the library, each replayed in the simulator. The
 //! running engine scores the same workloads under its best saved setup. The verdict says where
 //! the edit was stopped, or on which workloads it is better.
@@ -17,7 +18,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use clap::Args;
-use insystem_core::Setup;
+use insystem_core::{Setup, Values};
 use serde_json::{json, Value};
 
 use crate::library::{sim_score, Library};
@@ -61,6 +62,18 @@ pub struct CandidateArgs {
     /// The share by which a score must differ to count as better or worse.
     #[arg(long, default_value_t = 0.02)]
     pub margin: f64,
+}
+
+/// Setups every candidate is proved under beside the saved ones: drafts, the four decision
+/// points, a plan and cache ranking.
+fn fixed() -> Vec<Setup> {
+    let scripted = |name: &str, script: &str| Setup { name: name.into(), script: Some(script.into()), ..Default::default() };
+    vec![
+        Setup { name: "drafts".into(), values: Values { drafts: 4, admit_every: 3, prompt_tokens: Some(8), step_tokens: Some(12), reserve_tokens: Some(0) }, ..Default::default() },
+        scripted("points", "fn step(f) { #{admit: f.waiting, drafts: 6, reserve_tokens: 0} } fn rank(f, r) { -r.prompt_tokens } fn victim(f, r) { r.kv_tokens } fn keep(f, r, p) { #{rank: p.start_tokens - p.hits, save: 1 - p.in_store, discard: p.tokens % 2} }"),
+        scripted("plan", "fn plan(f, running, waiting) { let run = []; for r in running { if r.ready > 0 && r.tokens_left <= 1 { run.push(#{id: r.id, drafts: 2}); } } for r in running { if r.ready > 0 && r.tokens_left > 1 { run.push(#{id: r.id}); } } let admit = []; for w in waiting { admit.push(#{id: w.id}); } #{run: run, admit: admit} }"),
+        scripted("cache", "fn cache(f, blocks) { let out = []; for b in blocks { out.push(#{id: b.id, rank: -b.start_tokens - b.hits * 100, discard: b.in_store}); } out }"),
+    ]
 }
 
 /// One workload's best score among the setups.
@@ -145,7 +158,7 @@ fn judge(source: &Path, a: &CandidateArgs, target: &Target) -> anyhow::Result<Va
         }
 
         let t = Instant::now();
-        let built = run(Command::new("cargo").current_dir(source).args(["build", "--release", "--locked", "--bin", "insystem"]));
+        let built = run(Command::new("cargo").current_dir(source).env("CARGO_TARGET_DIR", "target").env_remove("ANTHROPIC_API_KEY").args(["build", "--release", "--locked", "--bin", "insystem"]));
         stage("build", t, json!(built.as_ref().err()));
         if built.is_err() {
             break 'verdict json!({"stopped_at": "build", "why": "it does not build"});
@@ -157,15 +170,19 @@ fn judge(source: &Path, a: &CandidateArgs, target: &Target) -> anyhow::Result<Va
         std::fs::create_dir_all(&dir)?;
         let mut failed = None;
         let mut proved = Vec::new();
-        for (i, setup) in std::iter::once(Setup::default()).chain(Library::open(&a.library)?.entries()?.into_iter().map(|e| e.setup)).enumerate() {
+        // Every setup an engine answers rightly under gives the answers the unedited engine gives.
+        let answers = insystem_core::proof::prove(&Setup::default(), 0..a.cases).map_err(anyhow::Error::msg)?.answers;
+        for (i, setup) in std::iter::once(Setup::default()).chain(fixed()).chain(Library::open(&a.library)?.entries()?.into_iter().map(|e| e.setup)).enumerate() {
             let file = dir.join(format!("{i}.json"));
             std::fs::write(&file, serde_json::to_string(&setup)?)?;
-            match run(Command::new(&bin).args(["prove", "--cases", &a.cases.to_string(), "--setup"]).arg(&file)) {
-                Ok(out) => proved.push(serde_json::from_str::<Value>(out.trim()).unwrap_or(Value::Null)),
-                Err(e) => {
-                    failed = Some(json!({"setup": setup.name, "error": e}));
-                    break;
-                }
+            let out = run(Command::new(&bin).env_clear().args(["prove", "--cases", &a.cases.to_string(), "--setup"]).arg(&file)).map(|out| serde_json::from_str::<Value>(out.trim()).unwrap_or(Value::Null));
+            match out {
+                Ok(p) if p["answers"].as_u64() == Some(answers) => proved.push(p),
+                Ok(_) => failed = Some(json!({"setup": setup.name, "error": "its answers are not the unedited engine's"})),
+                Err(e) => failed = Some(json!({"setup": setup.name, "error": e})),
+            }
+            if failed.is_some() {
+                break;
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -176,7 +193,7 @@ fn judge(source: &Path, a: &CandidateArgs, target: &Target) -> anyhow::Result<Va
 
         let t = Instant::now();
         let ours = score(&a.library, target)?;
-        let theirs = run(Command::new(&bin).arg("score").arg("--library").arg(&a.library).arg("--target").arg(&a.target)).and_then(|out| serde_json::from_str::<Vec<Best>>(out.trim()).map_err(|e| e.to_string()));
+        let theirs = run(Command::new(&bin).env_clear().arg("score").arg("--library").arg(&a.library).arg("--target").arg(&a.target)).and_then(|out| serde_json::from_str::<Vec<Best>>(out.trim()).map_err(|e| e.to_string()));
         let theirs = match theirs {
             Ok(t) => t,
             Err(e) => {
@@ -247,7 +264,7 @@ Answer with one ```json block: {{"note": string, "edits": [{{"file": string, "ol
 
 The edit is judged in this order, and stopped at the first it fails:
 1. It builds (`cargo build --release`).
-2. Proof: the engine is run under its own setup and every saved one on engines and traffic drawn from seeds (small caches, a store, steps in flight, aborts, failed loads) against an executor that knows what every KV slot holds. It fails when a request's tokens differ from those it gets served alone, a request does not finish within a bound of steps, or a cache block stays held at the end. The proof and the executor are not among the files that may change.
+2. Proof: the engine is run under its own setup, four fixed ones (drafts, the decision points, a plan, cache ranking) and every saved one on engines and traffic drawn from seeds (small caches, a store, steps in flight, aborts, failed loads) against an executor that knows what every KV slot holds. It fails when a request's tokens differ from those it gets served alone or from those the unedited engine gives, a request does not finish within a bound of steps, or a cache block stays held at the end. The proof and the executor are not among the files that may change.
 3. Simulator: every workload is replayed through the edited scheduler and cache with the step times measured for it, under the engine's own setup and every saved setup, and the best score is kept. The unedited engine is scored the same way. The edit fails when it is worse on any workload by more than {margin} of its score, or better on none.
 An edit that passes is tried on a real engine next.
 
@@ -273,8 +290,11 @@ async fn agents(a: CandidateArgs, target: Target) -> anyhow::Result<()> {
     }
     let system = system(&a.source, a.margin)?;
     let copies: Vec<PathBuf> = (0..a.agents).map(|i| work.join(format!("agent-{}", i + 1))).collect();
-    for copy in copies.iter().filter(|c| !c.exists()) {
-        run(Command::new("git").arg("-C").arg(&a.source).args(["worktree", "add", "--detach"]).arg(copy).arg("HEAD")).map_err(anyhow::Error::msg)?;
+    let head = run(Command::new("git").arg("-C").arg(&a.source).args(["rev-parse", "HEAD"])).map_err(anyhow::Error::msg)?;
+    for copy in &copies {
+        // A copy an earlier run left is brought to the commit this run edits.
+        let git = if copy.exists() { Command::new("git").arg("-C").arg(copy).args(["checkout", "--force", "--detach"]).arg(head.trim()).output() } else { Command::new("git").arg("-C").arg(&a.source).args(["worktree", "add", "--detach"]).arg(copy).arg(head.trim()).output() }?;
+        anyhow::ensure!(git.status.success(), "{}: {}", copy.display(), String::from_utf8_lossy(&git.stderr));
     }
     let mut tried: Vec<Value> = Vec::new();
     for round in 0..a.rounds {
@@ -333,6 +353,14 @@ mod tests {
 
     fn best(workload: &str, value: f64) -> Best {
         Best { workload: workload.into(), setup: "s".into(), score: Score { within: true, value, excess: 0.0, tokens_per_second: value, first_token_ms_p90: 1.0, token_gap_ms_p90: 1.0, requests: 1 } }
+    }
+
+    #[test]
+    fn the_fixed_setups_prove_with_the_engines_own_answers() {
+        let own = insystem_core::proof::prove(&Setup::default(), 0..50).unwrap().answers;
+        for s in fixed() {
+            assert_eq!(insystem_core::proof::prove(&s, 0..50).unwrap().answers, own, "{}", s.name);
+        }
     }
 
     #[test]

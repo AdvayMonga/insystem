@@ -934,7 +934,10 @@ at the first stage it fails.
 - **Scope.** The edit may differ only in the scheduler, cache and policy files (`ALLOWED`). The
   oracle, the proof, the simulator and the target are outside it, so an edit cannot change how
   it is judged. Kernels and executors are outside it too: they need a GPU to judge.
-- **Build**, then **proof** (D72) under the engine's own setup and every saved one.
+- **Build**, then **proof** (D72) under the engine's own setup, four fixed ones (drafts, the
+  decision points, a plan, cache ranking) and every saved one. Each proof's digest of answers
+  must equal the unedited engine's, so an edit wrong alone and under load alike is stopped.
+  The candidate runs with an empty environment.
 - **Simulator.** `insystem score` replays each saved workload under the engine's own setup and
   every saved setup and keeps the best. The running engine and the candidate both do this; the
   candidate is stopped when it is worse on any workload by more than `--margin`, or better on
