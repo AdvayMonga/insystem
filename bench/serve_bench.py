@@ -1,6 +1,6 @@
 """Load generator for any OpenAI-compatible server (insystem, llama.cpp, vLLM, SGLang).
 
-Two workloads:
+Workloads:
 
 * `fixed`: InferenceX's fixed-sequence method. For each concurrency C, 10*C requests of random
   token ids are sent with at most C in flight and no pacing; lengths are uniform in
@@ -11,6 +11,10 @@ Two workloads:
   step sent after the one before it finishes plus its gap (capped by --max-gap), prompts as
   token ids made per hash block, so equal blocks are equal tokens; --session-header sends
   X-Session-ID.
+* `open`: open loop: every request of --schedule FILE is sent at its own time, whether or not the
+  ones before it are done. A line is `{"t", "isl", "osl", "phase"}` (random token ids) or a record of
+  Whetstone's `lab traffic import` (its messages, sent as chat, at `turn_arrivals_s`). Failed
+  requests are counted, and `phases` has each phase's latencies.
 * `agentic`: a scaled-down AgentX-like load. C sessions run at once; each session is a chain of
   turns whose prompt is the whole history so far (a unique per-session prefix, then each turn's
   new user/tool tokens and the previous outputs), so the server's prefix cache decides most of
@@ -44,19 +48,23 @@ def pct(xs, p):
     return xs[f] + (xs[c] - xs[f]) * (k - f)
 
 
-async def one_request(session, url, model, prompt, max_tokens, headers=None, schema=None):
-    body = {"model": model, "prompt": prompt, "max_tokens": max_tokens, "temperature": 0.0, "stream": True,
+async def one_request(session, url, model, prompt, max_tokens, headers=None, schema=None, ignore_eos=True):
+    """One streamed request: `prompt` is token ids (completions) or chat messages."""
+    chat = bool(prompt) and isinstance(prompt[0], dict)
+    body = {"model": model, "messages" if chat else "prompt": prompt, "max_tokens": max_tokens, "temperature": 0.0, "stream": True,
             "ignore_eos": True, "stream_options": {"include_usage": True}, "cache_prompt": True, "return_token_ids": True}
-    if schema:
+    if schema or not ignore_eos:
         del body["ignore_eos"]
+    if schema:
         body["response_format"] = {"type": "json_schema", "json_schema": {"name": "bench", "schema": schema}}
     t0 = time.perf_counter()
     times = []
     out_ids = []
     cached = None
     n_usage = None
+    n_prompt = None
     n_chunks = 0
-    async with session.post(url + "/v1/completions", json=body, headers=headers) as resp:
+    async with session.post(url + ("/v1/chat/completions" if chat else "/v1/completions"), json=body, headers=headers) as resp:
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}: {await resp.text()}")
         buf = b""
@@ -74,11 +82,12 @@ async def one_request(session, url, model, prompt, max_tokens, headers=None, sch
                     u = j.get("usage")
                     if u:
                         n_usage = u.get("completion_tokens", n_usage)
+                        n_prompt = u.get("prompt_tokens", n_prompt)
                         d = u.get("prompt_tokens_details") or {}
                         cached = d.get("cached_tokens", cached)
                     for c in j.get("choices", []):
                         ids = c.get("token_ids")
-                        txt = c.get("text", "")
+                        txt = c.get("text") or any((c.get("delta") or {}).get(k) for k in ("content", "reasoning_content", "reasoning", "tool_calls"))
                         if ids:
                             out_ids.extend(ids)
                             times.extend([time.perf_counter()] * len(ids))
@@ -90,7 +99,7 @@ async def one_request(session, url, model, prompt, max_tokens, headers=None, sch
     n_out = n_usage or (len(out_ids) if out_ids else len(times))
     ttft = times[0] - t0 if times else t1 - t0
     itl = [b - a for a, b in zip(times, times[1:])]
-    return {"ttft": ttft, "e2e": t1 - t0, "itl": itl, "n_out": n_out, "out_ids": out_ids, "n_in": len(prompt), "cached": cached}
+    return {"ttft": ttft, "e2e": t1 - t0, "itl": itl, "n_out": n_out, "out_ids": out_ids, "n_in": (n_prompt or 0) if chat else len(prompt), "cached": cached}
 
 
 def summarize(label, workload, conc, results, wall, extra):
@@ -154,6 +163,49 @@ async def run_agentic(a, conc, rng):
     return summarize(a.label, "agentic", conc, results, wall, {"prefix": a.prefix, "turns": a.turns, "turn_tokens": a.turn_tokens, "osl": a.osl})
 
 
+def schedule(a, rng):
+    """--schedule's requests as (time s, prompt, max_tokens, ignore_eos, phase), in time order, up to --max-s."""
+    out = []
+    for line in open(a.schedule):
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        if "turn_arrivals_s" in r:      # a logged conversation: turn j is the history up to its end
+            ends = r.get("turn_ends") or [i + 1 for i, m in enumerate(r["messages"]) if m["role"] == "user"]
+            lens = r.get("expected_turn_output_tokens") or []
+            for j, (e, t) in enumerate(zip(ends, r["turn_arrivals_s"])):
+                fixed = lens[j] if j < len(lens) else 0     # 0: the answer ends itself, within max_tokens
+                out.append((t, r["messages"][:e], fixed or r.get("max_tokens") or 2048, bool(fixed), "log"))
+        else:
+            out.append((r["t"], [rng.randrange(a.vocab) for _ in range(r["isl"])], r["osl"], True, r.get("phase", "")))
+    return sorted((x for x in out if not a.max_s or x[0] < a.max_s), key=lambda x: x[0])
+
+
+async def run_open(a, conc, rng):
+    reqs, results, errors = schedule(a, rng), [], []
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None), connector=unlimited()) as s:
+        async def go(t, prompt, out, ignore_eos, phase):
+            await asyncio.sleep(max(0.0, t0 + t - time.perf_counter()))
+            try:
+                r = await one_request(s, a.base_url, a.model, prompt, out, ignore_eos=ignore_eos)
+            except Exception as e:
+                return errors.append(str(e)[:200])
+            r.pop("out_ids")
+            results.append({**r, "phase": phase})
+        t0 = time.perf_counter()
+        await asyncio.gather(*[go(*q) for q in reqs])
+        wall = time.perf_counter() - t0
+    phases = {}
+    for p in dict.fromkeys(q[4] for q in reqs):
+        rows = [r for r in results if r["phase"] == p]
+        itl = [x for r in rows for x in r["itl"]]
+        phases[p] = {"sent": sum(q[4] == p for q in reqs), "requests": len(rows), "output_tokens": sum(r["n_out"] for r in rows),
+                     "ttft_p50": pct([r["ttft"] for r in rows], 50), "ttft_p90": pct([r["ttft"] for r in rows], 90),
+                     "interactivity_p90": 1 / pct(itl, 90) if itl and pct(itl, 90) else None}
+    return summarize(a.label, "open", conc, results, wall, {"schedule": a.schedule, "sent": len(reqs), "errors": len(errors),
+                                                            "first_error": errors[0] if errors else None, "phases": phases})
+
+
 def block_tokens(sid, bid, size, vocab, cache):
     """Deterministic token ids for one hash block of one session."""
     t = cache.get(bid)
@@ -193,7 +245,7 @@ def main():
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
     ap.add_argument("--model", default="model")
     ap.add_argument("--label", default="server")
-    ap.add_argument("--workload", choices=["fixed", "agentic", "trace"], default="fixed")
+    ap.add_argument("--workload", choices=["fixed", "agentic", "trace", "open"], default="fixed")
     ap.add_argument("--concurrency", type=int, nargs="+", default=[1, 4, 16])
     ap.add_argument("--isl", type=int, default=256)
     ap.add_argument("--osl", type=int, default=128)
@@ -204,6 +256,8 @@ def main():
     ap.add_argument("--turn-tokens", type=int, default=128)
     ap.add_argument("--think-ms", type=int, default=0)
     ap.add_argument("--vocab", type=int, default=150000)
+    ap.add_argument("--schedule", help="open: JSON lines, one request or one logged conversation each")
+    ap.add_argument("--max-s", type=float, default=0.0, help="open: only the schedule's first seconds; 0 means all")
     ap.add_argument("--schema", help="fixed: a JSON schema file every answer is held to")
     ap.add_argument("--trace", help="trace: WekaTrace JSON lines")
     ap.add_argument("--sessions", type=int, default=0, help="trace: sessions replayed; 0 means all")
@@ -214,7 +268,7 @@ def main():
     a = ap.parse_args()
     for conc in a.concurrency:
         rng = random.Random(a.seed * 1000 + conc)
-        run = {"fixed": run_fixed, "agentic": run_agentic, "trace": run_trace}[a.workload]
+        run = {"fixed": run_fixed, "agentic": run_agentic, "trace": run_trace, "open": run_open}[a.workload]
         r = asyncio.run(run(a, conc, rng))
         print(json.dumps(r), flush=True)
         if a.out:

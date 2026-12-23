@@ -6,7 +6,7 @@
 Repeats of a point are averaged. The matched table gives each engine's highest output tok/s among the points whose
 p90 interactivity (tok/s per user) is at least the level, with the load that reached it; failed and invalid points
 are listed, not dropped. Profile rows print the slowest ops per batch (decode steps) and per context length (steps that
-prefill); cold rows print the launch time; grammar rows add what share of the free throughput the schema keeps.
+prefill); cold rows print the launch time; open-loop rows (elastic, traffic) add each phase's latencies; grammar rows add what share of the free throughput the schema keeps.
 """
 
 import argparse
@@ -33,7 +33,9 @@ def points(rows):
     for (suite, name, engine, load), rs in reps.items():
         mean = {k: statistics.mean(r[k] for r in rs if r.get(k) is not None) for k in rs[0]
                 if any(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool) for r in rs)}
-        out[suite, name][engine][load] = {**rs[0], **mean, "reps": len(rs)}
+        phases = {ph: {k: statistics.mean(xs) if (xs := [r["phases"][ph][k] for r in rs if r["phases"][ph][k] is not None]) else None
+                       for k in v} for ph, v in (rs[0].get("phases") or {}).items()}
+        out[suite, name][engine][load] = {**rs[0], **mean, "reps": len(rs), **({"phases": phases} if phases else {})}
     return out
 
 
@@ -65,11 +67,18 @@ def main():
             for engine, loads in sorted(engines.items()):
                 print(f"| {engine} | {loads[0]['reps']} | {fmt(loads[0].get('first_correct_answer_s'), 1)} |")
             continue
-        print(f"\n## {'grammar: ' * (suite == 'grammar')}{name}\n\n| engine | load | reps | " + " | ".join(c[1] for c in COLS) + " |")
+        print(f"\n## {suite + ': ' if suite in ('grammar', 'traffic') else ''}{name}\n\n| engine | load | reps | " + " | ".join(c[1] for c in COLS) + " |")
         print("|---|---|---|" + "---|" * len(COLS))
         for engine, loads in sorted(engines.items()):
             for load, p in sorted(loads.items()):
                 print(f"| {engine} | {load} | {p['reps']} | " + " | ".join(fmt(p.get(k), nd) for k, _, nd in COLS) + " |")
+        if any("phases" in p for loads in engines.values() for p in loads.values()):
+            print("\n| engine | load | phase | sent | answered | TTFT p50 s | TTFT p90 s | tok/s/user p90 |\n|---|---|---|---|---|---|---|---|")
+            for engine, loads in sorted(engines.items()):
+                for load, p in sorted(loads.items()):
+                    for ph, v in (p.get("phases") or {}).items():
+                        print(f"| {engine} | {load} | {ph} | {fmt(v['sent'], 0)} | {fmt(v['requests'], 0)} | {fmt(v['ttft_p50'], 3)} | "
+                              f"{fmt(v['ttft_p90'], 3)} | {fmt(v['interactivity_p90'], 1)} |")
         if len(engines) > 1:
             names = sorted(engines)
             print(f"\nBest out tok/s (load) at matched p90 interactivity:\n\n| tok/s/user ≥ | " + " | ".join(names) + " |")

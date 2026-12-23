@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """The one way to run a benchmark: an engine, suites and a tier; loads and server settings come from bench/grid.json.
 
-    bench/run.py ENGINE [--suite agentx shapes grammar profile cold] [--tier quick|full] [--out DIR] [--dry-run]
+    bench/run.py ENGINE [--suite agentx shapes grammar elastic traffic profile cold] [--tier quick|full] [--out DIR] [--dry-run]
 
 ENGINE is insystem, vllm or sglang, or any label with --serve CMD (a command that serves the model on port 8000).
 Suites: agentx (the default; AgentX through AIPerf, a fresh server per point), shapes (bench/serve_bench.py's
-regimes, a fresh server per repeat), grammar (one shape with and without a JSON schema on every answer), profile (`insystem bench --profile` per batch size and per context length) and
+regimes, a fresh server per repeat), grammar (one shape with and without a JSON schema on every answer), elastic (open loop: Poisson arrivals whose
+rate and shape change phase by phase, a fresh server per rate scale), traffic (open loop: --traffic FILE, the
+requests.jsonl of Whetstone's `lab traffic import`, at its recorded times), profile (`insystem bench --profile` per batch size and per context length) and
 cold (launch with the engine's caches deleted to the first correct answer). Each point appends one row to
 OUT/results.jsonl; a served point's row has the requests in flight and, under `metrics`, the change of every metric
 on the server's /metrics over it. insystem also writes its step log beside the server log. A rerun skips the
@@ -17,8 +19,10 @@ import argparse
 import http.client
 import json
 import os
+import random
 import re
 import resource
+import shlex
 import shutil
 import signal
 import statistics
@@ -172,7 +176,7 @@ class Run:
     def serve_bench(self, spec, conc, prompts_per_conc, log):
         """One serve_bench.py run of a grid shape at one concurrency: its result row, or None when it failed."""
         args = {**spec, "concurrency": conc, "prompts_per_conc": spec.get("prompts_per_conc", prompts_per_conc)}
-        flags = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in args.items())
+        flags = " ".join(f"--{k.replace('_', '-')} {shlex.quote(str(v))}" for k, v in args.items())
         out = self.sh(f"{self.client_pin}{sys.executable} {ROOT}/bench/serve_bench.py --base-url {URL} "
                       f"--model {self.a.model} --label {self.a.engine} --seed {self.grid['seed']} {flags}", log)
         return json.loads(out.splitlines()[-1]) if out else None
@@ -209,6 +213,49 @@ class Run:
                         row = self.serve_bench(specs[name], c, tier["prompts_per_conc"], log)
                     if not self.a.dry_run:
                         self.add("grammar", name, c, rep, {**flight.row(), **(row or {"error": "serve_bench failed"})})
+
+    def open_loop(self, suite, name, load, rep, spec):
+        """One open-loop serve_bench.py run under its own server."""
+        log = self.dir / f"{suite}-x{load}-rep{rep}.log"
+        with self.server(log.with_suffix(".server.log")):
+            self.serve_bench(self.grid["warmup"], self.grid["warmup"]["concurrency"], None, log)
+            with Watch() as flight:
+                row = self.serve_bench({"workload": "open", **spec}, 1, 1, log)
+            if row and not row["requests"]:
+                row["error"] = f"no request answered: {row['first_error']}"
+            elif row and row["errors"]:
+                row["invalid"] = f"{row['errors']} of {row['sent']} requests failed: {row['first_error']}"
+            if not self.a.dry_run:
+                self.add(suite, name, load, rep, {**flight.row(), **(row or {"error": "serve_bench failed"})})
+
+    def elastic(self):
+        """The grid's phases, one after another, at each rate scale: the load is the scale."""
+        g = self.grid["elastic"]
+        for rep in range(self.grid["tiers"][self.a.tier]["repeats"]):
+            for scale in g["scale"][self.a.tier]:
+                if self.done("elastic", "elastic", scale, rep):
+                    continue
+                rng, start, lines = random.Random(self.grid["seed"]), 0.0, []
+                for p in g["phases"]:
+                    t = start + rng.expovariate(p["rate"] * scale)
+                    while t < start + p["duration_s"]:
+                        lines.append({"t": round(t, 4), "isl": p["isl"], "osl": p["osl"], "phase": p["name"]})
+                        t += rng.expovariate(p["rate"] * scale)
+                    start += p["duration_s"]
+                path = self.dir / f"elastic-x{scale}.jsonl"
+                if not self.a.dry_run:
+                    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+                self.open_loop("elastic", "elastic", scale, rep, {"schedule": path})
+
+    def traffic(self):
+        """--traffic FILE replayed at its own times, its first `max_s` seconds."""
+        if not self.a.traffic:
+            raise SystemExit("the traffic suite needs --traffic FILE: the requests.jsonl of Whetstone's `lab traffic import`")
+        path = Path(self.a.traffic).expanduser().resolve()
+        for rep in range(self.grid["tiers"][self.a.tier]["repeats"]):
+            name = f"{path.parent.name}/{path.name}"
+            if not self.done("traffic", name, 1, rep):
+                self.open_loop("traffic", name, 1, rep, {"schedule": path, "max_s": self.grid["traffic"]["max_s"]})
 
     def profile(self):
         if self.a.engine != "insystem":
@@ -323,11 +370,12 @@ def agentx_row(d):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("engine")
-    ap.add_argument("--suite", nargs="+", choices=["agentx", "shapes", "grammar", "profile", "cold"], default=["agentx"])
+    ap.add_argument("--suite", nargs="+", choices=["agentx", "shapes", "grammar", "elastic", "traffic", "profile", "cold"], default=["agentx"])
     ap.add_argument("--tier", choices=["quick", "full"], default="quick")
     ap.add_argument("--model", default="openai/gpt-oss-20b")
     ap.add_argument("--out", default="~/results/bench")
     ap.add_argument("--grid", default=str(ROOT / "bench" / "grid.json"))
+    ap.add_argument("--traffic", help="the traffic suite's file: the requests.jsonl of Whetstone's `lab traffic import`")
     ap.add_argument("--serve", help="a command serving the model on port 8000, in place of the engine's own launch")
     ap.add_argument("--extra", default="", help="arguments added to the engine's launch (and to insystem bench)")
     ap.add_argument("--no-pin", action="store_true", help="leave the server and the client on every core")
