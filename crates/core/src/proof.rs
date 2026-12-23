@@ -196,6 +196,9 @@ pub struct Proved {
     pub preemptions: u64,
     pub store_loads: u64,
     pub script_errors: u64,
+    /// A digest of the tokens and end of every request no case aborts: the same under every
+    /// setup an engine answers rightly under.
+    pub answers: u64,
 }
 
 /// Runs the case of `seed` under `setup`, with each step passed through `tamper` on its way to
@@ -243,9 +246,14 @@ fn case(setup: &Setup, seed: u64, tamper: impl FnMut(&mut StepDelta)) -> anyhow:
             anyhow::bail!("requests {left:?} did not finish within {limit} steps");
         }
     }
+    let mut answers = seed;
     for p in &c.requests {
         let (want, end) = c.alone(p)?;
         let (have, ended) = got.remove(&p.id).unwrap_or_default();
+        if p.aborts.is_none() {
+            answers = have.iter().fold(answers ^ p.id, |a, &t| Rng(a ^ t as u64).next());
+            answers = Rng(answers ^ ended.map_or(0, |e| 1 + e as u64)).next();
+        }
         if ended == Some(FinishReason::Abort) {
             anyhow::ensure!(p.aborts.is_some(), "request {} was aborted by the engine", p.id);
             anyhow::ensure!(want.starts_with(&have), "request {}: tokens {have:?} before its abort, alone {want:?}", p.id);
@@ -264,6 +272,7 @@ fn case(setup: &Setup, seed: u64, tamper: impl FnMut(&mut StepDelta)) -> anyhow:
         preemptions: engine.sched.num_preemptions,
         store_loads: engine.sched.store_loads + engine.sched.disk_loads,
         script_errors: engine.sched.policy().errors,
+        answers,
     })
 }
 
@@ -278,6 +287,7 @@ pub fn prove(setup: &Setup, seeds: Range<u64>) -> Result<Proved, String> {
         all.preemptions += p.preemptions;
         all.store_loads += p.store_loads;
         all.script_errors += p.script_errors;
+        all.answers = all.answers.wrapping_add(p.answers);
     }
     Ok(all)
 }
@@ -296,6 +306,14 @@ mod tests {
         let p = prove(&Setup::default(), 0..300).unwrap();
         // The cases reach what they are drawn for.
         assert!(p.preemptions > 0 && p.store_loads > 0, "{p:?}");
+    }
+
+    #[test]
+    fn the_answers_are_the_same_under_every_setup() {
+        let values = Values { drafts: 4, admit_every: 3, prompt_tokens: Some(8), step_tokens: Some(12), reserve_tokens: Some(0) };
+        let own = prove(&Setup::default(), 0..100).unwrap();
+        assert_eq!(prove(&Setup { values, ..Default::default() }, 0..100).unwrap().answers, own.answers);
+        assert_ne!(prove(&Setup::default(), 0..99).unwrap().answers, own.answers);
     }
 
     #[test]
