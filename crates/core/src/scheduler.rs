@@ -30,7 +30,7 @@ use insystem_kvkey::BlockHash;
 
 use crate::kv::Fate;
 use crate::kvcache::{KvCache, Tables, NULL_BLOCK};
-use crate::setup::{PartFacts, Policy, RequestFacts, StepFacts, Values, MAX_PARTS, MAX_WAITED_STEPS};
+use crate::setup::{PartFacts, Plan, PlanRow, Policy, RequestFacts, RowFacts, StepFacts, Values, MAX_LEFT_OUT, MAX_PARTS, MAX_PLAN_PREEMPTIONS, MAX_PLAN_WAITING, MAX_WAITED_STEPS};
 use crate::kvstats::{Ghost, KvStats};
 use crate::request::{Constraint, FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 use crate::step::{Load, NewSeq, Sampling, SeqStep, StepDelta, StepResult};
@@ -66,6 +66,8 @@ struct Seq {
     inflight_drafts: usize,
     /// The last step scheduled to sample it.
     sampled_in: Option<u64>,
+    /// The pass that last admitted it or gave it work.
+    ran: u64,
     blocks: Tables,
     hash_start: BlockHash,
     hashes: Vec<BlockHash>,
@@ -156,6 +158,28 @@ struct Scheduled {
     samples: bool,
 }
 
+/// What one scheduling pass has gathered.
+#[derive(Default)]
+struct Pass {
+    steps: Vec<SeqStep>,
+    new_seqs: Vec<NewSeq>,
+    record: Vec<Scheduled>,
+    loading: Vec<(RequestId, u32)>,
+    preempted: bool,
+    no_room: bool,
+    greedy_decodes: usize,
+    /// Tokens the step may still hold, and prompt tokens among them.
+    budget: usize,
+    prefill: usize,
+    decoding: usize,
+    continuing: bool,
+    /// Blocks promised to the running and the admitted.
+    promised: usize,
+    /// Requests admitted with prompt tokens in this step, and those tokens.
+    admitted: usize,
+    admitted_tokens: usize,
+}
+
 struct Submitted {
     step: u64,
     seqs: Vec<Scheduled>,
@@ -211,6 +235,8 @@ pub struct Scheduler {
     since_admit: usize,
     front_waited: (RequestId, usize),
     next_step: u64,
+    /// Scheduling passes made.
+    passes: u64,
     pub num_preemptions: u64,
     pub aborted: Vec<RequestOutput>,
     pub spec_proposed: u64,
@@ -268,6 +294,7 @@ impl Scheduler {
             since_admit: 0,
             front_waited: (0, 0),
             next_step: 0,
+            passes: 0,
             num_preemptions: 0,
             aborted: Vec::new(),
             spec_proposed: 0,
@@ -317,6 +344,7 @@ impl Scheduler {
             num_scheduled: 0,
             inflight_samples: 0,
             sampled_in: None,
+            ran: 0,
             inflight_drafts: 0,
             blocks: self.kv.empty_tables(),
             hash_start,
@@ -799,218 +827,317 @@ impl Scheduler {
         positions.div_ceil(self.kv.block_size)
     }
 
-    /// Picks the next step's work. A delta without `seqs` means nothing can run now.
-    pub fn schedule(&mut self) -> StepDelta {
-        let mut steps: Vec<SeqStep> = Vec::new();
-        let mut new_seqs: Vec<NewSeq> = Vec::new();
-        let mut record: Vec<Scheduled> = Vec::new();
-        let mut preempted = false;
-        let mut greedy_decodes = 0;
-
-        let facts = self.facts();
-        self.last_facts = facts;
-        let choice = self.policy.choose(&facts);
-        self.reserve = choice.reserve_tokens.unwrap_or(self.cfg.decode_reserve_tokens).min(self.cfg.max_model_len);
-        let mut budget = choice.step_tokens;
-        // Decoding sequences first, then the ones still prefilling, which share `prefill`.
-        let mut prefill = choice.prompt_tokens;
-        let (mut decoding, mut continuing) = (0usize, false);
-        let mut i = 0;
-        let mut prefilling = false;
-        loop {
-            if i >= self.running.len() || budget == 0 {
-                if prefilling || preempted || budget == 0 {
-                    break;
-                }
-                (prefilling, i) = (true, 0);
-                continue;
-            }
-            let s = &self.running[i];
-            // With several decode steps in flight, scheduled positions run ahead of known tokens.
-            let known_left = s.tokens.len().saturating_sub(s.num_scheduled);
-            if (known_left > 1) != prefilling || (prefilling && prefill == 0) {
-                i += 1;
-                continue;
-            }
-            // A decode step feeds one token: the last known one, or the one the step before
-            // this one will sample, which is the only step whose samples the executor holds.
-            let (n, max_drafts) = if known_left > 1 {
-                (known_left.min(budget).min(prefill), 0)
-            } else if (known_left == 1 || (s.num_scheduled < s.tokens.len() + s.inflight_samples && s.constraint.is_none() && s.sampled_in.is_some_and(|at| at + 1 == self.next_step)))
-                && s.min_generated() < s.params.max_tokens as usize
-                && s.max_len() < self.cfg.max_model_len
-            {
-                let room = (s.params.max_tokens as usize - s.min_generated() - 1).min(self.cfg.max_model_len - s.max_len() - 1);
-                // A grammar's next mask needs the sampled token, so constrained sequences take no drafts.
-                let greedy = s.params.temperature <= 0.0 && s.constraint.is_none();
-                greedy_decodes += greedy as usize;
-                let k = if greedy { choice.drafts.min(room).min(budget - 1) } else { 0 };
-                (1, k)
-            } else {
-                // Waiting for an in-flight step, or it finishes when its results return.
-                i += 1;
-                continue;
-            };
-            // Window groups give back what no query from here on sees, once it is cached.
-            let num_scheduled = s.num_scheduled;
-            self.register_full_blocks(i, num_scheduled);
-            let trimmed = self.kv.trim(&mut self.running[i].blocks, num_scheduled);
-            self.release_after_inflight(trimmed, Vec::new());
-            let s = &self.running[i];
-            let need = self.blocks_for(s.max_positions() + n + max_drafts).saturating_sub(s.blocks[0].len());
-            if !self.kv.can_allocate(need) {
-                // Free room by preempting a sequence. Its blocks may stay in use until in-flight
-                // steps return; then nothing more is scheduled this step.
-                preempted = true;
-                let Some(victim) = self.victim(i, &record) else { break };
-                self.preempt(victim);
-                if victim == i || !self.kv.can_allocate(need) {
-                    break;
-                }
-                i -= (victim < i) as usize;
-            }
-            let new_blocks = self.kv.allocate(need).expect("checked");
-            let s = &mut self.running[i];
-            if !s.known_to_executor {
-                new_seqs.push(Self::new_seq(s));
-                s.known_to_executor = true;
-            }
-            for (t, new) in s.blocks.iter_mut().zip(&new_blocks) {
-                t.extend_from_slice(new);
-            }
-            let samples = s.num_scheduled + n >= s.tokens.len();
-            s.num_scheduled += n;
-            s.inflight_samples += samples as usize;
-            if samples {
-                s.sampled_in = Some(self.next_step);
-            }
-            s.inflight_drafts += max_drafts;
-            let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
-            steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: max_drafts as u32, new_blocks, mask });
-            record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts, samples });
-            budget -= (n + self.draft_charge(max_drafts)).min(budget);
-            if prefilling {
-                prefill -= n;
-                continuing = true;
-            } else {
-                decoding += 1;
-            }
-            i += 1;
+    /// The tokens and drafts running sequence `i` is given in this step, of at most `most` and
+    /// `drafts`, and whether it decodes greedily; none when it cannot run.
+    fn row(&self, i: usize, p: &Pass, most: usize, drafts: usize) -> Option<(usize, usize, bool)> {
+        let s = &self.running[i];
+        if p.budget == 0 {
+            return None;
         }
+        // With several decode steps in flight, scheduled positions run ahead of known tokens.
+        let known_left = s.tokens.len().saturating_sub(s.num_scheduled);
+        if known_left > 1 {
+            let n = known_left.min(p.budget).min(p.prefill).min(most);
+            return (n > 0).then_some((n, 0, false));
+        }
+        // A decode step feeds one token: the last known one, or the one the step before this
+        // one will sample, which is the only step whose samples the executor holds.
+        let ahead = s.num_scheduled < s.tokens.len() + s.inflight_samples && s.constraint.is_none() && s.sampled_in.is_some_and(|at| at + 1 == self.next_step);
+        if !(known_left == 1 || ahead) || s.min_generated() >= s.params.max_tokens as usize || s.max_len() >= self.cfg.max_model_len {
+            // Waiting for an in-flight step, or it finishes when its results return.
+            return None;
+        }
+        let room = (s.params.max_tokens as usize - s.min_generated() - 1).min(self.cfg.max_model_len - s.max_len() - 1);
+        // A grammar's next mask needs the sampled token, so constrained sequences take no drafts.
+        let greedy = s.params.temperature <= 0.0 && s.constraint.is_none();
+        Some((1, if greedy { drafts.min(room).min(p.budget - 1) } else { 0 }, greedy))
+    }
 
-        // Admission keeps the room running sequences were promised, and admits a request only if
-        // its whole uncached prompt and its own reserve fit beside that.
-        let mut promised: usize = self.running.iter().chain(&self.loading).map(|s| self.promised(s)).sum();
-        let mut loading = Vec::new();
-        let mut no_room = false;
-        self.since_admit += 1;
-        let mut admit = choice.admit;
-        let admitted_from = new_seqs.len();
-        let budget_before = budget;
-        while admit > 0 && !preempted && budget > 0 && prefill > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty() {
-            let free: usize = self.kv.num_free().iter().sum();
-            if self.blocked.is_some_and(|(id, f)| id == self.waiting[0].id && free <= f) {
-                no_room = true;
-                break;
+    /// Gives running sequence `i` `n` tokens and `max_drafts` drafts in this step, preempting
+    /// another when the cache has no room. Its index after, or none when no room could be made.
+    fn run(&mut self, mut i: usize, n: usize, max_drafts: usize, p: &mut Pass) -> Option<usize> {
+        let s = &self.running[i];
+        let prefilling = s.tokens.len().saturating_sub(s.num_scheduled) > 1;
+        // Window groups give back what no query from here on sees, once it is cached.
+        let num_scheduled = s.num_scheduled;
+        self.register_full_blocks(i, num_scheduled);
+        let trimmed = self.kv.trim(&mut self.running[i].blocks, num_scheduled);
+        self.release_after_inflight(trimmed, Vec::new());
+        let s = &self.running[i];
+        let need = self.blocks_for(s.max_positions() + n + max_drafts).saturating_sub(s.blocks[0].len());
+        if !self.kv.can_allocate(need) {
+            // Free room by preempting a sequence. Its blocks may stay in use until in-flight
+            // steps return; then nothing more is scheduled this step.
+            p.preempted = true;
+            let victim = self.victim(i, &p.record)?;
+            self.preempt(victim);
+            if victim == i || !self.kv.can_allocate(need) {
+                return None;
             }
-            let s = self.waiting.front_mut().unwrap();
-            // A prefix hit never covers the last token: at least one is computed to sample from.
-            let full = (s.tokens.len() - 1) / self.kv.block_size;
-            if s.prefix_hashes.len() != full {
-                s.prefix_hashes = insystem_kvkey::block_hashes(s.hash_start, &s.tokens[..s.tokens.len() - 1], self.kv.block_size);
-            }
-            let (arrival, uncached_before) = (s.arrival, s.reported_cached);
-            let mut hashes = s.prefix_hashes.clone();
-            let store = self.store.lock().expect("store index lock");
-            let use_store = s.use_store && store.is_enabled();
-            let hit = self.kv.acquire_prefix(&hashes, |g, k| use_store && store.contains(&hashes[k], g));
-            drop(store);
-            hashes.truncate(hit.num_blocks());
-            let cached = hit.num_blocks() * self.kv.block_size;
-            let footprint = (s.tokens.len() + self.reserve).div_ceil(self.kv.block_size) - hit.num_blocks();
-            // Alone in the engine a request is admitted as long as its next chunk fits.
-            let alone = self.running.is_empty() && self.loading.is_empty();
-            if !alone && !self.kv.can_allocate(promised + footprint) {
-                self.kv.release(&hit.tables);
-                self.blocked = Some((s.id, free));
-                no_room = true;
-                break;
-            }
-            promised += footprint;
-            if !hit.loads.is_empty() {
-                // The store extends the prefix: load it this step, compute from the next.
-                let mut s = self.waiting.pop_front().unwrap();
-                // Counted once the load succeeds; a failed one is admitted, and counted, again.
-                s.lookup = Some(self.tally_lookup(&s.prefix_hashes, hashes.len(), &hit.loads));
-                self.admitted.push(s.id);
-                let mut store = self.store.lock().expect("store index lock");
-                s.loads_by_tier = (0, 0);
-                for c in &hit.loads {
-                    match store.medium(&c.hash) {
-                        Some(Medium::Disk) => s.loads_by_tier.1 += 1,
-                        _ => s.loads_by_tier.0 += 1,
-                    }
-                    store.touch(c.hash);
-                    self.loads.push(Load { seq: s.id, copy: *c });
-                }
-                if !s.reported_cached {
-                    s.num_cached_tokens = cached;
-                }
-                s.blocks = hit.tables;
-                s.hashes = hashes;
-                s.num_scheduled = cached;
-                loading.push((s.id, s.epoch));
-                self.cache_hits.add(if uncached_before { 0 } else { cached }, s.num_prompt);
-                self.loading.push(s);
-                drop(store);
-                self.passed_by(arrival);
-                admit -= 1;
-                self.since_admit = 0;
-                continue;
-            }
-            let hit = hit.tables;
-            let n = (s.tokens.len() - cached).min(budget).min(prefill);
-            let need = (cached + n).div_ceil(self.kv.block_size) - hit[0].len();
-            if !self.kv.can_allocate(need) {
-                self.kv.release(&hit);
-                self.blocked = Some((s.id, free));
-                no_room = true;
-                break;
-            }
+            i -= (victim < i) as usize;
+        }
+        let new_blocks = self.kv.allocate(need).expect("checked");
+        let s = &mut self.running[i];
+        if !s.known_to_executor {
+            p.new_seqs.push(Self::new_seq(s));
+            s.known_to_executor = true;
+        }
+        for (t, new) in s.blocks.iter_mut().zip(&new_blocks) {
+            t.extend_from_slice(new);
+        }
+        let samples = s.num_scheduled + n >= s.tokens.len();
+        s.num_scheduled += n;
+        s.inflight_samples += samples as usize;
+        if samples {
+            s.sampled_in = Some(self.next_step);
+        }
+        s.inflight_drafts += max_drafts;
+        let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
+        p.steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: max_drafts as u32, new_blocks, mask });
+        p.record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts, samples });
+        p.budget -= (n + self.draft_charge(max_drafts)).min(p.budget);
+        if prefilling {
+            p.prefill -= n.min(p.prefill);
+            p.continuing = true;
+        } else {
+            p.decoding += 1;
+        }
+        self.running[i].ran = self.passes;
+        Some(i)
+    }
+
+    /// Whether this pass may admit another request.
+    fn may_admit(&self, p: &Pass) -> bool {
+        !p.preempted && p.budget > 0 && p.prefill > 0 && self.running.len() + self.loading.len() < self.cfg.max_num_seqs && !self.waiting.is_empty()
+    }
+
+    /// Admits the first waiting request with at most `most` prompt tokens in this step, if its
+    /// whole uncached prompt and its own reserve fit beside what running ones were promised.
+    fn admit_front(&mut self, p: &mut Pass, most: usize) -> bool {
+        let free: usize = self.kv.num_free().iter().sum();
+        if self.blocked.is_some_and(|(id, f)| id == self.waiting[0].id && free <= f) {
+            p.no_room = true;
+            return false;
+        }
+        let s = self.waiting.front_mut().unwrap();
+        // A prefix hit never covers the last token: at least one is computed to sample from.
+        let full = (s.tokens.len() - 1) / self.kv.block_size;
+        if s.prefix_hashes.len() != full {
+            s.prefix_hashes = insystem_kvkey::block_hashes(s.hash_start, &s.tokens[..s.tokens.len() - 1], self.kv.block_size);
+        }
+        let (arrival, uncached_before) = (s.arrival, s.reported_cached);
+        let mut hashes = s.prefix_hashes.clone();
+        let store = self.store.lock().expect("store index lock");
+        let use_store = s.use_store && store.is_enabled();
+        let hit = self.kv.acquire_prefix(&hashes, |g, k| use_store && store.contains(&hashes[k], g));
+        drop(store);
+        hashes.truncate(hit.num_blocks());
+        let cached = hit.num_blocks() * self.kv.block_size;
+        let footprint = (s.tokens.len() + self.reserve).div_ceil(self.kv.block_size) - hit.num_blocks();
+        // Alone in the engine a request is admitted as long as its next chunk fits.
+        let alone = self.running.is_empty() && self.loading.is_empty();
+        if !alone && !self.kv.can_allocate(p.promised + footprint) {
+            self.kv.release(&hit.tables);
+            self.blocked = Some((s.id, free));
+            p.no_room = true;
+            return false;
+        }
+        p.promised += footprint;
+        if !hit.loads.is_empty() {
+            // The store extends the prefix: load it this step, compute from the next.
             let mut s = self.waiting.pop_front().unwrap();
-            let t = self.tally_lookup(&s.prefix_hashes, hashes.len(), &[]);
-            self.count_lookup(t);
+            // Counted once the load succeeds; a failed one is admitted, and counted, again.
+            s.lookup = Some(self.tally_lookup(&s.prefix_hashes, hashes.len(), &hit.loads));
             self.admitted.push(s.id);
+            let mut store = self.store.lock().expect("store index lock");
+            s.loads_by_tier = (0, 0);
+            for c in &hit.loads {
+                match store.medium(&c.hash) {
+                    Some(Medium::Disk) => s.loads_by_tier.1 += 1,
+                    _ => s.loads_by_tier.0 += 1,
+                }
+                store.touch(c.hash);
+                self.loads.push(Load { seq: s.id, copy: *c });
+            }
             if !s.reported_cached {
                 s.num_cached_tokens = cached;
             }
-            s.blocks = hit;
-            // Blocks allocated now come out of the promise just made.
-            promised -= need.min(promised);
-            for (t, new) in s.blocks.iter_mut().zip(self.kv.allocate(need).expect("checked")) {
-                t.extend(new);
-            }
+            s.blocks = hit.tables;
             s.hashes = hashes;
             s.num_scheduled = cached;
-            new_seqs.push(Self::new_seq(&s));
-            s.num_scheduled = cached + n;
-            let samples = s.num_scheduled == s.tokens.len();
-            s.inflight_samples = samples as usize;
-            s.sampled_in = samples.then_some(self.next_step);
-            s.known_to_executor = true;
-            let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
-            steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: 0, new_blocks: self.kv.empty_tables(), mask });
-            record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts: 0, samples });
+            p.loading.push((s.id, s.epoch));
             self.cache_hits.add(if uncached_before { 0 } else { cached }, s.num_prompt);
-            self.running.push(s);
+            self.loading.push(s);
+            drop(store);
             self.passed_by(arrival);
-            budget -= n;
-            prefill -= n;
-            admit -= 1;
             self.since_admit = 0;
+            return true;
         }
+        let hit = hit.tables;
+        let n = (s.tokens.len() - cached).min(p.budget).min(p.prefill).min(most);
+        let need = (cached + n).div_ceil(self.kv.block_size) - hit[0].len();
+        if !self.kv.can_allocate(need) {
+            self.kv.release(&hit);
+            self.blocked = Some((s.id, free));
+            p.no_room = true;
+            return false;
+        }
+        let mut s = self.waiting.pop_front().unwrap();
+        let t = self.tally_lookup(&s.prefix_hashes, hashes.len(), &[]);
+        self.count_lookup(t);
+        self.admitted.push(s.id);
+        if !s.reported_cached {
+            s.num_cached_tokens = cached;
+        }
+        s.blocks = hit;
+        // Blocks allocated now come out of the promise just made.
+        p.promised -= need.min(p.promised);
+        for (t, new) in s.blocks.iter_mut().zip(self.kv.allocate(need).expect("checked")) {
+            t.extend(new);
+        }
+        s.hashes = hashes;
+        s.num_scheduled = cached;
+        p.new_seqs.push(Self::new_seq(&s));
+        s.num_scheduled = cached + n;
+        let samples = s.num_scheduled == s.tokens.len();
+        s.inflight_samples = samples as usize;
+        s.sampled_in = samples.then_some(self.next_step);
+        s.known_to_executor = true;
+        let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
+        p.steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: 0, new_blocks: self.kv.empty_tables(), mask });
+        p.record.push(Scheduled { id: s.id, epoch: s.epoch, max_drafts: 0, samples });
+        self.cache_hits.add(if uncached_before { 0 } else { cached }, s.num_prompt);
+        self.running.push(s);
+        self.passed_by(arrival);
+        p.budget -= n;
+        p.prefill -= n.min(p.prefill);
+        p.admitted += 1;
+        p.admitted_tokens += n;
+        self.since_admit = 0;
+        true
+    }
+
+    /// The engine's own pass: decoding sequences first, then the ones still prefilling, then
+    /// admission, each within what the policy chooses for the step.
+    fn pass(&mut self, facts: &StepFacts, p: &mut Pass) {
+        let choice = self.policy.choose(facts);
+        self.reserve = choice.reserve_tokens.unwrap_or(self.cfg.decode_reserve_tokens).min(self.cfg.max_model_len);
+        (p.budget, p.prefill) = (choice.step_tokens, choice.prompt_tokens);
+        'run: for prefilling in [false, true] {
+            if prefilling && p.preempted {
+                break;
+            }
+            let mut i = 0;
+            while i < self.running.len() && p.budget > 0 {
+                let s = &self.running[i];
+                let row = if (s.tokens.len().saturating_sub(s.num_scheduled) > 1) == prefilling { self.row(i, p, usize::MAX, choice.drafts) } else { None };
+                let Some((n, max_drafts, greedy)) = row else {
+                    i += 1;
+                    continue;
+                };
+                p.greedy_decodes += greedy as usize;
+                match self.run(i, n, max_drafts, p) {
+                    Some(at) => i = at + 1,
+                    None => break 'run,
+                }
+            }
+        }
+        p.promised = self.running.iter().chain(&self.loading).map(|s| self.promised(s)).sum();
+        let mut admit = choice.admit;
+        while admit > 0 && self.may_admit(p) && self.admit_front(p, usize::MAX) {
+            admit -= 1;
+        }
+    }
+
+    /// What a plan is told of every running request and of the first waiting ones.
+    fn rows(&self) -> [Vec<(RequestFacts, RowFacts)>; 2] {
+        let open = Pass { budget: usize::MAX, prefill: usize::MAX, ..Default::default() };
+        let running = (0..self.running.len()).map(|i| {
+            let s = &self.running[i];
+            let row = RowFacts { id: s.id as usize, tokens_left: s.tokens.len().saturating_sub(s.num_scheduled), ready: self.row(i, &open, usize::MAX, 0).is_some() as usize, front: 0 };
+            (self.request_facts(s), row)
+        });
+        let waiting = self.waiting.iter().take(MAX_PLAN_WAITING).map(|s| (self.request_facts(s), RowFacts { id: s.id as usize, tokens_left: s.tokens.len() - s.num_scheduled.min(s.tokens.len()), ready: 0, front: (s.rank == FRONT) as usize }));
+        [running.collect(), waiting.collect()]
+    }
+
+    /// A pass that follows a script's plan as far as the engine's own bounds allow: a request
+    /// is sent back to wait at most `MAX_PLAN_PREEMPTIONS` times, one left out of
+    /// `MAX_LEFT_OUT` passes runs first, an overdue waiting request is admitted first, and no
+    /// request is admitted ahead of one at the front.
+    fn pass_planned(&mut self, facts: &StepFacts, plan: Plan, p: &mut Pass) {
+        self.reserve = plan.reserve_tokens.unwrap_or(self.cfg.decode_reserve_tokens).min(self.cfg.max_model_len);
+        (p.budget, p.prefill) = (facts.max_step_tokens, facts.max_step_tokens);
+        for id in plan.preempt {
+            if let Some(i) = self.running.iter().position(|s| s.id == id && s.preemptions < MAX_PLAN_PREEMPTIONS) {
+                self.preempt(i);
+            }
+        }
+        let left_out: Vec<PlanRow> = self.running.iter().filter(|s| self.passes - s.ran > MAX_LEFT_OUT).map(|s| PlanRow { id: s.id, tokens: usize::MAX, drafts: 0 }).collect();
+        for want in left_out.into_iter().chain(plan.run) {
+            let Some(i) = self.running.iter().position(|s| s.id == want.id) else { continue };
+            if p.record.iter().any(|sc| sc.id == want.id) {
+                continue;
+            }
+            let Some((n, max_drafts, greedy)) = self.row(i, p, want.tokens.max(1), want.drafts) else { continue };
+            p.greedy_decodes += greedy as usize;
+            if self.run(i, n, max_drafts, p).is_none() {
+                break;
+            }
+        }
+        p.promised = self.running.iter().chain(&self.loading).map(|s| self.promised(s)).sum();
+        let overdue = facts.waited_steps >= MAX_WAITED_STEPS || facts.steps_since_admission >= MAX_WAITED_STEPS;
+        if overdue && self.may_admit(p) {
+            self.admit_front(p, usize::MAX);
+        }
+        for want in plan.admit {
+            if !self.may_admit(p) {
+                break;
+            }
+            let Some(at) = self.waiting.iter().position(|s| s.id == want.id) else { continue };
+            if at > 0 && self.waiting[0].rank == FRONT {
+                continue;
+            }
+            let s = self.waiting.remove(at).expect("found");
+            self.waiting.push_front(s);
+            if !self.admit_front(p, want.tokens.max(1)) {
+                // Not admitted: back to its place among the waiting.
+                let s = self.waiting.pop_front().expect("still waiting");
+                self.waiting.insert(at, s);
+                break;
+            }
+        }
+        // An engine with nothing running admits a request whatever the plan says.
+        if self.running.is_empty() && self.loading.is_empty() && self.may_admit(p) {
+            self.admit_front(p, usize::MAX);
+        }
+    }
+
+    /// Picks the next step's work. A delta without `seqs` means nothing can run now.
+    pub fn schedule(&mut self) -> StepDelta {
+        let facts = self.facts();
+        self.last_facts = facts;
+        self.since_admit += 1;
+        self.passes += 1;
+        let mut p = Pass::default();
+        let plan = if self.policy.plans() {
+            let [running, waiting] = self.rows();
+            self.policy.plan(&facts, running, waiting)
+        } else {
+            None
+        };
+        let planned = plan.is_some();
+        if let Some(plan) = plan {
+            self.pass_planned(&facts, plan, &mut p);
+        }
+        // A plan that leaves the engine with nothing to do gives the step to the engine's own pass.
+        if !planned || (p.steps.is_empty() && self.loads.is_empty() && self.inflight.is_empty()) {
+            p = Pass::default();
+            self.pass(&facts, &mut p);
+        }
+        let Pass { steps, new_seqs, record, loading, preempted, no_room, greedy_decodes, budget, prefill, decoding, continuing, admitted, admitted_tokens, .. } = p;
         if decoding > 0 {
-            self.profile.record_schedule(decoding, new_seqs.len() - admitted_from, budget_before - budget, continuing);
+            self.profile.record_schedule(decoding, admitted, admitted_tokens, continuing);
         }
 
         // Counted for passes that submit compute, so passes that find nothing to run do not.
@@ -1793,6 +1920,45 @@ mod tests {
         }
     }
 
+    /// A script's plan decides who is admitted, who runs with how many tokens and who goes back
+    /// to wait; what it may not decide, the engine does.
+    #[test]
+    fn a_plan_decides_the_whole_step_within_the_engines_bounds() {
+        let mut s = sched(64, 16, 0);
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        // Admits the shortest prompt alone, three tokens of it a step; sends request 2 back once it has output.
+        scripted(
+            &mut s,
+            "fn plan(f, running, waiting) { let run = []; let pre = []; for r in running { if r.id == 2 && r.output_tokens == 2 && r.preemptions == 0 { pre.push(r.id); } else { run.push(#{id: r.id, tokens: 3}); } } let best = -1; let len = 1000; for w in waiting { if w.prompt_tokens < len { len = w.prompt_tokens; best = w.id; } } #{run: run, preempt: pre, admit: [#{id: best, tokens: 3}, #{id: 99}]} }",
+        );
+        for (id, n) in [(1, 12), (2, 5), (3, 7)] {
+            s.add(req(id, n, 4)).unwrap();
+        }
+        let d = s.schedule();
+        assert_eq!((d.new_seqs.len(), d.new_seqs[0].id, d.seqs[0].num_tokens), (1, 2, 3));
+        x.submit(&d);
+        let mut outs = s.update(&x.wait()).unwrap();
+        outs.extend(run(&mut s, &mut x, 3));
+        assert_eq!(s.num_preemptions, 1);
+        for id in [1, 2, 3] {
+            assert_eq!(tokens_of(&outs, id).len(), 4);
+        }
+        assert_eq!(s.policy().errors, 0);
+
+        // A plan that gives no one work does not stop the engine, and one that leaves a
+        // running request out runs it in the end.
+        for script in ["fn plan(f, running, waiting) { #{} }", "fn plan(f, running, waiting) { let run = []; for r in running { if r.id != 1 { run.push(#{id: r.id}); } } let admit = []; for w in waiting { admit.push(#{id: w.id}); } #{run: run, admit: admit} }"] {
+            let mut s = sched(64, 16, 0);
+            let mut x = FakeExec::new(&s, &[KvKind::Full]);
+            scripted(&mut s, script);
+            for (id, n) in [(1, 12), (2, 5), (3, 7)] {
+                s.add(req(id, n, 40)).unwrap();
+            }
+            let outs = run(&mut s, &mut x, 3);
+            assert_eq!(tokens_of(&outs, 1).len(), 40);
+        }
+    }
+
     /// A request others keep being admitted ahead of goes to the front in the end.
     #[test]
     fn a_request_passed_over_often_enough_runs_next() {
@@ -1954,7 +2120,7 @@ mod tests {
     }
 
     /// Prints what a step costs the scheduler with 512 sequences decoding, under no script,
-    /// under scripts, and what a script that planned every row itself would cost.
+    /// under scripts, and under a script that plans every row itself.
     #[test]
     #[ignore]
     fn overhead_at_512() {
@@ -1988,6 +2154,9 @@ mod tests {
                     steps += 1;
                 }
             }
+            if let Some(e) = &s.policy().last_error {
+                println!("{e}");
+            }
             (plan / steps, update / steps, s.policy().errors)
         };
         let step = "fn step(f) { let a = if f.waiting > 8 { f.waiting / 2 } else { f.waiting }; #{admit: a, drafts: if f.draft_accept_permille > 300 { 4 } else { 0 }, step_tokens: f.max_step_tokens, reserve_tokens: f.reserve_tokens} }";
@@ -1997,27 +2166,8 @@ mod tests {
             println!("{name}: schedule {plan:?}, update {update:?} per step, {errors} script errors");
         }
 
-        // A script handed every row and answering for each.
-        let mut engine = rhai::Engine::new_raw();
-        engine.set_max_operations(0);
-        engine.set_max_expr_depths(0, 0);
-        engine.register_global_module(rhai::packages::Package::as_shared_module(&rhai::packages::StandardPackage::new()));
-        // Each row: tokens within the budget, drafts, the blocks it needs against those free.
-        let ast = engine
-            .compile("fn plan(rows) { let out = []; let budget = 2048; let free = 100000; for r in rows { if budget == 0 { break; } let n = 1; let k = 0; if r.left > 1 { n = if r.left < budget { r.left } else { budget }; } else if r.greedy > 0 && budget > 4 { k = 4; } let need = (r.kv_tokens + n + k + 15) / 16 - r.kv_tokens / 16; if need > free { continue; } free -= need; budget -= n; out.push(#{id: r.id, tokens: n, drafts: k, blocks: need}); } out }")
-            .unwrap();
-        let rows = |n: i64| -> rhai::Array { (0..n).map(|i| rhai::Dynamic::from_map([("id", i), ("left", i % 3), ("greedy", i % 2), ("kv_tokens", 400 + i), ("age_steps", i), ("output_tokens", i * 2)].into_iter().map(|(k, v)| (k.into(), rhai::Dynamic::from_int(v))).collect())).collect() };
-        for n in [64, 512, 4096] {
-            let t = Instant::now();
-            let mut built = Duration::ZERO;
-            for _ in 0..50 {
-                let b = Instant::now();
-                let arg = rows(n);
-                built += b.elapsed();
-                let out: rhai::Array = engine.call_fn(&mut rhai::Scope::new(), &ast, "plan", (arg,)).unwrap();
-                assert!(!out.is_empty());
-            }
-            println!("whole pass over {n} rows in a script: {:?} per step, {:?} of it building the rows", t.elapsed() / 50, built / 50);
-        }
+        let whole = "fn plan(f, running, waiting) { let run = []; for r in running { if r.ready > 0 { run.push(#{id: r.id}); } } let admit = []; for w in waiting { admit.push(#{id: w.id}); } #{run: run, admit: admit} }";
+        let (plan, update, errors) = run(Some(whole));
+        println!("plan: schedule {plan:?}, update {update:?} per step, {errors} script errors");
     }
 }

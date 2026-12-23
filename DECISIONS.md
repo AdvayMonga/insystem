@@ -891,3 +891,24 @@ GPU and does not depend on how the scheduler is written.
 - **Not covered.** The oracle's model is a function of the last token, so it says nothing of
   kernels or numerics (D12, D40 do). Imports from peers, the drain's save of the whole cache,
   and layouts are not drawn. A proof is trial, not a proof for all inputs.
+
+**D73. A script may plan the whole step; the engine follows it within its own bounds.** The
+four decision points (D71) leave the shape of the pass to the engine: every ready decode row,
+then prompts, then admission in rank order. `fn plan(f, running, waiting)` is told every
+running request and the first 1024 waiting ones and answers who is sent back to wait, who
+runs with how many tokens and drafts and in what order, and who is admitted.
+- **One pass, two drivers.** The pass is split into `row` (what a sequence may be given),
+  `run` (give it, preempting for room) and `admit_front`. The engine's own pass and a plan
+  both call these, so a plan cannot produce a step the engine's pass could not: block
+  allocation, the prefix cache, the footprint check at admission and the rule that a sequence
+  runs ahead only on the step before's sample stay in the engine.
+- **Bounds.** An entry the engine cannot follow is skipped. `preempt` sends one request back
+  at most 8 times; a running request left out of 64 passes runs first; an overdue waiting
+  request is admitted first; nothing is admitted ahead of a request at the front; a step a
+  plan gives no work, with none in flight, and a step whose call fails are planned by the
+  engine's own pass.
+- **Cost.** With 512 sequences decoding, the engine's pass takes 0.13 ms a step, the four
+  decision points add 0.05 ms, and a plan that lists every row takes 3.7 ms (development
+  build), most of it the interpreter. The pass runs while earlier steps compute.
+- **Checked by the proof (D72):** plans that serve, and plans that give no work, send everyone
+  back every step, name requests that are not there, never admit, or never advance a prompt.
