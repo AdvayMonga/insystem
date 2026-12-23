@@ -1210,6 +1210,8 @@ mod tests {
     use super::*;
 
     use crate::kvcache::{GroupSpec, KvKind};
+    use crate::plan::Sampled;
+    use crate::rows::Rows;
     use crate::step::CacheSpec;
     use crate::store::StoreIndex;
 
@@ -1950,6 +1952,65 @@ mod tests {
             let outs = run(&mut s, &mut x, 1);
             assert!((1..=3).all(|id| tokens_of(&outs, id).len() == 20));
             assert_eq!(s.num_preemptions > 0, preempts, "reserve {reserve}: {} preemptions", s.num_preemptions);
+        }
+    }
+
+    /// With three steps in flight and a cache that forces preemption, a sequence left out of a
+    /// step is not given a token to decode until its sample returns: a step's inputs come only
+    /// from the step before it.
+    #[test]
+    fn a_step_reads_samples_only_of_the_step_before() {
+        let mut seed = 1u64;
+        let mut draw = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..100 {
+            let mut s = Scheduler::new(
+                SchedulerConfig { max_num_seqs: 2 + draw(4) as usize, max_num_batched_tokens: [8, 16][draw(2) as usize], max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
+                KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 8 + draw(16) as usize }], true),
+                StoreIndex::handle(0, 0),
+            );
+            let mut rows = Rows::new(4, 1);
+            let n = 2 + draw(5);
+            let reqs: Vec<(u64, u32, u32, u64)> = (1..=n).map(|id| (id, 1 + draw(20) as u32, 1 + draw(30) as u32, draw(12))).collect();
+            let mut inflight = std::collections::VecDeque::new();
+            for t in 0..200 {
+                for &(id, prompt, max_tokens, _) in reqs.iter().filter(|r| r.3 == t) {
+                    s.add(Request { id, prompt: (1..=prompt).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens, ignore_eos: true, temperature: 1.0, ..Default::default() } }).unwrap();
+                }
+                while s.num_inflight() < 3 {
+                    let d = s.schedule();
+                    if d.seqs.is_empty() {
+                        break;
+                    }
+                    let plan = rows.apply(&d).unwrap();
+                    assert!(plan.fills.iter().all(|f| f.step + 1 == d.step), "step {} reads {:?}", d.step, plan.fills);
+                    inflight.push_back(plan);
+                }
+                if let Some(plan) = inflight.pop_front() {
+                    let sampled: Vec<Sampled> = plan.seqs.iter().flat_map(|q| (0..q.n_sample).map(|i| Sampled { token: 5 + i % 3, logprob: 0.0, top: vec![] })).collect();
+                    s.update(&rows.finish(&plan, &sampled).unwrap()).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Two requests that cannot fit a small cache together, with no prefix cache to keep what
+    /// a preempted one computed: one of them is left to finish.
+    #[test]
+    fn two_requests_that_cannot_fit_together_both_finish() {
+        for depth in [1, 2, 3] {
+            let mut s = Scheduler::new(
+                SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 16, max_model_len: 24, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
+                KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 10 }], false),
+                StoreIndex::handle(0, 0),
+            );
+            let mut x = FakeExec::new(&s, &[KvKind::Full]);
+            s.add(req(1, 22, 14)).unwrap();
+            s.add(req(2, 15, 5)).unwrap();
+            let outs = run(&mut s, &mut x, depth);
+            assert_eq!((tokens_of(&outs, 1).len(), tokens_of(&outs, 2).len()), (2, 5), "depth {depth}");
         }
     }
 }
