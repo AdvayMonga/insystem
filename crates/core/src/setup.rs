@@ -170,6 +170,20 @@ facts! {
     }
 }
 
+facts! {
+    /// What a plan is told of one request beside its request facts.
+    RowFacts, ROW_FACTS {
+        /// Its number, which names it in the answer.
+        id,
+        /// Tokens it has that are not computed yet: more than one while its prompt is under way.
+        tokens_left,
+        /// 1 when a running request can be given work in this step, 0 while it waits for a step in flight or has no more to do.
+        ready,
+        /// 1 for a waiting request that no other is admitted ahead of.
+        front,
+    }
+}
+
 /// A policy's answer for one step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepChoice {
@@ -182,6 +196,26 @@ pub struct StepChoice {
     /// Most tokens the step holds: decode rows, their drafts and prompt tokens together.
     pub step_tokens: usize,
     /// Output tokens an admitted request is promised cache room for; none for the engine's own.
+    pub reserve_tokens: Option<usize>,
+}
+
+/// One request in a plan: the most tokens and drafts it is given in the step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanRow {
+    pub id: u64,
+    pub tokens: usize,
+    pub drafts: usize,
+}
+
+/// A script's whole answer for one step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    /// Running requests sent back to wait before anything else.
+    pub preempt: Vec<u64>,
+    /// Running requests given work, in the order they take the step's tokens and cache room.
+    pub run: Vec<PlanRow>,
+    /// Waiting requests admitted, in order.
+    pub admit: Vec<PlanRow>,
     pub reserve_tokens: Option<usize>,
 }
 
@@ -320,6 +354,14 @@ pub struct Setup {
 
 /// Work one call of a script may do, in the script engine's operations.
 const MAX_OPERATIONS: u64 = 20_000;
+/// More operations a `plan` call may take for each request it is told of.
+pub const ROW_OPERATIONS: u64 = 400;
+/// Most waiting requests a plan is told of: the first in the order they wait.
+pub const MAX_PLAN_WAITING: usize = 1024;
+/// Times a plan may send one request back to wait.
+pub const MAX_PLAN_PREEMPTIONS: usize = 8;
+/// Passes a plan may leave a running request out of before the engine runs it first.
+pub const MAX_LEFT_OUT: u64 = 64;
 /// Calls in a row a script may fail before the policy answers from its values alone.
 const MAX_FAILURES: u32 = 8;
 /// Steps a request waits, with room to run it, before it is admitted whatever the policy says.
@@ -333,13 +375,13 @@ pub const MAX_PARTS: usize = 8;
 /// Prompts under way are given at least this share of a step's tokens: one in this many.
 pub const MIN_PROMPT_SHARE: usize = 16;
 /// The functions a script may define, with the number of arguments each takes.
-const FUNCTIONS: [(&str, usize); 4] = [("step", 1), ("rank", 2), ("victim", 2), ("keep", 3)];
+const FUNCTIONS: [(&str, usize); 5] = [("step", 1), ("rank", 2), ("victim", 2), ("keep", 3), ("plan", 3)];
 
 struct Script {
     engine: Engine,
     ast: AST,
     /// Which of `FUNCTIONS` the script defines.
-    has: [bool; 4],
+    has: [bool; 5],
 }
 
 /// A setup ready to answer: its script compiled.
@@ -374,16 +416,18 @@ impl Policy {
             Some(src) => {
                 let mut engine = Engine::new_raw();
                 engine.register_global_module(rhai::packages::Package::as_shared_module(&rhai::packages::CorePackage::new()));
+                engine.register_global_module(rhai::packages::Package::as_shared_module(&rhai::packages::BasicArrayPackage::new()));
+                engine.register_global_module(rhai::packages::Package::as_shared_module(&rhai::packages::BasicMapPackage::new()));
                 engine.set_max_operations(MAX_OPERATIONS);
                 engine.set_max_call_levels(16);
                 engine.set_max_expr_depths(64, 32);
                 engine.set_max_string_size(1024);
-                engine.set_max_array_size(1024);
-                engine.set_max_map_size(64);
+                engine.set_max_array_size(MAX_LAYOUT_SEQS + MAX_PLAN_WAITING);
+                engine.set_max_map_size((MAX_LAYOUT_SEQS + MAX_PLAN_WAITING) * 64);
                 let ast = engine.compile(src).map_err(|e| format!("script: {e}"))?;
                 let has = FUNCTIONS.map(|(name, args)| ast.iter_functions().any(|f| f.name == name && f.params.len() == args));
                 if !has.contains(&true) {
-                    return Err("script: none of step(f), rank(f, r), victim(f, r), keep(f, r, p)".into());
+                    return Err("script: none of step(f), rank(f, r), victim(f, r), keep(f, r, p), plan(f, running, waiting)".into());
                 }
                 if let Some((name, args)) = FUNCTIONS.iter().find(|(name, args)| ast.iter_functions().any(|f| f.name == *name && f.params.len() != *args)) {
                     return Err(format!("script: {name} takes {args} arguments"));
@@ -397,6 +441,7 @@ impl Policy {
         p.rank(&f, &r);
         p.victim(&f, &r);
         p.keep(&f, &r, &PartFacts { tokens: 1, ..Default::default() });
+        p.plan(&f, vec![(r, RowFacts { id: 1, ready: 1, ..Default::default() })], vec![(r, RowFacts { id: 2, tokens_left: 1, ..Default::default() })]);
         p.failures = 0;
         match p.last_error.take() {
             Some(e) => Err(format!("script: {e}")),
@@ -506,6 +551,69 @@ impl Policy {
         k
     }
 
+    /// Whether the script plans each step whole.
+    pub fn plans(&self) -> bool {
+        self.defines(4)
+    }
+
+    /// The script's plan for a step from every running request and the waiting ones. None when
+    /// it has no `plan` or the call fails.
+    pub fn plan(&mut self, f: &StepFacts, running: Vec<(RequestFacts, RowFacts)>, waiting: Vec<(RequestFacts, RowFacts)>) -> Option<Plan> {
+        if !self.plans() {
+            return None;
+        }
+        let rows = |rows: Vec<(RequestFacts, RowFacts)>| -> rhai::Array {
+            rows.iter()
+                .map(|(r, row)| {
+                    let mut m = r.map();
+                    m.extend(row.map());
+                    Dynamic::from_map(m)
+                })
+                .collect()
+        };
+        let most = MAX_OPERATIONS + ROW_OPERATIONS * (running.len() + waiting.len()) as u64;
+        self.script.as_mut()?.engine.set_max_operations(most);
+        let said = self.call::<Map>(4, (f.map(), rows(running), rows(waiting)));
+        self.script.as_mut()?.engine.set_max_operations(MAX_OPERATIONS);
+        let said = said?;
+        let mut plan = Plan { reserve_tokens: self.number(&said, "reserve_tokens"), ..Default::default() };
+        for (key, into) in [("run", &mut plan.run), ("admit", &mut plan.admit)] {
+            let Some(list) = said.get(key) else { continue };
+            let Some(list) = list.read_lock::<rhai::Array>() else {
+                self.fail(format!("{key} is not an array"));
+                return None;
+            };
+            for row in list.iter() {
+                let Some(row) = row.read_lock::<Map>() else {
+                    self.fail(format!("{key} holds what is not a map"));
+                    return None;
+                };
+                let Some(id) = self.number(&row, "id") else {
+                    self.fail(format!("a map in {key} has no id"));
+                    return None;
+                };
+                let tokens = if row.contains_key("tokens") { self.number(&row, "tokens")? } else { usize::MAX };
+                into.push(PlanRow { id: id as u64, tokens, drafts: self.number(&row, "drafts").unwrap_or(0).min(self.max_drafts) });
+            }
+        }
+        if let Some(list) = said.get("preempt") {
+            let Some(list) = list.read_lock::<rhai::Array>() else {
+                self.fail("preempt is not an array".into());
+                return None;
+            };
+            for id in list.iter() {
+                match id.as_int() {
+                    Ok(id) => plan.preempt.push(id.max(0) as u64),
+                    Err(kind) => {
+                        self.fail(format!("preempt holds {kind}, not a whole number"));
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(plan)
+    }
+
     /// Whether the script says what is kept.
     pub fn keeps(&self) -> bool {
         self.defines(3)
@@ -584,7 +692,7 @@ mod tests {
 
     #[test]
     fn every_fact_is_described() {
-        assert!(STEP_FACTS.iter().chain(REQUEST_FACTS).chain(PART_FACTS).all(|(name, text)| !name.is_empty() && text.trim().len() > 8));
+        assert!(STEP_FACTS.iter().chain(REQUEST_FACTS).chain(PART_FACTS).chain(ROW_FACTS).all(|(name, text)| !name.is_empty() && text.trim().len() > 8));
         assert_eq!(StepFacts::default().map().len(), STEP_FACTS.len());
     }
 

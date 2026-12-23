@@ -330,6 +330,32 @@ mod tests {
     }
 
     #[test]
+    fn it_answers_rightly_under_plans_that_serve_and_plans_that_do_not() {
+        let all = "let admit = []; for w in waiting { admit.push(#{id: w.id}); }";
+        let plans = [
+            // Decodes with drafts, then prompts, and admits everyone.
+            format!("fn plan(f, running, waiting) {{ let run = []; for r in running {{ if r.ready > 0 && r.tokens_left <= 1 {{ run.push(#{{id: r.id, drafts: 2}}); }} }} for r in running {{ if r.ready > 0 && r.tokens_left > 1 {{ run.push(#{{id: r.id}}); }} }} {all} #{{run: run, admit: admit}} }}"),
+            // Small chunks in reverse order, the shortest prompt admitted alone.
+            "fn plan(f, running, waiting) { let run = []; for r in running { run.push(#{id: r.id, tokens: 3, drafts: 8}); } run.reverse(); let best = -1; let len = 1000000; for w in waiting { if w.prompt_tokens < len { len = w.prompt_tokens; best = w.id; } } #{run: run, admit: [#{id: best, tokens: 5}], reserve_tokens: 4} }".into(),
+            // Gives no one work.
+            "fn plan(f, running, waiting) { #{} }".into(),
+            // Sends everyone back to wait every step and admits the last to arrive.
+            format!("fn plan(f, running, waiting) {{ let pre = []; let run = []; for r in running {{ pre.push(r.id); run.push(#{{id: r.id}}); }} {all} admit.reverse(); #{{preempt: pre, run: run, admit: admit}} }}"),
+            // Names requests that are not there, one twice, and never admits.
+            "fn plan(f, running, waiting) { let run = [#{id: 999999, tokens: 5}]; if running.len() > 0 { let r = running[running.len() - 1]; run.push(#{id: r.id, tokens: 1000000, drafts: 1000000}); run.push(#{id: r.id}); } #{run: run, admit: [#{id: 424242}], preempt: [77, 77]} }".into(),
+            // Never advances a prompt under way.
+            "fn plan(f, running, waiting) { let run = []; for r in running { if r.tokens_left <= 1 { run.push(#{id: r.id}); } } #{run: run} }".into(),
+        ];
+        for plan in &plans {
+            let p = prove(&scripted(plan), 0..100).unwrap();
+            assert_eq!(p.script_errors, 0, "{plan}");
+        }
+        // One that fails under load gives those steps to the engine's own pass.
+        let p = prove(&scripted(&format!("fn plan(f, running, waiting) {{ if running.len() > 2 {{ throw \"no\"; }} let run = []; for r in running {{ run.push(#{{id: r.id}}); }} {all} #{{run: run, admit: admit}} }}")), 0..100).unwrap();
+        assert!(p.script_errors > 0);
+    }
+
+    #[test]
     fn cases_the_engine_once_failed_hold() {
         // Three steps in flight with a sequence left out of one; two requests that cannot fit together.
         for seed in [718, 13182] {

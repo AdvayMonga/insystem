@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anthropic::types::beta::messages::{BetaFallbacksParam, BetaMessageParam, BetaStopReason, BetaThinkingConfigAdaptive, MessageCreateParams};
 use clap::Args;
-use insystem_core::{Layout, Policy, Setup, PART_FACTS, REQUEST_FACTS, STEP_FACTS};
+use insystem_core::{Layout, Policy, Setup, PART_FACTS, REQUEST_FACTS, ROW_FACTS, STEP_FACTS};
 use serde_json::{json, Value};
 
 use crate::gate::{Gate, Started};
@@ -159,7 +159,7 @@ fn interface(layouts: bool) -> String {
     };
     let list = |facts: &[(&str, &str)]| facts.iter().map(|(name, text)| format!("- {name}: {}\n", text.trim())).collect::<String>();
     format!(
-        r#"An inference engine asks its setup what to do at four decision points.
+        r#"An inference engine asks its setup what to do at four decision points, or for the whole of each step.
 
 A setup is JSON: {{"name": string, "values": {{"admit_every": whole number >= 1, "prompt_tokens": whole number or null, "drafts": whole number, "step_tokens": whole number or null, "reserve_tokens": whole number or null}}, "script": string or null, "layout": {{"max_num_seqs": whole number or null, "max_num_batched_tokens": whole number or null, "pipeline_depth": whole number or null, "kv_tokens": whole number or null, "store_tokens": whole number or null}}}}.
 - values.admit_every: while sequences run, waiting requests are admitted on every this-many-th step.
@@ -175,6 +175,7 @@ A setup is JSON: {{"name": string, "values": {{"admit_every": whole number >= 1,
   - `fn rank(f, r)`, called when request `r` arrives, and for every waiting request when a setup is loaded: returns a whole number. Waiting requests are admitted lowest first, in arrival order among equals. Left out: arrival order.
   - `fn victim(f, r)`, called for each running request `r` that has no work in the step being planned, when the KV cache has no room for a running request to grow: returns a whole number. The highest is sent back to wait (the later admitted among equals); it loses its place in the cache except for full blocks, which stay cached while free, and is recomputed when admitted again. Left out: the last admitted.
   - `fn keep(f, r, p)`, called when request `r` finishes, once for each part `p` of what it leaves in the KV cache (at most {parts} parts, the last taking the rest): returns a map with any of `rank` (a whole number), `save` and `discard`. A finished request's full blocks stay in the cache as a cached prefix, free for a later request with the same prefix to take back, until their room is taken for something else. Room is taken from free blocks holding no prefix first, then from free cached blocks lowest `rank` first, the earliest freed among equals and a request's last blocks before its first. A block that other requests still hold is freed, at the rank given then, when the last of them finishes. `save` above 0 copies the part to the block store now, when the engine has one; the store also takes every cached block whose room is taken, unless it was freed with `discard` above 0, and drops its least recently used blocks when full. Left out: rank 0, nothing saved now, nothing discarded. Blocks freed any other way (a request sent back to wait) are at rank 0.
+  - `fn plan(f, running, waiting)`, called once per step in place of `step` and the engine's own choice of who runs: `running` is an array with a map for every running request and `waiting` one for each of the first {plan_waiting} waiting requests in the order they wait; each map holds the fields of `r` and of a row, below. Returns a map with any of `preempt` (an array of ids of running requests sent back to wait before anything else, each as `victim` describes), `run` (an array of maps `id`, `tokens`, `drafts`: running requests given work in this step, taking the step's tokens and cache room in the array's order; `tokens` is the most prompt tokens it computes, all it has left when left out, and a request with one token left decodes one whatever it says; `drafts` is the most draft tokens, none when left out), `admit` (an array of maps `id`, `tokens`: waiting requests admitted, in order, each computing at most `tokens` prompt tokens in this step) and `reserve_tokens`. A request not in `run` gets no work in the step; one not in `admit` keeps waiting. The values and `step` are not asked. When the cache has no room for a request in `run` to grow, a running request is sent back to wait as `victim` says. An entry the engine cannot follow is skipped: an id that is not there or is named twice, a running request that is not ready, a request the step has no tokens left for, an admission the cache has no room for (which ends admission for the step), or one of a request that is not first while a request at the front waits. Left out: the engine's own pass, which gives every ready decode row a token, then prompts under way their tokens, then admits in order.
 
 Fields of `f`, all whole numbers, as of the last step planned:
 {}
@@ -182,13 +183,16 @@ Fields of `r`, all whole numbers:
 {}
 Fields of `p`, all whole numbers:
 {}
-The script language: whole numbers only (no floating point), no state between calls, no files or clock, at most 20,000 operations per call. A script that does not compile, defines none of the four functions or one of them with other arguments, or fails on an idle engine's facts is refused. After {} failed calls in a row the values answer alone.
-The engine overrides any answer in these cases: with nothing running, or once the first waiting request has been first for {waited} steps, at least one request is admitted and its prompt gets tokens; a waiting request that {waited} later arrivals were admitted ahead of goes to the front; a request sent back to wait goes to the front; prompts under way get at least a sixteenth of max_step_tokens; drafts are at most 8; a step holds at most max_step_tokens and at least its decode rows and a sixteenth of max_step_tokens; a request already given work in the step being planned is not sent back to wait in it; the running request that arrived first is never sent back to wait. Draft tokens count against a step's tokens. A setup changes when requests are served and what the cache holds, never what a request is answered.
+Fields of a row in `running` and `waiting`, beside those of `r`, all whole numbers:
+{}
+The script language: whole numbers only (no floating point), no state between calls, no files or clock, at most 20,000 operations per call and {row_ops} more for each request `plan` is told of. Arrays and maps have `push`, `len`, `sort`, `reverse`, `filter`, `map`, `keys` and the like. A script that does not compile, defines none of the five functions or one of them with other arguments, or fails on an idle engine's facts is refused. After {} failed calls in a row the values answer alone.
+The engine overrides any answer in these cases: with nothing running, or once the first waiting request has been first for {waited} steps, at least one request is admitted and its prompt gets tokens; a waiting request that {waited} later arrivals were admitted ahead of goes to the front; a request sent back to wait goes to the front; prompts under way get at least a sixteenth of max_step_tokens; drafts are at most 8; a step holds at most max_step_tokens and at least its decode rows and a sixteenth of max_step_tokens; a request already given work in the step being planned is not sent back to wait in it; the running request that arrived first is never sent back to wait for room. Under `plan`: `preempt` sends one request back at most {plan_preemptions} times; a running request left out of {left_out} passes in a row runs first; an engine with nothing running admits the first waiting request; a step `plan` gives no work, with none in flight, is planned by the engine's own pass, as is a step whose `plan` call fails. Draft tokens count against a step's tokens. A setup changes when requests are served and what the cache holds, never what a request is answered.
 Before it is replayed, a setup is run on engines and traffic drawn from seeds: small caches, a store, steps in flight, aborts and failed loads. It is refused when a request's tokens differ from those it gets served alone, a request does not finish, or a cache block stays held at the end.
 The simulator replays the traffic through the engine's real scheduler and KV cache with the measured step times below. A step's decode tokens are its decode rows and their drafts. Drafts are drawn from draft_shapes, measured on the traffic: entry [l * 9 + r] counts drafts of l tokens (of 8 asked for) whose first r were right; when it is empty the simulator gives rows no drafts."#,
         list(STEP_FACTS),
         list(REQUEST_FACTS),
         list(PART_FACTS),
+        list(ROW_FACTS),
         8,
         layout = layout,
         seqs = insystem_core::setup::MAX_LAYOUT_SEQS,
@@ -196,6 +200,10 @@ The simulator replays the traffic through the engine's real scheduler and KV cac
         depth = insystem_core::setup::MAX_LAYOUT_DEPTH,
         parts = insystem_core::setup::MAX_PARTS,
         waited = insystem_core::setup::MAX_WAITED_STEPS,
+        plan_waiting = insystem_core::setup::MAX_PLAN_WAITING,
+        plan_preemptions = insystem_core::setup::MAX_PLAN_PREEMPTIONS,
+        left_out = insystem_core::setup::MAX_LEFT_OUT,
+        row_ops = insystem_core::setup::ROW_OPERATIONS,
     )
 }
 
@@ -437,10 +445,10 @@ mod tests {
     fn the_interface_names_every_fact_and_function() {
         let text = interface(true);
         assert!(text.contains("store_tokens") && interface(false).contains("leave every layout field null"));
-        for (name, _) in STEP_FACTS.iter().chain(REQUEST_FACTS).chain(PART_FACTS) {
+        for (name, _) in STEP_FACTS.iter().chain(REQUEST_FACTS).chain(PART_FACTS).chain(ROW_FACTS) {
             assert!(text.contains(&format!("- {name}: ")), "{name}");
         }
-        for f in ["fn step(f)", "fn rank(f, r)", "fn victim(f, r)", "fn keep(f, r, p)", "reserve_tokens"] {
+        for f in ["fn step(f)", "fn rank(f, r)", "fn victim(f, r)", "fn keep(f, r, p)", "fn plan(f, running, waiting)", "reserve_tokens"] {
             assert!(text.contains(f), "{f}");
         }
     }
