@@ -740,8 +740,9 @@ measured.
   and the agents' brief together.
   The scheduler keeps every guarantee itself: a waiting request is admitted within 256 steps
   at the front or 256 requests admitted past it, a prompt under way always advances, a
-  request with work in the step being planned is not preempted in it, and a failing script
-  falls back to the values. A setup changes when things run and what stays cached, never an
+  request with work in the step being planned is not preempted in it, the running request
+  that arrived first is never preempted (so two requests that cannot fit together do not
+  send each other back forever), and a failing script falls back to the values. A setup changes when things run and what stays cached, never an
   answer. New decision points are added the same way: facts in, a choice out, a bound in the
   engine.
 - **Layout.** A setup may name sizes an engine takes only when it starts (`Layout`: most
