@@ -285,6 +285,16 @@ impl KvCache {
         tables[self.primary].iter().map(|&b| if b == NULL_BLOCK { None } else { p.cached(b) }).collect()
     }
 
+    /// The primary group's free cached blocks whose room is taken first, at most `n`.
+    pub fn next_reused(&self, n: usize) -> Vec<(Cached, Fate)> {
+        self.pools[self.primary].next_reused(n)
+    }
+
+    /// Gives the free cached blocks of `hash` in every group another fate.
+    pub fn refate(&mut self, hash: &BlockHash, fate: Fate) {
+        self.pools.iter_mut().for_each(|p| p.refate(hash, fate));
+    }
+
     /// Sets the time blocks registered from now on are born at.
     pub fn set_time(&mut self, now_ms: u64) {
         self.pools.iter_mut().for_each(|p| p.now_ms = now_ms);
@@ -314,7 +324,7 @@ impl KvCache {
     /// `parent` (`None` for a sequence's first block).
     pub fn register(&mut self, tables: &Tables, k: usize, hash: BlockHash, parent: Option<BlockHash>) {
         for (g, (p, t)) in self.pools.iter_mut().zip(tables).enumerate() {
-            if t[k] != NULL_BLOCK && p.register(t[k], hash, parent) && g == self.primary && self.publish_events {
+            if t[k] != NULL_BLOCK && p.register(t[k], hash, parent, k) && g == self.primary && self.publish_events {
                 // Extend the last event when it ends with this block's parent.
                 match self.events.last_mut() {
                     Some(KvEvent::BlockStored { block_hashes, medium: Medium::Device, .. }) if parent.is_some() && block_hashes.last() == parent.as_ref() => block_hashes.push(hash),

@@ -30,7 +30,7 @@ use insystem_kvkey::BlockHash;
 
 use crate::kv::Fate;
 use crate::kvcache::{KvCache, Tables, NULL_BLOCK};
-use crate::setup::{PartFacts, Plan, PlanRow, Policy, RequestFacts, RowFacts, StepFacts, Values, MAX_LEFT_OUT, MAX_PARTS, MIN_PROMPT_SHARE, MAX_PLAN_PREEMPTIONS, MAX_PLAN_WAITING, MAX_WAITED_STEPS};
+use crate::setup::{BlockFacts, PartFacts, Plan, PlanRow, Policy, RequestFacts, RowFacts, StepFacts, Values, MAX_CACHE_BLOCKS, MAX_LEFT_OUT, MAX_PARTS, MAX_PLAN_PREEMPTIONS, MAX_PLAN_WAITING, MAX_WAITED_STEPS, MIN_PROMPT_SHARE};
 use crate::kvstats::{Ghost, KvStats};
 use crate::request::{Constraint, FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 use crate::step::{Load, NewSeq, Sampling, SeqStep, StepDelta, StepResult};
@@ -237,6 +237,8 @@ pub struct Scheduler {
     next_step: u64,
     /// Scheduling passes made.
     passes: u64,
+    /// Cached blocks reused when the policy last ranked the free ones.
+    ranked_at: u64,
     pub num_preemptions: u64,
     pub aborted: Vec<RequestOutput>,
     pub spec_proposed: u64,
@@ -295,6 +297,7 @@ impl Scheduler {
             front_waited: (0, 0),
             next_step: 0,
             passes: 0,
+            ranked_at: 0,
             num_preemptions: 0,
             aborted: Vec::new(),
             spec_proposed: 0,
@@ -1118,10 +1121,37 @@ impl Scheduler {
         }
     }
 
+    /// Asks the policy to rank again the free cached blocks whose room is taken first.
+    fn rank_cached(&mut self, facts: &StepFacts) {
+        let next = self.kv.next_reused(MAX_CACHE_BLOCKS);
+        let (now_ms, block, primary) = ((self.now_s * 1e3) as u64, self.kv.block_size, self.kv.primary());
+        let blocks: Vec<(BlockFacts, i64)> = {
+            let store = self.store.lock().expect("store index lock");
+            let facts = |(id, (c, fate)): (usize, &(crate::kv::Cached, Fate))| BlockFacts {
+                id,
+                start_tokens: c.depth as usize * block,
+                tokens: block,
+                hits: c.hits as usize,
+                age_ms: now_ms.saturating_sub(c.born_ms) as usize,
+                in_store: store.contains(&c.hash, primary) as usize,
+                discard: fate.discard as usize,
+            };
+            next.iter().enumerate().map(|at| (facts(at), at.1 .1.rank)).collect()
+        };
+        for (id, rank, discard) in self.policy.cache(facts, &blocks) {
+            self.kv.refate(&next[id].0.hash, Fate { rank, discard });
+        }
+    }
+
     /// Picks the next step's work. A delta without `seqs` means nothing can run now.
     pub fn schedule(&mut self) -> StepDelta {
         let facts = self.facts();
         self.last_facts = facts;
+        // The policy ranks the free cached blocks again after some lost their room.
+        if self.policy.caches() && self.kv.evictions() != self.ranked_at {
+            self.rank_cached(&facts);
+            self.ranked_at = self.kv.evictions();
+        }
         self.since_admit += 1;
         self.passes += 1;
         let mut p = Pass::default();
@@ -1964,6 +1994,24 @@ mod tests {
             let outs = run(&mut s, &mut x, 3);
             assert_eq!(tokens_of(&outs, 1).len(), 40);
         }
+    }
+
+    /// After cached blocks lose their room, a script's `cache` ranks the free ones again.
+    #[test]
+    fn a_script_ranks_the_free_cached_blocks_again() {
+        // 8 blocks of 4 tokens; each request leaves 2 cached blocks.
+        let mut s = sched(8, 64, 0);
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        // The deepest blocks keep their room longest, and none is saved.
+        scripted(&mut s, "fn cache(f, blocks) { let out = [#{id: 4000}]; for b in blocks { out.push(#{id: b.id, rank: b.start_tokens, discard: 1}); } out }");
+        for id in 1..=6 {
+            s.add(Request { id, prompt: (0..9).map(|t| id as u32 * 20 + t).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 1, ignore_eos: true, ..Default::default() } }).unwrap();
+            run(&mut s, &mut x, 1);
+        }
+        assert!(s.kv.evictions() > 0 && s.policy().errors == 0);
+        let next = s.kv.next_reused(8);
+        assert!(next.windows(2).all(|w| w[0].1.rank <= w[1].1.rank));
+        assert!(next.iter().any(|(c, f)| f.rank == 4 && c.depth == 1 && f.discard), "{next:?}");
     }
 
     #[test]

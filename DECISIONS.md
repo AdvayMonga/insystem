@@ -912,3 +912,17 @@ runs with how many tokens and drafts and in what order, and who is admitted.
   build), most of it the interpreter. The pass runs while earlier steps compute.
 - **Checked by the proof (D72):** plans that serve, and plans that give no work, send everyone
   back every step, name requests that are not there, never admit, or never advance a prompt.
+
+**D74. A script may rank the free cached blocks again, not only as a request finishes.** `keep`
+(D71) decides a block's rank once, when its request finishes; what the cache should hold
+changes after that as traffic does. `fn cache(f, blocks)` is called before a step is planned
+when cached blocks have lost their room since its last call, with the 256 free cached blocks
+next to lose theirs (prefix depth, hits, age, whether the store holds it, rank), and answers
+a new rank or `discard` for any of them.
+- **Only free blocks, only rank and discard.** The pool moves the block in its order
+  (`BlockPool::refate`); a block a sequence holds is not touched, and no block is freed or
+  moved by the call, so no answer can change what a sequence reads. The proof (D72) runs
+  scripts that rank at random and by depth.
+- **Called under pressure only,** so a cache with room pays nothing.
+- **Not built:** saving a free block to the store from `cache`, and ranking blocks of groups
+  other than the primary apart from it.
