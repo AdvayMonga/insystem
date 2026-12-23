@@ -880,8 +880,8 @@ GPU and does not depend on how the scheduler is written.
   tokens it gets served alone, and the cache must end with every block free. 200 cases take a
   third of a second.
 - **Where it runs.** The search proves each proposal before replaying it; `POST /admin/setup`
-  and `--setup` prove before loading. A setup the adapt loop takes from the library is not
-  proved again.
+  and `--setup` prove before loading, and the adapt loop proves a saved setup before it
+  switches to it.
 - **What it found in the engine itself.** A row dropped with drafts in flight made the result
   code index past its drafts. With three steps in flight, a sequence left out of one step was
   next scheduled reading a sample the executor no longer holds, which the GPU executor
