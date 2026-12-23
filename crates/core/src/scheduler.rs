@@ -1208,11 +1208,11 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     use crate::kvcache::{GroupSpec, KvKind};
-    use crate::plan::{BatchPlan, Sampled};
+    use crate::plan::Sampled;
     use crate::rows::Rows;
+    use crate::step::CacheSpec;
     use crate::store::StoreIndex;
 
     fn sched(blocks: usize, budget: usize, k: usize) -> Scheduler {
@@ -1227,171 +1227,36 @@ mod tests {
         Request { id, prompt: (1..=n as u32).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens, ignore_eos: true, ..Default::default() } }
     }
 
-    /// An executor whose model's next token is a fixed function of the current one. It keeps
-    /// the token each KV slot holds and, every step, checks that every position a sequence
-    /// reads holds that sequence's token there.
-    struct FakeExec {
-        bs: usize,
-        kinds: Vec<KvKind>,
-        rows: Rows,
-        /// Per group, the tokens in each block's slots.
-        cache: Vec<HashMap<u32, Vec<u32>>>,
-        store: HashMap<(BlockHash, u32), Vec<u32>>,
-        disk: HashMap<(BlockHash, u32), Vec<u32>>,
-        /// Every token of each live sequence that a finished step returned.
-        hist: HashMap<RequestId, Vec<u32>>,
-        /// Tokens run steps sampled that have not been returned yet.
-        ahead: HashMap<RequestId, Vec<u32>>,
-        fail_loads: bool,
-        num_loads: usize,
-        /// Steps run but not finished: plan, samples, failed loads.
-        queue: VecDeque<(BatchPlan, Vec<Sampled>, Vec<RequestId>)>,
-        done: VecDeque<StepResult>,
-        /// The last run step and what it sampled.
-        last: Option<(u64, Vec<u32>)>,
-        num_fills: usize,
-    }
+    /// The oracle over `s`'s cache, with KV groups of `kinds`.
+    struct FakeExec(crate::oracle::Oracle);
 
     impl FakeExec {
         fn new(s: &Scheduler, kinds: &[KvKind]) -> Self {
             assert_eq!(kinds.len(), s.kv.num_groups());
-            let bs = s.kv.block_size;
-            Self {
-                bs,
-                kinds: kinds.to_vec(),
-                rows: Rows::new(bs, kinds.len()),
-                cache: vec![HashMap::new(); kinds.len()],
-                store: HashMap::new(),
-                disk: HashMap::new(),
-                hist: HashMap::new(),
-                ahead: HashMap::new(),
-                fail_loads: false,
-                num_loads: 0,
-                queue: VecDeque::new(),
-                done: VecDeque::new(),
-                last: None,
-                num_fills: 0,
-            }
+            let (host, disk) = s.store.lock().map(|i| (i.capacity(), i.disk_capacity())).unwrap();
+            let groups = kinds.iter().zip(s.kv.num_blocks()).map(|(&kind, num_blocks)| GroupSpec { kind, num_blocks }).collect();
+            Self(crate::oracle::Oracle::new(CacheSpec { block_size: s.kv.block_size, groups, store_blocks: host, disk_blocks: disk, fingerprint: "test".into() }))
         }
 
-        /// Runs `d` now, as a device runs steps in order, and returns its result at `wait`.
         fn submit(&mut self, d: &StepDelta) {
-            if !self.rows.ready(d) {
-                while let Some(x) = self.queue.pop_front() {
-                    let r = self.finish(x);
-                    self.done.push_back(r);
-                }
-            }
-            let bs = self.bs;
-            for h in &d.evicts {
-                self.store.retain(|(k, _), _| k != h);
-                self.disk.retain(|(k, _), _| k != h);
-            }
-            for h in &d.spills {
-                let moved: Vec<_> = self.store.keys().filter(|(k, _)| k == h).copied().collect();
-                assert!(!moved.is_empty() || d.saves.iter().any(|c| c.hash == *h), "spill of an entry not in memory");
-                for k in moved {
-                    let v = self.store.remove(&k).unwrap();
-                    self.disk.insert(k, v);
-                }
-            }
-            for c in &d.saves {
-                let v = self.cache[c.group as usize][&c.block].clone();
-                if d.spills.contains(&c.hash) {
-                    self.disk.insert((c.hash, c.group), v);
-                    continue;
-                }
-                let back: Vec<_> = self.disk.keys().filter(|(k, _)| *k == c.hash).copied().collect();
-                for k in back {
-                    let v = self.disk.remove(&k).unwrap();
-                    self.store.insert(k, v);
-                }
-                self.store.insert((c.hash, c.group), v);
-            }
-            let mut failed = Vec::new();
-            for l in &d.loads {
-                self.num_loads += 1;
-                let k = (l.copy.hash, l.copy.group);
-                match self.store.get(&k).or_else(|| self.disk.get(&k)) {
-                    Some(v) if !self.fail_loads => {
-                        self.cache[l.copy.group as usize].insert(l.copy.block, v.clone());
-                    }
-                    _ => failed.push(l.seq),
-                }
-            }
-            for id in &d.finished {
-                self.hist.remove(id);
-                self.ahead.remove(id);
-            }
-            for n in &d.new_seqs {
-                self.hist.insert(n.id, n.tokens.clone());
-            }
-            let mut plan = self.rows.apply(d).unwrap();
-            self.num_fills += plan.fills.len();
-            for f in &plan.fills {
-                let (step, toks) = self.last.as_ref().expect("fill with no step run");
-                assert_eq!(*step, f.step, "fill from a step other than the last run");
-                plan.token_ids[f.token as usize] = toks[f.row as usize];
-            }
-            assert!(!plan.token_ids.contains(&crate::rows::PLACEHOLDER));
-            for (g, slots) in plan.slot_mapping.iter().enumerate() {
-                for (r, &slot) in slots.iter().enumerate() {
-                    self.cache[g].entry(slot / bs as u32).or_insert_with(|| vec![u32::MAX; bs])[slot as usize % bs] = plan.token_ids[r];
-                }
-            }
-            for q in &plan.seqs {
-                let known: Vec<u32> = self.hist[&q.seq_id].iter().chain(self.ahead.get(&q.seq_id).into_iter().flatten()).copied().collect();
-                let first = (q.ctx_len - q.q_len) as usize;
-                let want = |p: usize| if p < known.len() { known[p] } else { plan.token_ids[q.q_start as usize + p - first] };
-                for (g, &kind) in self.kinds.iter().enumerate() {
-                    let lo = match kind {
-                        KvKind::Full => 0,
-                        KvKind::Window(w) => (first + 1).saturating_sub(w),
-                    };
-                    let table = plan.block_table(g, q);
-                    for p in lo..q.ctx_len as usize {
-                        let got = self.cache[g].get(&table[p / bs]).map(|b| b[p % bs]);
-                        assert_eq!(got, Some(want(p)), "seq {} group {g} position {p}", q.seq_id);
-                    }
-                }
-            }
-            let next = |t: u32| (t + 1) % 5 + 10;
-            let mut sampled = vec![];
-            for q in &plan.seqs {
-                for r in 0..q.n_sample {
-                    let row = (q.q_start + q.q_len - q.n_sample + r) as usize;
-                    sampled.push(Sampled { token: next(plan.token_ids[row]), logprob: 0.0, top: vec![] });
-                }
-                if q.n_sample == 1 {
-                    let t = sampled.last().unwrap().token;
-                    self.ahead.entry(q.seq_id).or_default().push(t);
-                }
-            }
-            self.last = Some((plan.step, sampled.iter().map(|x| x.token).collect()));
-            failed.dedup();
-            self.queue.push_back((plan, sampled, failed));
-        }
-
-        fn finish(&mut self, (plan, sampled, failed): (BatchPlan, Vec<Sampled>, Vec<RequestId>)) -> StepResult {
-            let mut res = self.rows.finish(&plan, &sampled).unwrap();
-            for (r, q) in res.seqs.iter().zip(&plan.seqs) {
-                if let Some(h) = self.hist.get_mut(&r.id) {
-                    h.extend(&r.tokens);
-                    if q.n_sample == 1 {
-                        self.ahead.get_mut(&r.id).unwrap().remove(0);
-                    }
-                }
-            }
-            res.failed_loads = failed;
-            res
+            self.0.run(d).unwrap();
         }
 
         fn wait(&mut self) -> StepResult {
-            if let Some(r) = self.done.pop_front() {
-                return r;
-            }
-            let x = self.queue.pop_front().expect("wait with no step submitted");
-            self.finish(x)
+            self.0.finish_next().unwrap()
+        }
+    }
+
+    impl std::ops::Deref for FakeExec {
+        type Target = crate::oracle::Oracle;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for FakeExec {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
         }
     }
 

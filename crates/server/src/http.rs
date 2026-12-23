@@ -404,6 +404,11 @@ async fn set_setup(State(app): State<Shared>, Json(body): Json<Value>) -> Respon
         Ok(s) => s,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
+    let setup = match tokio::task::spawn_blocking(|| crate::proved(setup)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return err(StatusCode::UNPROCESSABLE_ENTITY, e),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
     match app.engine.set_setup(setup).await {
         Ok(Ok(version)) => Json(json!({"version": version})).into_response(),
         Ok(Err(e)) => err(StatusCode::UNPROCESSABLE_ENTITY, e),

@@ -184,6 +184,7 @@ Fields of `p`, all whole numbers:
 {}
 The script language: whole numbers only (no floating point), no state between calls, no files or clock, at most 20,000 operations per call. A script that does not compile, defines none of the four functions or one of them with other arguments, or fails on an idle engine's facts is refused. After {} failed calls in a row the values answer alone.
 The engine overrides any answer in these cases: with nothing running, or once the first waiting request has been first for {waited} steps, at least one request is admitted and its prompt gets tokens; a waiting request that {waited} later arrivals were admitted ahead of goes to the front; a request sent back to wait goes to the front; prompts under way get at least a sixteenth of max_step_tokens; drafts are at most 8; a step holds at most max_step_tokens and at least its decode rows and a sixteenth of max_step_tokens; a request already given work in the step being planned is not sent back to wait in it; the running request that arrived first is never sent back to wait. Draft tokens count against a step's tokens. A setup changes when requests are served and what the cache holds, never what a request is answered.
+Before it is replayed, a setup is run on engines and traffic drawn from seeds: small caches, a store, steps in flight, aborts and failed loads. It is refused when a request's tokens differ from those it gets served alone, a request does not finish, or a cache block stays held at the end.
 The simulator replays the traffic through the engine's real scheduler and KV cache with the measured step times below. A step's decode tokens are its decode rows and their drafts. Drafts are drawn from draft_shapes, measured on the traffic: entry [l * 9 + r] counts drafts of l tokens (of 8 asked for) whose first r were right; when it is empty the simulator gives rows no drafts."#,
         list(STEP_FACTS),
         list(REQUEST_FACTS),
@@ -233,7 +234,7 @@ async fn propose(client: &anthropic::Client, model: &str, interface: String, pro
 
 /// Replays `setup`; a setup that is refused or fails gets no score and its reason.
 fn simulate(sessions: &[Session], block: usize, meta: &Meta, concurrency: usize, setup: &Setup, target: &Target, fixed: Option<Layout>) -> (Option<Score>, Value) {
-    if let Err(e) = Policy::new(setup.clone()) {
+    if let Err(e) = Policy::new(setup.clone()).and_then(|_| crate::proved(setup.clone())) {
         return (None, json!({"refused": e}));
     }
     if let Err(e) = setup.layout.check(&meta.facts.layout()) {
