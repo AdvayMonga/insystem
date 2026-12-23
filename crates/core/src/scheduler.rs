@@ -64,6 +64,8 @@ struct Seq {
     /// In-flight steps that will sample, and the drafts they may still accept.
     inflight_samples: usize,
     inflight_drafts: usize,
+    /// The last step scheduled to sample it.
+    sampled_in: Option<u64>,
     blocks: Tables,
     hash_start: BlockHash,
     hashes: Vec<BlockHash>,
@@ -314,6 +316,7 @@ impl Scheduler {
             tokens: req.prompt,
             num_scheduled: 0,
             inflight_samples: 0,
+            sampled_in: None,
             inflight_drafts: 0,
             blocks: self.kv.empty_tables(),
             hash_start,
@@ -827,11 +830,11 @@ impl Scheduler {
                 i += 1;
                 continue;
             }
-            // A decode step feeds one token: the last known one, or the one an in-flight step
-            // will sample.
+            // A decode step feeds one token: the last known one, or the one the step before
+            // this one will sample, which is the only step whose samples the executor holds.
             let (n, max_drafts) = if known_left > 1 {
                 (known_left.min(budget).min(prefill), 0)
-            } else if (known_left == 1 || (s.num_scheduled < s.tokens.len() + s.inflight_samples && s.constraint.is_none()))
+            } else if (known_left == 1 || (s.num_scheduled < s.tokens.len() + s.inflight_samples && s.constraint.is_none() && s.sampled_in.is_some_and(|at| at + 1 == self.next_step)))
                 && s.min_generated() < s.params.max_tokens as usize
                 && s.max_len() < self.cfg.max_model_len
             {
@@ -876,6 +879,9 @@ impl Scheduler {
             let samples = s.num_scheduled + n >= s.tokens.len();
             s.num_scheduled += n;
             s.inflight_samples += samples as usize;
+            if samples {
+                s.sampled_in = Some(self.next_step);
+            }
             s.inflight_drafts += max_drafts;
             let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
             steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: max_drafts as u32, new_blocks, mask });
@@ -988,6 +994,7 @@ impl Scheduler {
             s.num_scheduled = cached + n;
             let samples = s.num_scheduled == s.tokens.len();
             s.inflight_samples = samples as usize;
+            s.sampled_in = samples.then_some(self.next_step);
             s.known_to_executor = true;
             let mask = s.constraint.as_ref().filter(|_| samples).map(Constraint::allowed);
             steps.push(SeqStep { id: s.id, num_tokens: n as u32, max_drafts: 0, new_blocks: self.kv.empty_tables(), mask });
@@ -2078,6 +2085,47 @@ mod tests {
             let outs = run(&mut s, &mut x, 1);
             assert!((1..=3).all(|id| tokens_of(&outs, id).len() == 20));
             assert_eq!(s.num_preemptions > 0, preempts, "reserve {reserve}: {} preemptions", s.num_preemptions);
+        }
+    }
+
+    /// With three steps in flight and a cache that forces preemption, a sequence left out of a
+    /// step is not given a token to decode until its sample returns: a step's inputs come only
+    /// from the step before it.
+    #[test]
+    fn a_step_reads_samples_only_of_the_step_before() {
+        let mut seed = 1u64;
+        let mut draw = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..100 {
+            let mut s = Scheduler::new(
+                SchedulerConfig { max_num_seqs: 2 + draw(4) as usize, max_num_batched_tokens: [8, 16][draw(2) as usize], max_model_len: 1024, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
+                KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 8 + draw(16) as usize }], true),
+                StoreIndex::handle(0, 0),
+            );
+            let mut rows = Rows::new(4, 1);
+            let n = 2 + draw(5);
+            let reqs: Vec<(u64, u32, u32, u64)> = (1..=n).map(|id| (id, 1 + draw(20) as u32, 1 + draw(30) as u32, draw(12))).collect();
+            let mut inflight = std::collections::VecDeque::new();
+            for t in 0..200 {
+                for &(id, prompt, max_tokens, _) in reqs.iter().filter(|r| r.3 == t) {
+                    s.add(Request { id, prompt: (1..=prompt).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens, ignore_eos: true, temperature: 1.0, ..Default::default() } }).unwrap();
+                }
+                while s.num_inflight() < 3 {
+                    let d = s.schedule();
+                    if d.seqs.is_empty() {
+                        break;
+                    }
+                    let plan = rows.apply(&d).unwrap();
+                    assert!(plan.fills.iter().all(|f| f.step + 1 == d.step), "step {} reads {:?}", d.step, plan.fills);
+                    inflight.push_back(plan);
+                }
+                if let Some(plan) = inflight.pop_front() {
+                    let sampled: Vec<Sampled> = plan.seqs.iter().flat_map(|q| (0..q.n_sample).map(|i| Sampled { token: 5 + i % 3, logprob: 0.0, top: vec![] })).collect();
+                    s.update(&rows.finish(&plan, &sampled).unwrap()).unwrap();
+                }
+            }
         }
     }
 }
