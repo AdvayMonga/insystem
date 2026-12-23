@@ -171,6 +171,26 @@ facts! {
 }
 
 facts! {
+    /// What `cache` is told of one free cached block, beside its rank.
+    BlockFacts, BLOCK_FACTS {
+        /// Its number in the list, which names it in the answer.
+        id,
+        /// Tokens of its prefix before it.
+        start_tokens,
+        /// Tokens it holds.
+        tokens,
+        /// Times a later request's prompt found it in the cache.
+        hits,
+        /// Milliseconds since it was computed.
+        age_ms,
+        /// 1 when the block store holds it, else 0.
+        in_store,
+        /// 1 when it is not saved to the block store when its room is taken.
+        discard,
+    }
+}
+
+facts! {
     /// What a plan is told of one request beside its request facts.
     RowFacts, ROW_FACTS {
         /// Its number, which names it in the answer.
@@ -358,6 +378,8 @@ const MAX_OPERATIONS: u64 = 20_000;
 pub const ROW_OPERATIONS: u64 = 400;
 /// Most waiting requests a plan is told of: the first in the order they wait.
 pub const MAX_PLAN_WAITING: usize = 1024;
+/// Most free cached blocks `cache` is told of: those whose room is taken first.
+pub const MAX_CACHE_BLOCKS: usize = 256;
 /// Times a plan may send one request back to wait.
 pub const MAX_PLAN_PREEMPTIONS: usize = 8;
 /// Passes a plan may leave a running request out of before the engine runs it first.
@@ -375,13 +397,13 @@ pub const MAX_PARTS: usize = 8;
 /// Prompts under way are given at least this share of a step's tokens: one in this many.
 pub const MIN_PROMPT_SHARE: usize = 16;
 /// The functions a script may define, with the number of arguments each takes.
-const FUNCTIONS: [(&str, usize); 5] = [("step", 1), ("rank", 2), ("victim", 2), ("keep", 3), ("plan", 3)];
+const FUNCTIONS: [(&str, usize); 6] = [("step", 1), ("rank", 2), ("victim", 2), ("keep", 3), ("plan", 3), ("cache", 2)];
 
 struct Script {
     engine: Engine,
     ast: AST,
     /// Which of `FUNCTIONS` the script defines.
-    has: [bool; 5],
+    has: [bool; 6],
 }
 
 /// A setup ready to answer: its script compiled.
@@ -427,7 +449,7 @@ impl Policy {
                 let ast = engine.compile(src).map_err(|e| format!("script: {e}"))?;
                 let has = FUNCTIONS.map(|(name, args)| ast.iter_functions().any(|f| f.name == name && f.params.len() == args));
                 if !has.contains(&true) {
-                    return Err("script: none of step(f), rank(f, r), victim(f, r), keep(f, r, p), plan(f, running, waiting)".into());
+                    return Err("script: none of step(f), rank(f, r), victim(f, r), keep(f, r, p), plan(f, running, waiting), cache(f, blocks)".into());
                 }
                 if let Some((name, args)) = FUNCTIONS.iter().find(|(name, args)| ast.iter_functions().any(|f| f.name == *name && f.params.len() != *args)) {
                     return Err(format!("script: {name} takes {args} arguments"));
@@ -441,6 +463,7 @@ impl Policy {
         p.rank(&f, &r);
         p.victim(&f, &r);
         p.keep(&f, &r, &PartFacts { tokens: 1, ..Default::default() });
+        p.cache(&f, &[(BlockFacts { tokens: 1, ..Default::default() }, 0)]);
         p.plan(&f, vec![(r, RowFacts { id: 1, ready: 1, ..Default::default() })], vec![(r, RowFacts { id: 2, tokens_left: 1, ..Default::default() })]);
         p.failures = 0;
         match p.last_error.take() {
@@ -614,6 +637,54 @@ impl Policy {
         Some(plan)
     }
 
+    /// Whether the script ranks the free cached blocks again.
+    pub fn caches(&self) -> bool {
+        self.defines(5)
+    }
+
+    /// The script's new rank and `discard` for any of `blocks`, each given with its rank; a
+    /// key it leaves out stays as it is.
+    pub fn cache(&mut self, f: &StepFacts, blocks: &[(BlockFacts, i64)]) -> Vec<(usize, i64, bool)> {
+        if !self.caches() {
+            return Vec::new();
+        }
+        let told: rhai::Array = blocks
+            .iter()
+            .map(|(b, rank)| {
+                let mut m = b.map();
+                m.insert("rank".into(), Dynamic::from_int(*rank));
+                Dynamic::from_map(m)
+            })
+            .collect();
+        let most = MAX_OPERATIONS + ROW_OPERATIONS * blocks.len() as u64;
+        if let Some(s) = self.script.as_mut() {
+            s.engine.set_max_operations(most);
+        }
+        let said = self.call::<rhai::Array>(5, (f.map(), told));
+        if let Some(s) = self.script.as_mut() {
+            s.engine.set_max_operations(MAX_OPERATIONS);
+        }
+        let mut out = Vec::new();
+        for entry in said.unwrap_or_default() {
+            let Some(entry) = entry.read_lock::<Map>() else {
+                self.fail("cache returned what is not a map".into());
+                return Vec::new();
+            };
+            let Some(&(b, rank)) = self.number(&entry, "id").and_then(|id| blocks.get(id)) else { continue };
+            let rank = match entry.get("rank").map(Dynamic::as_int) {
+                Some(Ok(n)) => n,
+                Some(Err(kind)) => {
+                    self.fail(format!("rank is {kind}, not a whole number"));
+                    return Vec::new();
+                }
+                None => rank,
+            };
+            let discard = if entry.contains_key("discard") { self.number(&entry, "discard").is_some_and(|n| n > 0) } else { b.discard > 0 };
+            out.push((b.id, rank, discard));
+        }
+        out
+    }
+
     /// Whether the script says what is kept.
     pub fn keeps(&self) -> bool {
         self.defines(3)
@@ -692,7 +763,7 @@ mod tests {
 
     #[test]
     fn every_fact_is_described() {
-        assert!(STEP_FACTS.iter().chain(REQUEST_FACTS).chain(PART_FACTS).chain(ROW_FACTS).all(|(name, text)| !name.is_empty() && text.trim().len() > 8));
+        assert!(STEP_FACTS.iter().chain(REQUEST_FACTS).chain(PART_FACTS).chain(ROW_FACTS).chain(BLOCK_FACTS).all(|(name, text)| !name.is_empty() && text.trim().len() > 8));
         assert_eq!(StepFacts::default().map().len(), STEP_FACTS.len());
     }
 

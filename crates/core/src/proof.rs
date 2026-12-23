@@ -338,6 +338,17 @@ mod tests {
     }
 
     #[test]
+    fn it_answers_rightly_whatever_rank_the_cached_blocks_are_given() {
+        for cache in [
+            "fn cache(f, blocks) { let out = []; for b in blocks { out.push(#{id: b.id, rank: -b.start_tokens - b.hits * 100, discard: b.in_store}); } out }",
+            "fn cache(f, blocks) { let out = [#{id: 100000, rank: 1}, #{id: 0, rank: 5}, #{id: 0, rank: -5}]; for b in blocks { out.push(#{id: b.id, discard: 1 - b.discard, rank: b.age_ms % 3}); } out }",
+        ] {
+            let p = prove(&scripted(cache), 0..150).unwrap();
+            assert_eq!(p.script_errors, 0, "{cache}");
+        }
+    }
+
+    #[test]
     fn cases_the_engine_once_failed_hold() {
         // Three steps in flight with a sequence left out of one; two requests that cannot fit together.
         for seed in [718, 13182] {

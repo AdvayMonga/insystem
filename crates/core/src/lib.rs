@@ -29,7 +29,7 @@ pub use engine::{Engine, EngineConfig, EngineStats, ExportedBlock};
 pub use kvcache::{GroupSpec, KvCache, KvKind, Tables, NULL_BLOCK};
 pub use optimes::{ab_summary, AbStep, OpTimes};
 pub use profile::WorkloadProfile;
-pub use setup::{Keep, Layout, PartFacts, Plan, PlanRow, Policy, RequestFacts, RowFacts, Setup, StepChoice, StepFacts, Values, PART_FACTS, REQUEST_FACTS, ROW_FACTS, STEP_FACTS};
+pub use setup::{BlockFacts, Keep, Layout, PartFacts, Plan, PlanRow, Policy, RequestFacts, RowFacts, Setup, StepChoice, StepFacts, Values, BLOCK_FACTS, PART_FACTS, REQUEST_FACTS, ROW_FACTS, STEP_FACTS};
 pub use plan::{BatchPlan, Fill, Sampled, SamplerSpec, SeqSlice};
 pub use request::{Constraint, FinishReason, Grammar, Request, RequestId, RequestOutput, SamplingParams};
 pub use blockstore::{BlockStore, Located, SharedStore, SlotPool, StoreKind};
