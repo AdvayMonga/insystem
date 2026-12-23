@@ -1,4 +1,5 @@
 mod bench;
+mod candidate;
 mod bench_requests;
 mod check;
 mod config;
@@ -94,6 +95,10 @@ enum Cmd {
         #[arg(long, default_value_t = PROOF_CASES)]
         cases: u64,
     },
+    /// Score every saved workload in the simulator under the engine's own setup and the saved ones
+    Score(candidate::ScoreArgs),
+    /// Judge an edited copy of the engine's source: build it, prove it, and score it against the saved setups
+    Candidate(candidate::CandidateArgs),
     /// Find a setup for a stretch of traffic: agents propose, the simulator screens, a real engine decides
     Search(search::SearchArgs),
     /// Route requests to engines, keeping each session on the engine it started on
@@ -424,6 +429,8 @@ fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string(&proved)?);
             Ok(())
         }
+        Cmd::Score(a) => candidate::run_score(a),
+        Cmd::Candidate(a) => candidate::run_candidate(a),
         Cmd::Router(a) => router::run(a),
         Cmd::Inspect { model } => {
             let spec = insystem_model::hf::load_spec(&model)?;
