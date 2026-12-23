@@ -222,13 +222,25 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
         // The setups this engine can switch to; the current one is the first.
         let open: Vec<(Setup, Option<Score>)> = scores.iter().filter(|(s, _)| s.layout.fits(&w.layout)).cloned().collect();
         match pick(&live, &open, &mut st.rejected, cfg.switch_margin) {
-            Some((setup, score)) => {
-                crate::log::info("setup switch", json!({"from": w.setup.name, "to": setup.name, "replayed_current": scores[0].1, "replayed_new": score, "live": live}));
-                apply(engine, st, setup.clone()).await?;
-                st.trial = Some(Trial { prev: w.setup.clone(), before: live, claimed: Some(score) });
-                st.counts.switches += 1;
-                did = "switched";
-            }
+            Some((setup, score)) => match tokio::task::spawn_blocking({
+                let setup = setup.clone();
+                move || crate::proved(setup)
+            })
+            .await?
+            {
+                Ok(proved) => {
+                    crate::log::info("setup switch", json!({"from": w.setup.name, "to": proved.name, "replayed_current": scores[0].1, "replayed_new": score, "live": live}));
+                    apply(engine, st, proved).await?;
+                    st.trial = Some(Trial { prev: w.setup.clone(), before: live, claimed: Some(score) });
+                    st.counts.switches += 1;
+                    did = "switched";
+                }
+                Err(why) => {
+                    crate::log::info("setup refused", json!({"setup": setup.name, "why": why}));
+                    st.rejected.push(Rejected { setup: setup.clone(), at: Instant::now(), on: Some(score) });
+                    did = "refused";
+                }
+            },
             None => {
                 let elsewhere = pick(&live, &scores, &mut st.rejected, cfg.switch_margin).filter(|(s, _)| !s.layout.fits(&w.layout));
                 if let Some((setup, score)) = elsewhere.filter(|_| st.swap_asked.is_none_or(|t| t.elapsed() >= cfg.search_min_gap)) {
