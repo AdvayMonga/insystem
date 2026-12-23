@@ -77,12 +77,12 @@ def call(url, body=None, headers=None, timeout=600):
 
 
 class Link:
-    """A TCP relay to `target` whose bytes back to the caller share `gbit` of bandwidth; each
-    chunk sent to the target waits `ms` first."""
+    """A TCP relay to `target` whose bytes back to the caller share `gbit` of bandwidth (`sent`
+    counts them); each chunk sent to the target waits `ms` first."""
 
     def __init__(self, target, gbit, ms=0.0):
         self.target, self.rate, self.delay = target, gbit * 1e9 / 8, ms / 1e3
-        self.lock, self.free_at = threading.Lock(), 0.0
+        self.lock, self.free_at, self.sent = threading.Lock(), 0.0, 0
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -115,6 +115,7 @@ class Link:
                     with self.lock:
                         start = max(self.free_at, time.monotonic())
                         self.free_at = start + len(data) / self.rate
+                        self.sent += len(data)
                         wait = self.free_at - time.monotonic()
                     if wait > 0:
                         time.sleep(wait)
@@ -141,12 +142,13 @@ class Cluster:
     def __init__(self, a, work):
         self.a, self.work, self.procs, self.logs, self.links = a, work, {}, {}, []
 
-    def start(self, name, args):
+    def start(self, name, args, at=None):
+        """Starts `insystem ARGS` on port `at` (a free one by default) and waits until it answers."""
         self.logs[name] = os.path.join(self.work, f"{name}.log")
-        p = port()
-        url = f"http://127.0.0.1:{p}"
+        at = at or port()
+        url = f"http://127.0.0.1:{at}"
         out = open(self.logs[name], "w")
-        self.procs[name] = subprocess.Popen([self.a.bin, *args, "--addr", f"127.0.0.1:{p}"], stdout=out, stderr=out)
+        self.procs[name] = subprocess.Popen([self.a.bin, *args, "--addr", f"127.0.0.1:{at}"], stdout=out, stderr=out)
         for _ in range(600):
             if self.procs[name].poll() is not None:
                 sys.exit(f"{name} exited:\n" + open(self.logs[name]).read()[-3000:])
@@ -155,9 +157,9 @@ class Cluster:
             time.sleep(0.1)
         sys.exit(f"{name} not ready")
 
-    def engine(self, name, *extra):
+    def engine(self, name, *extra, at=None):
         a = self.a
-        return self.start(name, ["serve", "--model", a.model, "--device", "bytes", "--kv-cache-gb", str(a.kv_cache_gb), "--kv-store-gb", str(a.kv_store_gb), *a.engine_args, *extra])
+        return self.start(name, ["serve", "--model", a.model, "--device", "bytes", "--kv-cache-gb", str(a.kv_cache_gb), "--kv-store-gb", str(a.kv_store_gb), *a.engine_args, *extra], at)
 
     def router(self, *args):
         return self.start("router", ["router", *args])
@@ -259,18 +261,19 @@ def prefill_dies(a, work):
     try:
         pre = c.engine("prefill", "--role", "prefill")
         # A link the prompt's KV takes about 8 seconds to cross.
-        peer = c.link(pre, n * a.kv_bytes_per_token * 8 / 8 / 1e9)
+        kv = n * a.kv_bytes_per_token
+        peer = c.link(pre, kv / 1e9)
         dec = c.engine("decode", "--kv-peer", peer, "--kv-fetch-bytes")
         rtr = c.router("--engine", dec, "--prefill", peer)
         got = []
         t = threading.Thread(target=lambda: got.append(generate(rtr, prompt(rng, n, a.vocab), max_tokens=4)))
         t.start()
-        # The prefill engine has answered once its log has the request; the fetch follows.
-        for _ in range(600):
-            if "\nrequest " in c.log("prefill"):
+        # Killed once a fifth of the KV has crossed the link.
+        for _ in range(1200):
+            if c.links[0].sent > kv / 5 or not t.is_alive():
                 break
             time.sleep(0.05)
-        time.sleep(1.5)
+        check("prefill-dies: the fetch was under way", t.is_alive() and c.links[0].sent > kv / 5, (c.links[0].sent, kv))
         c.procs["prefill"].kill()
         t.join()
         status, cached, tokens, _ = got[0]
@@ -290,23 +293,10 @@ def handoff(a, work):
     rng = random.Random(3)
     n = a.lengths[0]
     try:
+        # Each engine names the other as its peer, so their ports are chosen before either starts.
         pa, pb = port(), port()
         ua, ub = f"http://127.0.0.1:{pa}", f"http://127.0.0.1:{pb}"
-        # Each engine is told its own port, so the other can be named as its peer first.
-        urls = {}
-        for name, p, other in (("a", pa, ub), ("b", pb, ua)):
-            c.logs[name] = os.path.join(c.work, f"{name}.log")
-            out = open(c.logs[name], "w")
-            c.procs[name] = subprocess.Popen([a.bin, "serve", "--model", a.model, "--device", "bytes", "--kv-cache-gb", str(a.kv_cache_gb), "--kv-store-gb", str(a.kv_store_gb), *a.engine_args,
-                                              "--addr", f"127.0.0.1:{p}", "--kv-peer", other, "--drain-grace-s", "60"], stdout=out, stderr=out)
-            urls[name] = f"http://127.0.0.1:{p}"
-        for name, url in urls.items():
-            for _ in range(600):
-                if c.procs[name].poll() is not None:
-                    sys.exit(f"{name} exited:\n" + c.log(name)[-3000:])
-                if call(url + "/ready", timeout=2)[0] == 200:
-                    break
-                time.sleep(0.1)
+        urls = {"a": c.engine("a", "--kv-peer", ub, "--drain-grace-s", "60", at=pa), "b": c.engine("b", "--kv-peer", ua, "--drain-grace-s", "60", at=pb)}
         rtr = c.router("--engine", ua, "--engine", ub)
         turns = {}
         for s in ("s1", "s2", "s3", "s4"):

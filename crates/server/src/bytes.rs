@@ -63,7 +63,7 @@ impl BytesArgs {
     pub fn cost(&self, spec: &ModelSpec) -> CostModel {
         CostModel {
             step_s: self.bytes_step_s,
-            flops_per_token: 2.0 * spec.num_params() as f64,
+            flops_per_token: 2.0 * active_params(spec) as f64,
             attn_flops_per_ctx: spec.layers.iter().filter(|l| l.attn.sliding_window.is_none()).map(|l| 4.0 * (l.attn.n_heads * l.attn.head_dim) as f64).sum(),
             flops_per_s: self.bytes_flops_per_s,
             kv_bytes_per_token: crate::kv_bytes_per_token(spec) as f64,
@@ -75,6 +75,24 @@ impl BytesArgs {
             draft_shapes: Vec::new(),
         }
     }
+}
+
+/// Parameters one token is multiplied with: the attention projections, the dense layers or the
+/// routed experts of each layer, and the output head. The input embedding is a lookup.
+fn active_params(spec: &ModelSpec) -> usize {
+    let h = spec.hidden;
+    let layers: usize = spec
+        .layers
+        .iter()
+        .map(|l| {
+            let a = &l.attn;
+            h * (a.n_heads + 2 * a.n_kv_heads) * a.head_dim + a.n_heads * a.head_dim * h + match l.ffn {
+                insystem_model::FfnSpec::Dense { intermediate } => 3 * h * intermediate,
+                insystem_model::FfnSpec::Moe { n_experts, top_k, intermediate, .. } => top_k * 3 * h * intermediate + n_experts * h,
+            }
+        })
+        .sum();
+    layers + spec.vocab_size * h
 }
 
 pub struct BytesConfig {
@@ -243,7 +261,7 @@ impl Executor for ByteExecutor {
             groups: self.groups.clone(),
             store_blocks: self.store_blocks,
             disk_blocks: self.disk_blocks,
-            fingerprint: format!("{}|bytes|kv=bf16|block={}", self.spec.name, self.block_size),
+            fingerprint: format!("{}|bytes|kv=bf16|block={}|values={:?}", self.spec.name, self.block_size, self.entry_len),
         }
     }
 
@@ -268,13 +286,12 @@ impl Executor for ByteExecutor {
             }
         }
         for l in &delta.loads {
-            match self.block_store.as_ref().and_then(|s| s.read(&l.copy.hash, l.copy.group)) {
-                Some(data) => {
-                    let block = self.block_mut(l.copy.group as usize, l.copy.block)?;
-                    anyhow::ensure!(data.len() == block.len(), "store entry of {} values for a block of {}", data.len(), block.len());
-                    block.copy_from_slice(&data);
-                }
-                None => failed_loads.push(l.seq),
+            let data = self.block_store.as_ref().and_then(|s| s.read(&l.copy.hash, l.copy.group));
+            let block = self.block_mut(l.copy.group as usize, l.copy.block)?;
+            match data {
+                // An entry of another size is not this block's KV, wherever it came from.
+                Some(data) if data.len() == block.len() => block.copy_from_slice(&data),
+                _ => failed_loads.push(l.seq),
             }
         }
         failed_loads.dedup();
@@ -393,6 +410,21 @@ mod tests {
 
     fn prompt(seed: u32, n: usize) -> Vec<u32> {
         (0..n as u32).map(|i| 1 + (seed * 31 + i * 7) % 60).collect()
+    }
+
+    /// A routed model computes with its top-k experts only, and no model with its input embedding.
+    #[test]
+    fn step_cost_counts_what_a_token_is_multiplied_with() {
+        let dense = spec(false);
+        // Per layer: q, k, v, o projections and three dense matrices; then the head.
+        assert_eq!(active_params(&dense), 3 * (32 * (4 + 2 * 2) * 8 + 4 * 8 * 32 + 3 * 32 * 64) + 64 * 32);
+        let mut moe = dense.clone();
+        for l in &mut moe.layers {
+            l.ffn = insystem_model::FfnSpec::Moe { n_experts: 8, top_k: 2, intermediate: 64, routing: insystem_model::Routing::TopKSoftmax, activation: insystem_model::Activation::SiluMul, router_bias: false, expert_bias: false };
+        }
+        // Per layer: one more set of matrices than the dense layer's, and the router.
+        assert_eq!(active_params(&moe) - active_params(&dense), 3 * (3 * 32 * 64 + 8 * 32));
+        assert!(active_params(&moe) < moe.num_params());
     }
 
     #[test]
