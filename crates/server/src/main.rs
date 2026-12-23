@@ -43,6 +43,14 @@ struct Cli {
     log_json: bool,
 }
 
+/// Cases a setup is proved on before an engine takes it.
+pub const PROOF_CASES: u64 = 200;
+
+/// `setup`, once the engine answers rightly under it on `PROOF_CASES` drawn cases.
+pub fn proved(setup: insystem_core::Setup) -> Result<insystem_core::Setup, String> {
+    insystem_core::proof::prove(&setup, 0..PROOF_CASES).map(|_| setup).map_err(|e| format!("proof: {e}"))
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Serve an OpenAI-compatible HTTP API.
@@ -78,6 +86,14 @@ enum Cmd {
     Check(check::CheckArgs),
     /// Replay agentic traces through the scheduler and KV cache with a simulated executor
     Replay(replay::ReplayArgs),
+    /// Prove a setup: run it on engines and traffic drawn from seeds and check every answer
+    Prove {
+        /// The setup's JSON file; none for the engine's own.
+        #[arg(long)]
+        setup: Option<PathBuf>,
+        #[arg(long, default_value_t = PROOF_CASES)]
+        cases: u64,
+    },
     /// Find a setup for a stretch of traffic: agents propose, the simulator screens, a real engine decides
     Search(search::SearchArgs),
     /// Route requests to engines, keeping each session on the engine it started on
@@ -344,7 +360,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
     )?;
     if let Some(setup) = start {
         log::info("setup", serde_json::json!({"setup": setup}));
-        engine.sched.set_policy(insystem_core::Policy::new(setup).map_err(anyhow::Error::msg)?);
+        engine.sched.set_policy(insystem_core::Policy::new(proved(setup).map_err(anyhow::Error::msg)?).map_err(anyhow::Error::msg)?);
     }
     engine.step_log = step_log.map(|f| Box::new(std::io::LineWriter::new(f)) as _);
     Ok(engine)
@@ -399,6 +415,15 @@ fn main() -> anyhow::Result<()> {
         Cmd::Check(a) => check::run(a),
         Cmd::Replay(a) => replay::run(a),
         Cmd::Search(a) => search::run(a),
+        Cmd::Prove { setup, cases } => {
+            let setup = match setup {
+                Some(f) => serde_json::from_str(&std::fs::read_to_string(f)?)?,
+                None => insystem_core::Setup::default(),
+            };
+            let proved = insystem_core::proof::prove(&setup, 0..cases).map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string(&proved)?);
+            Ok(())
+        }
         Cmd::Router(a) => router::run(a),
         Cmd::Inspect { model } => {
             let spec = insystem_model::hf::load_spec(&model)?;

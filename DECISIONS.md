@@ -740,8 +740,9 @@ measured.
   and the agents' brief together.
   The scheduler keeps every guarantee itself: a waiting request is admitted within 256 steps
   at the front or 256 requests admitted past it, a prompt under way always advances, a
-  request with work in the step being planned is not preempted in it, and a failing script
-  falls back to the values. A setup changes when things run and what stays cached, never an
+  request with work in the step being planned is not preempted in it, the running request
+  that arrived first is never preempted (so two requests that cannot fit together do not
+  send each other back forever), and a failing script falls back to the values. A setup changes when things run and what stays cached, never an
   answer. New decision points are added the same way: facts in, a choice out, a bound in the
   engine.
 - **Layout.** A setup may name sizes an engine takes only when it starts (`Layout`: most
@@ -863,3 +864,30 @@ reads only the first sequence, and attention right only on its first pass, and c
 rejected. Not covered: the probes are shorter than any sliding window, so a kernel that
 mishandles the window passes; probing past a 4096-token window on the CPU costs too much for
 a check that runs on every swap.
+
+**D72. A setup is proved before an engine takes it, by trial on an executor that knows what
+every KV slot holds.** Opening the scheduler to agents needs a check that costs less than a
+GPU and does not depend on how the scheduler is written.
+- **The oracle** (`core/oracle.rs`) is an executor that computes nothing. Each KV slot holds a
+  digest of every token up to its position; each step, every position a sequence reads must
+  hold that sequence's own digest. A prefix hit on another context's block, a block given to
+  two sequences, a load that was never made, a block outside the cache, a store over its size
+  and more sequences than `max_num_seqs` are errors that name the step, sequence and position.
+- **The proof** (`core/proof.rs`, `insystem prove`) draws engines and traffic from seeds:
+  caches small enough to force preemption and eviction, window groups, a store with and
+  without disk, up to three steps in flight, shared prefixes, sampling, grammars, aborts, and
+  one store load in four failing. Every request must finish within a bound of steps with the
+  tokens it gets served alone, and the cache must end with every block free. 200 cases take a
+  third of a second.
+- **Where it runs.** The search proves each proposal before replaying it; `POST /admin/setup`
+  and `--setup` prove before loading. A setup the adapt loop takes from the library is not
+  proved again.
+- **What it found in the engine itself.** A row dropped with drafts in flight made the result
+  code index past its drafts. With three steps in flight, a sequence left out of one step was
+  next scheduled reading a sample the executor no longer holds, which the GPU executor
+  refuses. With no prefix cache, two requests that cannot fit a small cache together sent
+  each other back to wait forever. All three are fixed; tests swap in steps that would answer
+  wrongly (`Tampered`) and check each kind is caught.
+- **Not covered.** The oracle's model is a function of the last token, so it says nothing of
+  kernels or numerics (D12, D40 do). Imports from peers, the drain's save of the whole cache,
+  and layouts are not drawn. A proof is trial, not a proof for all inputs.

@@ -216,7 +216,7 @@ impl Rows {
             // The first sample follows the input; each further one counts only while the draft
             // before it was the token actually sampled there.
             for (i, smp) in samples.into_iter().enumerate() {
-                if r.tokens.len() == i && (i == 0 || drafts[i - 1] == r.tokens[i - 1]) {
+                if r.tokens.len() == i && (i == 0 || drafts.get(i - 1) == Some(&r.tokens[i - 1])) {
                     r.tokens.push(smp.token);
                     r.logprobs.push(smp.logprob);
                     if !smp.top.is_empty() {
@@ -279,6 +279,22 @@ mod tests {
         let d = StepDelta { step: 2, seqs: vec![SeqStep { id: 1, num_tokens: 1, max_drafts: 0, new_blocks: vec![vec![]], mask: None }], ..Default::default() };
         let p = rows.apply(&d).unwrap();
         assert_eq!((p.token_ids.clone(), p.positions.clone()), (vec![9], vec![9]));
+    }
+
+    #[test]
+    fn a_sequence_dropped_with_drafts_in_flight_reports_its_first_sample() {
+        let mut rows = Rows::new(4, 1);
+        let d = StepDelta {
+            step: 0,
+            new_seqs: vec![NewSeq { id: 1, tokens: vec![5, 6, 7, 5, 6, 7, 5, 6], num_prompt: 8, num_computed: 4, blocks: vec![vec![3, 9, 2]], sampling: greedy() }],
+            seqs: vec![SeqStep { id: 1, num_tokens: 4, max_drafts: 2, new_blocks: vec![vec![]], mask: None }],
+            ..Default::default()
+        };
+        let p = rows.apply(&d).unwrap();
+        assert_eq!(p.seqs[0].n_sample, 3);
+        rows.apply(&StepDelta { step: 1, finished: vec![1], ..Default::default() }).unwrap();
+        let smp = |t| Sampled { token: t, logprob: -0.5, top: vec![] };
+        assert_eq!(rows.finish(&p, &[smp(7), smp(5), smp(6)]).unwrap().seqs[0].tokens, vec![7]);
     }
 
     #[test]
