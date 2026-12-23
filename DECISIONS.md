@@ -926,3 +926,26 @@ a new rank or `discard` for any of them.
 - **Called under pressure only,** so a cache with room pays nothing.
 - **Not built:** saving a free block to the store from `cache`, and ranking blocks of groups
   other than the primary apart from it.
+
+**D75. A source edit is judged against what a setup can already do.** Setups, plans and cache
+ranking (D71, D73, D74) are what an engine can change while it serves; an edit to the source is
+for what they cannot express. `insystem candidate` takes a checkout with an edit and stops it
+at the first stage it fails.
+- **Scope.** The edit may differ only in the scheduler, cache and policy files (`ALLOWED`). The
+  oracle, the proof, the simulator and the target are outside it, so an edit cannot change how
+  it is judged. Kernels and executors are outside it too: they need a GPU to judge.
+- **Build**, then **proof** (D72) under the engine's own setup and every saved one.
+- **Simulator.** `insystem score` replays each saved workload under the engine's own setup and
+  every saved setup and keeps the best. The running engine and the candidate both do this; the
+  candidate is stopped when it is worse on any workload by more than `--margin`, or better on
+  none. So an edit passes only by beating the best saved setup, not the default.
+- **Agents** (`--agents`) are given the allowed files, the interface setups have, the workloads,
+  the saved setups' scores and every earlier verdict, and answer with replacements of exact
+  text, each judged in its own copy of the source.
+- **Measured on three hand-made edits:** one that lets a sequence run ahead on an old sample was
+  stopped by the proof in half a second; a comment was stopped as better on no workload; one
+  that holds admission back was stopped as worse on both workloads. A first build of a copy took
+  6.6 minutes and a rebuild 3; proof and simulator together took 13 seconds.
+- **Not built:** the trial of a passing edit on a real engine, and the swap. "Best a setup can
+  do" is the best saved setup, not the result of a new setup search. The agent path has not
+  been run.
