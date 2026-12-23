@@ -127,7 +127,7 @@ pub struct Stalls {
     pub budget: u64,
     /// `max_num_seqs` were running.
     pub seqs: u64,
-    /// A running sequence was preempted this pass.
+    /// A running sequence was preempted this pass, or had to wait for room.
     pub preempted: u64,
     /// The setup admitted no more this pass.
     pub setup: u64,
@@ -670,12 +670,14 @@ impl Scheduler {
     }
 
     /// The running sequence to preempt so that sequence `needy` can grow: among those not in
-    /// `scheduled`, the one the policy scores highest, or with no score the last admitted. The
-    /// needy one itself only when no other is left.
-    fn victim(&mut self, needy: usize, scheduled: &[Scheduled]) -> usize {
+    /// `scheduled`, the one the policy scores highest, or with no score the last admitted; the
+    /// needy one itself when no other is left. The running sequence that arrived first is never
+    /// the one: when it is the needy one and no other is left, none is preempted.
+    fn victim(&mut self, needy: usize, scheduled: &[Scheduled]) -> Option<usize> {
+        let first = (0..self.running.len()).min_by_key(|&i| self.running[i].arrival);
         let mut best: Option<(i64, usize)> = None;
         for i in 0..self.running.len() {
-            if i == needy || scheduled.iter().any(|sc| sc.id == self.running[i].id) {
+            if i == needy || Some(i) == first || scheduled.iter().any(|sc| sc.id == self.running[i].id) {
                 continue;
             }
             let r = self.request_facts(&self.running[i]);
@@ -684,7 +686,7 @@ impl Scheduler {
                 best = Some((score, i));
             }
         }
-        best.map_or(needy, |(_, i)| i)
+        best.map(|(_, i)| i).or((Some(needy) != first).then_some(needy))
     }
 
     /// Sends running sequence `i` back to wait, ahead of every other.
@@ -860,7 +862,7 @@ impl Scheduler {
                 // Free room by preempting a sequence. Its blocks may stay in use until in-flight
                 // steps return; then nothing more is scheduled this step.
                 preempted = true;
-                let victim = self.victim(i, &record);
+                let Some(victim) = self.victim(i, &record) else { break };
                 self.preempt(victim);
                 if victim == i || !self.kv.can_allocate(need) {
                     break;
@@ -2126,6 +2128,24 @@ mod tests {
                     s.update(&rows.finish(&plan, &sampled).unwrap()).unwrap();
                 }
             }
+        }
+    }
+
+    /// Two requests that cannot fit a small cache together, with no prefix cache to keep what
+    /// a preempted one computed: one of them is left to finish.
+    #[test]
+    fn two_requests_that_cannot_fit_together_both_finish() {
+        for depth in [1, 2, 3] {
+            let mut s = Scheduler::new(
+                SchedulerConfig { max_num_seqs: 4, max_num_batched_tokens: 16, max_model_len: 24, eos_token_ids: vec![0], num_speculative_tokens: 0, kv_root: insystem_kvkey::root("test"), decode_reserve_tokens: 0, save_finished: false },
+                KvCache::new(4, &[GroupSpec { kind: KvKind::Full, num_blocks: 10 }], false),
+                StoreIndex::handle(0, 0),
+            );
+            let mut x = FakeExec::new(&s, &[KvKind::Full]);
+            s.add(req(1, 22, 14)).unwrap();
+            s.add(req(2, 15, 5)).unwrap();
+            let outs = run(&mut s, &mut x, depth);
+            assert_eq!((tokens_of(&outs, 1).len(), tokens_of(&outs, 2).len()), (2, 5), "depth {depth}");
         }
     }
 }
