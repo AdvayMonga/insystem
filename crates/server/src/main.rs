@@ -1,4 +1,5 @@
 mod bench;
+mod bytes;
 mod candidate;
 mod bench_requests;
 mod check;
@@ -188,6 +189,10 @@ pub struct EngineArgs {
     /// engine pod, draining ones included (serve only). Repeat for each.
     #[arg(long = "kv-peer-dns", value_parser = router::name_port)]
     pub kv_peer_dns: Vec<String>,
+    /// Fetch peers' KV as bytes even from a store on this machine, as an engine on another
+    /// machine does (serve only): the cross-machine path, run on one machine.
+    #[arg(long)]
+    pub kv_fetch_bytes: bool,
     /// Ranks the model is split over: attention heads and dense layers by tensor parallelism,
     /// experts by expert parallelism. Each rank gets `--kv-cache-gb` for its KV heads.
     #[arg(long, default_value_t = 1)]
@@ -217,7 +222,10 @@ pub struct EngineArgs {
     /// Output tokens each request is promised KV room for when admitted.
     #[arg(long, default_value_t = 512)]
     pub decode_reserve_tokens: usize,
-    /// Run on the CPU, or on CUDA device 0 with the kernel package at `--kernels`.
+    /// Run on the CPU, or on CUDA device 0 with the kernel package at `--kernels`. `bytes` runs
+    /// no forward pass: steps take their modelled time and the KV cache and block store hold
+    /// real bytes of the model's sizes, checked against each sequence's tokens (see `bytes.rs`).
+    /// It needs the model's `config.json` only.
     #[arg(long, value_enum, default_value_t = DeviceKind::Cpu, env = "INSYSTEM_DEVICE")]
     pub device: DeviceKind,
     /// Kernel package directory (built by tools/build-kernels.sh) for `--device cuda`.
@@ -226,12 +234,15 @@ pub struct EngineArgs {
     /// The base plan's kernel package, set by `bench --ab`.
     #[arg(skip)]
     pub ab_base_kernels: Option<PathBuf>,
+    #[command(flatten)]
+    pub bytes: bytes::BytesArgs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
 pub enum DeviceKind {
     Cpu,
     Cuda,
+    Bytes,
 }
 
 /// Bytes of KV one token of context takes in the cache or the store.
@@ -279,7 +290,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
     let max_model_len = a.max_model_len.unwrap_or(limit);
     anyhow::ensure!(max_model_len <= limit, "--max-model-len {max_model_len} exceeds the model's limit of {limit} positions");
     let kv_cache_bytes = a.kv_cache_gb.map(|g| (g * (1u64 << 30) as f64) as usize);
-    let max_num_batched_tokens = a.max_num_batched_tokens.unwrap_or(if a.device == DeviceKind::Cuda { 2048 } else { 512 });
+    let max_num_batched_tokens = a.max_num_batched_tokens.unwrap_or(if a.device == DeviceKind::Cpu { 512 } else { 2048 });
     let exec: Box<dyn Device> = match a.device {
         DeviceKind::Cpu => {
             let cfg = ExecutorConfig {
@@ -322,6 +333,23 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                 },
             )?)
         }
+        DeviceKind::Bytes => {
+            anyhow::ensure!(a.tensor_parallel_size == 1, "--device bytes models one rank");
+            let spec = insystem_model::hf::load_spec(&a.model)?;
+            let cost = a.bytes.cost(&spec);
+            Box::new(bytes::ByteExecutor::new(
+                spec,
+                bytes::BytesConfig {
+                    kv_cache_bytes: kv_cache_bytes.unwrap_or(3 << 30),
+                    kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
+                    kv_disk_bytes,
+                    kv_disk_dir: a.kv_disk_dir.clone(),
+                    block_size: a.block_size,
+                    max_num_batched_tokens,
+                    cost,
+                },
+            )?)
+        }
     };
     let spec = exec.spec();
     log::info(
@@ -356,7 +384,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
             enable_prefix_caching: !a.no_prefix_caching,
             eos_token_ids: eos,
             num_speculative_tokens: a.num_speculative_tokens,
-            pipeline_depth: a.pipeline_depth.unwrap_or(if a.device == DeviceKind::Cuda { 2 } else { 1 }),
+            pipeline_depth: a.pipeline_depth.unwrap_or(if a.device == DeviceKind::Cpu { 1 } else { 2 }),
             publish_kv_events,
             decode_reserve_tokens: a.decode_reserve_tokens,
             save_finished: a.role == Role::Prefill,

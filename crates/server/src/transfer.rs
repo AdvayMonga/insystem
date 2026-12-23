@@ -130,8 +130,9 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    /// `api_key` is sent to peers, which run with the same key as this engine.
-    pub fn new(allowed: &[String], peer_dns: &[String], own: &KvInfo, api_key: Option<&str>) -> anyhow::Result<Self> {
+    /// `api_key` is sent to peers, which run with the same key as this engine. With `as_bytes`
+    /// every peer's KV is fetched as bytes, as from another machine.
+    pub fn new(allowed: &[String], peer_dns: &[String], own: &KvInfo, api_key: Option<&str>, as_bytes: bool) -> anyhow::Result<Self> {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(k) = api_key {
             headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {k}").parse()?);
@@ -141,7 +142,7 @@ impl Transfer {
             peer_dns: peer_dns.to_vec(),
             client: reqwest::Client::builder().no_proxy().default_headers(headers).connect_timeout(std::time::Duration::from_secs(2)).build()?,
             fingerprint: own.fingerprint.clone(),
-            store_kind: own.shared_store.as_ref().map(|s| s.kind),
+            store_kind: own.shared_store.as_ref().filter(|_| !as_bytes).map(|s| s.kind),
             peers: Mutex::new(HashMap::new()),
         })
     }
