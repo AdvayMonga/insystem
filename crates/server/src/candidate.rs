@@ -6,6 +6,11 @@
 //! `insystem score` on every workload in the library, each replayed in the simulator. The
 //! running engine scores the same workloads under its best saved setup. The verdict says where
 //! the edit was stopped, or on which workloads it is better.
+//!
+//! With `--agents`, agents write the edits: each is given the allowed files, the interface a
+//! setup already has, the workloads, the scores of the saved setups and every verdict so far,
+//! and answers with replacements of exact text. Each agent's edit is judged in its own copy
+//! of the source, which a passing edit is left in.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,9 +37,20 @@ pub struct ScoreArgs {
 
 #[derive(Args, Debug)]
 pub struct CandidateArgs {
-    /// A git checkout of the engine with the edit in its working tree.
+    /// A git checkout of the engine: with the edit in its working tree, or, with `--agents`,
+    /// the commit agents edit copies of.
     #[arg(long)]
     pub source: PathBuf,
+    /// Agents writing edits, and rounds of them; none judges the edit in `--source`.
+    #[arg(long, default_value_t = 0)]
+    pub agents: usize,
+    #[arg(long, default_value_t = 2)]
+    pub rounds: usize,
+    #[arg(long, default_value = "claude-opus-5-5")]
+    pub model: String,
+    /// Where each agent's copy of the source is kept.
+    #[arg(long)]
+    pub work: Option<PathBuf>,
     #[arg(long, env = "INSYSTEM_LIBRARY")]
     pub library: PathBuf,
     #[arg(long)]
@@ -111,13 +127,14 @@ fn changed(source: &Path) -> Result<Vec<String>, String> {
     Ok(text.lines().map(str::to_string).collect())
 }
 
-pub fn run_candidate(a: CandidateArgs) -> anyhow::Result<()> {
-    let target = Target::load(&a.target)?;
+/// Judges the edit in the working tree of `source`: where it was stopped, or the workloads it
+/// is better on, with what each stage found.
+fn judge(source: &Path, a: &CandidateArgs, target: &Target) -> anyhow::Result<Value> {
     let mut stages = Vec::new();
     let mut stage = |name: &str, started: Instant, detail: Value| stages.push(json!({"stage": name, "seconds": started.elapsed().as_secs_f64(), "detail": detail}));
     let verdict = 'verdict: {
         let t = Instant::now();
-        let files = changed(&a.source).map_err(anyhow::Error::msg)?;
+        let files = changed(source).map_err(anyhow::Error::msg)?;
         let outside: Vec<&String> = files.iter().filter(|f| !ALLOWED.contains(&f.as_str())).collect();
         stage("scope", t, json!({"changed": files, "outside": outside}));
         if files.is_empty() {
@@ -128,12 +145,12 @@ pub fn run_candidate(a: CandidateArgs) -> anyhow::Result<()> {
         }
 
         let t = Instant::now();
-        let built = run(Command::new("cargo").current_dir(&a.source).args(["build", "--release", "--locked", "--bin", "insystem"]));
+        let built = run(Command::new("cargo").current_dir(source).args(["build", "--release", "--locked", "--bin", "insystem"]));
         stage("build", t, json!(built.as_ref().err()));
         if built.is_err() {
             break 'verdict json!({"stopped_at": "build", "why": "it does not build"});
         }
-        let bin = a.source.join("target/release/insystem");
+        let bin = source.join("target/release/insystem");
 
         let t = Instant::now();
         let dir = std::env::temp_dir().join(format!("insystem-candidate-{}", std::process::id()));
@@ -158,7 +175,7 @@ pub fn run_candidate(a: CandidateArgs) -> anyhow::Result<()> {
         }
 
         let t = Instant::now();
-        let ours = score(&a.library, &target)?;
+        let ours = score(&a.library, target)?;
         let theirs = run(Command::new(&bin).arg("score").arg("--library").arg(&a.library).arg("--target").arg(&a.target)).and_then(|out| serde_json::from_str::<Vec<Best>>(out.trim()).map_err(|e| e.to_string()));
         let theirs = match theirs {
             Ok(t) => t,
@@ -180,9 +197,135 @@ pub fn run_candidate(a: CandidateArgs) -> anyhow::Result<()> {
         }
         json!({"passed": "simulator", "better_on": better, "of": ours.len(), "next": "a trial on a real engine"})
     };
-    println!("{}", serde_json::to_string_pretty(&json!({"verdict": verdict, "stages": stages}))?);
+    Ok(json!({"verdict": verdict, "stages": stages}))
+}
+
+/// One replacement of exact text in a file.
+#[derive(Debug, serde::Deserialize)]
+struct Edit {
+    file: String,
+    old: String,
+    new: String,
+}
+
+/// Makes `edits` in `source`; each `old` must be in its file exactly once.
+fn apply(source: &Path, edits: &[Edit]) -> Result<(), String> {
+    for e in edits {
+        if !ALLOWED.contains(&e.file.as_str()) {
+            return Err(format!("{} is not a file an edit may change", e.file));
+        }
+        let path = source.join(&e.file);
+        let text = std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", e.file))?;
+        match text.matches(&e.old).count() {
+            1 => std::fs::write(&path, text.replacen(&e.old, &e.new, 1)).map_err(|err| format!("{}: {err}", e.file))?,
+            n => return Err(format!("{}: the text to replace is there {n} times, not once: {:?}", e.file, e.old.chars().take(120).collect::<String>())),
+        }
+    }
     Ok(())
 }
+
+/// The edits in the first ```json block of `text`.
+fn edits(text: &str) -> Result<Vec<Edit>, String> {
+    let body = text.split("```json").nth(1).map_or(text, |rest| rest.split("```").next().unwrap_or(rest));
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        edits: Vec<Edit>,
+    }
+    serde_json::from_str::<Answer>(body.trim()).map(|a| a.edits).map_err(|e| e.to_string())
+}
+
+/// What an agent writing an edit is told: the rules, the interface setups have, and the files.
+fn system(source: &Path, margin: f64) -> anyhow::Result<String> {
+    let mut files = String::new();
+    for f in ALLOWED {
+        files += &format!("\n===== {f} =====\n{}", std::fs::read_to_string(source.join(f))?);
+    }
+    Ok(format!(
+        r#"You change the source of an inference engine's scheduler and KV cache so that it serves the workloads below better than any setup can.
+
+Answer with one ```json block: {{"note": string, "edits": [{{"file": string, "old": string, "new": string}}]}}. Each edit replaces `old`, which must be in `file` exactly once, with `new`. Only these files may change: {allowed}.
+
+The edit is judged in this order, and stopped at the first it fails:
+1. It builds (`cargo build --release`).
+2. Proof: the engine is run under its own setup and every saved one on engines and traffic drawn from seeds (small caches, a store, steps in flight, aborts, failed loads) against an executor that knows what every KV slot holds. It fails when a request's tokens differ from those it gets served alone, a request does not finish within a bound of steps, or a cache block stays held at the end. The proof and the executor are not among the files that may change.
+3. Simulator: every workload is replayed through the edited scheduler and cache with the step times measured for it, under the engine's own setup and every saved setup, and the best score is kept. The unedited engine is scored the same way. The edit fails when it is worse on any workload by more than {margin} of its score, or better on none.
+An edit that passes is tried on a real engine next.
+
+What a setup can already do without a source edit, which an edit has to beat:
+{interface}
+
+The files:{files}"#,
+        allowed = ALLOWED.join(", "),
+        interface = crate::search::interface(true),
+    ))
+}
+
+async fn agents(a: CandidateArgs, target: Target) -> anyhow::Result<()> {
+    let client = anthropic::Client::from_env()?;
+    let work = a.work.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("insystem-candidates-{}", std::process::id())));
+    std::fs::create_dir_all(&work)?;
+    let ours = score(&a.library, &target)?;
+    let library = Library::open(&a.library)?;
+    let mut workloads = Vec::new();
+    for e in library.entries()? {
+        let (sessions, block) = library.recording(&e.setup.name)?;
+        workloads.push(json!({"workload": e.setup.name, "engine": e.facts, "step_times": e.cost, "traffic": crate::replay::traffic(&sessions, block), "saved_setup": e.setup}));
+    }
+    let system = system(&a.source, a.margin)?;
+    let copies: Vec<PathBuf> = (0..a.agents).map(|i| work.join(format!("agent-{}", i + 1))).collect();
+    for copy in copies.iter().filter(|c| !c.exists()) {
+        run(Command::new("git").arg("-C").arg(&a.source).args(["worktree", "add", "--detach"]).arg(copy).arg("HEAD")).map_err(anyhow::Error::msg)?;
+    }
+    let mut tried: Vec<Value> = Vec::new();
+    for round in 0..a.rounds {
+        let prompt = |i: usize| {
+            format!(
+                "Target:\n{}\n\nWorkloads:\n{}\n\nBest score of the unedited engine on each workload, and the setup that got it:\n{}\n\nEdits tried so far and how each was judged:\n{}\n\nYou are agent {} of {}; the others see the same and answer at the same time.",
+                serde_json::to_string_pretty(&target).unwrap_or_default(),
+                serde_json::to_string_pretty(&workloads).unwrap_or_default(),
+                serde_json::to_string_pretty(&ours).unwrap_or_default(),
+                serde_json::to_string_pretty(&tried).unwrap_or_default(),
+                i + 1,
+                a.agents
+            )
+        };
+        let calls = (0..a.agents).map(|i| crate::search::ask(&client, &a.model, system.clone(), prompt(i)));
+        for (i, got) in futures_util::future::join_all(calls).await.into_iter().enumerate() {
+            let by = format!("round {} agent {}", round + 1, i + 1);
+            // A copy an earlier edit passed in is kept as it is.
+            if tried.iter().any(|t| t["copy"] == json!(copies[i]) && t["judged"]["verdict"]["passed"].is_string()) {
+                continue;
+            }
+            run(Command::new("git").arg("-C").arg(&copies[i]).args(["checkout", "--", "."])).map_err(anyhow::Error::msg)?;
+            let text = match got {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("{}", json!({"by": by, "error": format!("{e:#}")}));
+                    continue;
+                }
+            };
+            let judged = match edits(&text).and_then(|e| apply(&copies[i], &e)) {
+                Ok(()) => judge(&copies[i], &a, &target)?,
+                Err(e) => json!({"verdict": {"stopped_at": "edit", "why": e}}),
+            };
+            eprintln!("{}", json!({"by": by, "verdict": judged["verdict"]}));
+            tried.push(json!({"by": by, "copy": copies[i], "answer": text, "judged": judged}));
+        }
+    }
+    let passed: Vec<&Value> = tried.iter().filter(|t| t["judged"]["verdict"]["passed"].is_string()).collect();
+    println!("{}", serde_json::to_string_pretty(&json!({"tried": tried.len(), "passed": passed.iter().map(|t| json!({"by": t["by"], "copy": t["copy"], "verdict": t["judged"]["verdict"]})).collect::<Vec<_>>(), "all": tried}))?);
+    Ok(())
+}
+
+pub fn run_candidate(a: CandidateArgs) -> anyhow::Result<()> {
+    let target = Target::load(&a.target)?;
+    if a.agents > 0 {
+        return tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(agents(a, target));
+    }
+    println!("{}", serde_json::to_string_pretty(&judge(&a.source, &a, &target)?)?);
+    Ok(())
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -198,5 +341,20 @@ mod tests {
         let theirs = [best("chat", 103.0), best("batch", 101.0), best("agents", 97.0)];
         // A workload the candidate has no score for counts against it.
         assert_eq!(compare(&ours, &theirs, 0.02), (vec!["chat".to_string()], vec!["agents".to_string(), "gone".to_string()]));
+    }
+
+    #[test]
+    fn an_answers_edits_replace_text_that_is_there_once_in_an_allowed_file() {
+        let dir = std::env::temp_dir().join(format!("insystem-edits-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("crates/core/src")).unwrap();
+        std::fs::write(dir.join("crates/core/src/kv.rs"), "let a = 1;\nlet b = 1;\n").unwrap();
+        let answer = "I change a.\n```json\n{\"note\": \"n\", \"edits\": [{\"file\": \"crates/core/src/kv.rs\", \"old\": \"a = 1\", \"new\": \"a = 2\"}]}\n```";
+        apply(&dir, &edits(answer).unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("crates/core/src/kv.rs")).unwrap(), "let a = 2;\nlet b = 1;\n");
+        let edit = |file: &str, old: &str| vec![Edit { file: file.into(), old: old.into(), new: "x".into() }];
+        assert!(apply(&dir, &edit("crates/core/src/kv.rs", " = ")).unwrap_err().contains("2 times"));
+        assert!(apply(&dir, &edit("crates/core/src/proof.rs", "a")).unwrap_err().contains("may change"));
+        assert!(edits("no json here").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

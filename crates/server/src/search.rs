@@ -151,7 +151,7 @@ struct Attempt {
 
 /// What an agent is told of setups: their form, the decision points and every fact a script is
 /// given; `layouts` says whether a setup may name a layout other than the engine's.
-fn interface(layouts: bool) -> String {
+pub fn interface(layouts: bool) -> String {
     let layout = if layouts {
         "The engine is started again with a setup's layout to measure it, and the setup goes live by starting an engine in the running one's place, never by loading it into a running engine. An engine that cannot start with a layout (its memory does not hold it) fails that setup. The measured step times below are those of the engine's own layout; the simulator applies them to any layout as they are."
     } else {
@@ -235,14 +235,19 @@ fn parse(text: &str) -> anyhow::Result<Setup> {
     Ok(serde_json::from_str(body.trim())?)
 }
 
-async fn propose(client: &anthropic::Client, model: &str, interface: String, prompt: String) -> anyhow::Result<Setup> {
-    let mut params = MessageCreateParams::new(model, [BetaMessageParam::user(prompt)], 16000).system(interface).thinking(BetaThinkingConfigAdaptive::new());
+/// One agent's answer to `prompt` under the system text `system`.
+pub async fn ask(client: &anthropic::Client, model: &str, system: String, prompt: String) -> anyhow::Result<String> {
+    let mut params = MessageCreateParams::new(model, [BetaMessageParam::user(prompt)], 16000).system(system).thinking(BetaThinkingConfigAdaptive::new());
     if ["claude-opus-5", "claude-fable-5", "claude-sonnet-5-5"].iter().any(|p| model.starts_with(p)) {
         params = params.add_beta("server-side-fallback-2026-07-01").fallbacks(BetaFallbacksParam::Default);
     }
     let message = client.beta().messages().create(params).await?;
     anyhow::ensure!(message.stop_reason != Some(BetaStopReason::Refusal), "the model declined: {:?}", message.stop_details);
-    parse(&message.text())
+    Ok(message.text())
+}
+
+async fn propose(client: &anthropic::Client, model: &str, interface: String, prompt: String) -> anyhow::Result<Setup> {
+    parse(&ask(client, model, interface, prompt).await?)
 }
 
 /// Replays `setup`; a setup that is refused or fails gets no score and its reason.
