@@ -30,7 +30,7 @@ use insystem_kvkey::BlockHash;
 
 use crate::kv::Fate;
 use crate::kvcache::{KvCache, Tables, NULL_BLOCK};
-use crate::setup::{PartFacts, Plan, PlanRow, Policy, RequestFacts, RowFacts, StepFacts, Values, MAX_LEFT_OUT, MAX_PARTS, MAX_PLAN_PREEMPTIONS, MAX_PLAN_WAITING, MAX_WAITED_STEPS};
+use crate::setup::{PartFacts, Plan, PlanRow, Policy, RequestFacts, RowFacts, StepFacts, Values, MAX_LEFT_OUT, MAX_PARTS, MIN_PROMPT_SHARE, MAX_PLAN_PREEMPTIONS, MAX_PLAN_WAITING, MAX_WAITED_STEPS};
 use crate::kvstats::{Ghost, KvStats};
 use crate::request::{Constraint, FinishReason, Request, RequestId, RequestOutput, SamplingParams};
 use crate::step::{Load, NewSeq, Sampling, SeqStep, StepDelta, StepResult};
@@ -946,6 +946,7 @@ impl Scheduler {
         if !hit.loads.is_empty() {
             // The store extends the prefix: load it this step, compute from the next.
             let mut s = self.waiting.pop_front().unwrap();
+            s.ran = self.passes;
             // Counted once the load succeeds; a failed one is admitted, and counted, again.
             s.lookup = Some(self.tally_lookup(&s.prefix_hashes, hashes.len(), &hit.loads));
             self.admitted.push(s.id);
@@ -983,6 +984,7 @@ impl Scheduler {
             return false;
         }
         let mut s = self.waiting.pop_front().unwrap();
+        s.ran = self.passes;
         let t = self.tally_lookup(&s.prefix_hashes, hashes.len(), &[]);
         self.count_lookup(t);
         self.admitted.push(s.id);
@@ -1073,6 +1075,13 @@ impl Scheduler {
                 self.preempt(i);
             }
         }
+        // An overdue waiting request is admitted before the plan's rows take the step's tokens.
+        if facts.waited_steps >= MAX_WAITED_STEPS || facts.steps_since_admission >= MAX_WAITED_STEPS {
+            p.promised = self.running.iter().chain(&self.loading).map(|s| self.promised(s)).sum();
+            if self.may_admit(p) {
+                self.admit_front(p, (facts.max_step_tokens / MIN_PROMPT_SHARE).max(1));
+            }
+        }
         let left_out: Vec<PlanRow> = self.running.iter().filter(|s| self.passes - s.ran > MAX_LEFT_OUT).map(|s| PlanRow { id: s.id, tokens: usize::MAX, drafts: 0 }).collect();
         for want in left_out.into_iter().chain(plan.run) {
             let Some(i) = self.running.iter().position(|s| s.id == want.id) else { continue };
@@ -1086,10 +1095,6 @@ impl Scheduler {
             }
         }
         p.promised = self.running.iter().chain(&self.loading).map(|s| self.promised(s)).sum();
-        let overdue = facts.waited_steps >= MAX_WAITED_STEPS || facts.steps_since_admission >= MAX_WAITED_STEPS;
-        if overdue && self.may_admit(p) {
-            self.admit_front(p, usize::MAX);
-        }
         for want in plan.admit {
             if !self.may_admit(p) {
                 break;
@@ -1959,6 +1964,45 @@ mod tests {
             let outs = run(&mut s, &mut x, 3);
             assert_eq!(tokens_of(&outs, 1).len(), 40);
         }
+    }
+
+    #[test]
+    fn a_request_a_plan_admits_is_given_what_the_plan_says() {
+        let mut s = sched(64, 16, 0);
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        scripted(&mut s, "fn plan(f, running, waiting) { let run = []; for r in running { run.push(#{id: r.id, tokens: 3}); } let admit = []; for w in waiting { admit.push(#{id: w.id, tokens: 3}); } #{run: run, admit: admit} }");
+        s.passes = 2 * MAX_LEFT_OUT;
+        s.add(req(1, 12, 1)).unwrap();
+        for _ in 0..3 {
+            let d = s.schedule();
+            assert_eq!(d.seqs[0].num_tokens, 3);
+            x.submit(&d);
+            s.update(&x.wait()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_plan_that_spends_every_step_cannot_keep_a_request_waiting() {
+        let mut s = sched(4096, 4, 0);
+        let mut x = FakeExec::new(&s, &[KvKind::Full]);
+        // Runs everyone, and admits only while fewer than four run.
+        scripted(&mut s, "fn plan(f, running, waiting) { let run = []; for r in running { run.push(#{id: r.id}); } let admit = []; if running.len() < 4 { for w in waiting { admit.push(#{id: w.id}); } } #{run: run, admit: admit} }");
+        for id in 1..=4 {
+            s.add(req(id, 2, 600)).unwrap();
+        }
+        let mut step = |s: &mut Scheduler| {
+            let d = s.schedule();
+            x.submit(&d);
+            s.update(&x.wait()).unwrap();
+        };
+        while s.num_running() < 4 {
+            step(&mut s);
+        }
+        s.add(req(5, 2, 4)).unwrap();
+        for _ in 0..MAX_WAITED_STEPS + 4 {
+            step(&mut s);
+        }
+        assert_eq!((s.num_running(), s.num_waiting()), (5, 0));
     }
 
     /// A request others keep being admitted ahead of goes to the front in the end.
