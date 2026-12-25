@@ -28,6 +28,7 @@ for name, lines in [("chat", chat(96)), ("batch", batch(96))]:
 
 values = lambda **v: {"admit_every": 1, "prompt_tokens": None, "drafts": 0, "step_tokens": None, "reserve_tokens": None, **v}
 seeds = {
+    "no-reserve": {"values": values(reserve_tokens=0)},
     "small-prompts": {"values": values(prompt_tokens=512)},
     "rare-admit": {"values": values(admit_every=8, prompt_tokens=2048)},
     "small-steps": {"values": values(admit_every=2, step_tokens=1024)},

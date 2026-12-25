@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The engine check on a GPU, run from the engine tree: bench/gpu-check/run.sh A|C1|C2. Results in bench/gpu-check/out.
 #   A   the engine before the fixes (bench/gpu-check/old, a `git archive` of that commit) against this one,
-#       on a cache too small for the batch traffic with three steps in flight
+#       on a cache too small for the batch traffic with three steps in flight, with and without room kept for answers
 #   C1, C2  every seed setup scored by the simulator and measured on the engine, on chat and batch traffic
 # DEVICE=cpu MODEL=DIR BLOCK=N runs it without a GPU on a small model.
 set -u
@@ -62,7 +62,7 @@ case $1 in
       bin=$NEW
       [ $which = old ] && bin=$OLD
       if serve "$bin" "A-$which" --kv-cache-gb "${CACHE_GB:-2}" --pipeline-depth 3; then
-        search "$bin" "A-$which" batch.jsonl
+        search "$bin" "A-$which" batch.jsonl --seed seed-no-reserve.json
         curl -s "$URL/metrics" | grep -i -E "preempt|stall" >"metrics-A-$which.txt"
         stop
       else
