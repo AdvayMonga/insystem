@@ -4,3 +4,4 @@ target/
 __pycache__/
 /kernels/build/
 /customers/
+/bench/gpu-check/out/
