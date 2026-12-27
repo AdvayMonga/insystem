@@ -46,14 +46,15 @@ pub struct BytesArgs {
     /// modelled time (as `replay --decode-step`).
     #[arg(long, value_delimiter = ',', value_parser = crate::replay::parse_step)]
     pub bytes_decode_step: Vec<(usize, f64)>,
-    /// `--device bytes`: measured seconds per prompt token, in place of the modelled time.
-    #[arg(long)]
-    pub bytes_prefill_token_s: Option<f64>,
+    /// `--device bytes`: measured times prompt tokens add to a step, `tokens:seconds` each, in
+    /// place of the modelled time (as `replay --prompt-step`).
+    #[arg(long, value_delimiter = ',', value_parser = crate::replay::parse_step)]
+    pub bytes_prompt_step: Vec<(usize, f64)>,
 }
 
 impl Default for BytesArgs {
     fn default() -> Self {
-        Self { bytes_flops_per_s: 400e12, bytes_hbm_bytes_per_s: 3e12, bytes_step_s: 0.008, bytes_decode_step: Vec::new(), bytes_prefill_token_s: None }
+        Self { bytes_flops_per_s: 400e12, bytes_hbm_bytes_per_s: 3e12, bytes_step_s: 0.008, bytes_decode_step: Vec::new(), bytes_prompt_step: Vec::new() }
     }
 }
 
@@ -70,8 +71,7 @@ impl BytesArgs {
             hbm_bytes_per_s: self.bytes_hbm_bytes_per_s,
             link_bytes_per_s: f64::INFINITY,
             decode_step: self.bytes_decode_step.clone(),
-            mixed_step: Vec::new(),
-            prefill_token_s: self.bytes_prefill_token_s,
+            prompt_step: self.bytes_prompt_step.clone(),
             draft_shapes: Vec::new(),
         }
     }

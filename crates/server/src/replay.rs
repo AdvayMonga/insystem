@@ -153,14 +153,10 @@ pub struct CostModel {
     /// their modelled time.
     #[arg(long, value_delimiter = ',', value_parser = parse_step)]
     pub decode_step: Vec<(usize, f64)>,
-    /// Measured times of steps that decode and prefill together, by one-token sequences, as
-    /// `--decode-step`; such a step costs this plus the modelled time of its prefill tokens.
+    /// Measured times a step's prompt tokens add to it, as `--decode-step`, in place of their
+    /// modelled time.
     #[arg(long, value_delimiter = ',', value_parser = parse_step)]
-    pub mixed_step: Vec<(usize, f64)>,
-    /// Measured time of one prompt token, seconds: prompt tokens cost this each, in place of
-    /// their modelled time.
-    #[arg(long)]
-    pub prefill_token_s: Option<f64>,
+    pub prompt_step: Vec<(usize, f64)>,
     /// Measured drafts, as the workload profile counts them: `[l * 9 + r]` drafts of `l` tokens
     /// whose first `r` were right. Empty: rows take no drafts.
     #[arg(skip)]
@@ -194,16 +190,18 @@ impl CostModel {
             kv_read += ctx * self.kv_bytes_per_token;
         }
         let moved = (d.loads.len() + d.saves.len()) as f64 * block_size as f64 * self.kv_bytes_per_token;
-        let modelled = match self.prefill_token_s {
-            Some(t) => plan.seqs.iter().enumerate().filter(|(i, _)| !decodes(*i)).map(|(_, s)| s.q_len as f64 * t).sum(),
-            None if rows == plan.seqs.len() => 0.0,
-            None => (if decoding > 0 { 0.0 } else { self.step_s }) + flops / self.flops_per_s + kv_read / self.hbm_bytes_per_s,
+        let prompt = plan.seqs.iter().enumerate().filter(|(i, _)| !decodes(*i)).map(|(_, s)| s.q_len as usize).sum::<usize>();
+        let modelled = if !self.prompt_step.is_empty() {
+            Self::lookup(&self.prompt_step, prompt)
+        } else if rows == plan.seqs.len() {
+            0.0
+        } else {
+            (if decoding > 0 { 0.0 } else { self.step_s }) + flops / self.flops_per_s + kv_read / self.hbm_bytes_per_s
         };
-        let mixed = rows > 0 && rows < plan.seqs.len() && !self.mixed_step.is_empty();
-        modelled + Self::lookup(if mixed { &self.mixed_step } else { &self.decode_step }, decoding) + moved / self.link_bytes_per_s
+        modelled + Self::lookup(&self.decode_step, decoding) + moved / self.link_bytes_per_s
     }
 
-    /// The time `table` gives a step of `rows` decode tokens: on the line between the listed
+    /// The time `table` gives `rows` tokens: on the line between the listed
     /// sizes around it; the smallest size's time below it; past the largest, in proportion.
     fn lookup(table: &[(usize, f64)], rows: usize) -> f64 {
         if rows == 0 {
@@ -854,6 +852,14 @@ mod tests {
         assert_eq!(CostModel::lookup(&cost.decode_step, 9), 0.005);
         assert!((CostModel::lookup(&cost.decode_step, 40) - 0.0125).abs() < 1e-12);
         assert_eq!(CostModel::lookup(&cost.decode_step, 128), 0.04);
+    }
+
+    #[test]
+    fn prompt_tokens_split_over_two_steps_cost_more_than_in_one() {
+        let cost = Cli::parse_from(["x", "--prompt-step", "22:0.007,1000:0.1"]).cost;
+        let one = |n| CostModel::lookup(&cost.prompt_step, n);
+        assert_eq!(one(11), 0.007);
+        assert!(one(64) + one(64) > one(128) + 0.004);
     }
 
     #[test]

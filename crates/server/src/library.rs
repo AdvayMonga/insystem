@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use insystem_core::profile::bucket_rows;
+use insystem_core::profile::{bucket_rows, PROMPT_BUCKETS, PROMPT_DECODES};
 use insystem_core::{Layout, Setup, WorkloadProfile};
 use serde::{Deserialize, Serialize};
 
@@ -30,10 +30,10 @@ use crate::target::{Score, Target};
 pub struct Cost {
     /// Seconds of a step that only decodes, by its decode tokens: the mean of each size measured.
     pub decode_step: Vec<(usize, f64)>,
-    /// Seconds a step that also computes prompt tokens takes before those tokens' own time.
-    pub mixed_step: Vec<(usize, f64)>,
-    /// Seconds one prompt token adds to a step.
-    pub prefill_token_s: Option<f64>,
+    /// Seconds a step's prompt tokens add to it, by how many they are: the mean of each size
+    /// measured.
+    #[serde(default)]
+    pub prompt_step: Vec<(usize, f64)>,
     /// The drafts measured, as the workload profile counts them.
     #[serde(default)]
     pub draft_shapes: Vec<u64>,
@@ -44,24 +44,26 @@ impl Cost {
     pub fn learned(window: &WorkloadProfile, lifetime: &WorkloadProfile) -> Self {
         let mean = |count: &[u64], seconds: &[f64], b: usize| (count.get(b).copied().unwrap_or(0) > 0).then(|| seconds[b] / count[b] as f64);
         let pure = |b: usize| mean(&window.pure_count, &window.pure_seconds, b).or_else(|| mean(&lifetime.pure_count, &lifetime.pure_seconds, b));
-        let token = |p: &WorkloadProfile| {
-            if p.prefill_tokens > 0 {
-                return Some(p.prefill_seconds / p.prefill_tokens as f64);
-            }
-            // With no step of prompt tokens alone: what they added to steps that also decoded.
-            let (mut added, mut tokens) = (0.0, 0.0);
-            for b in 0..p.mixed_count.len() {
-                if let (Some(base), true) = (pure(b), p.mixed_count[b] > 0) {
-                    added += p.mixed_seconds[b] - base * p.mixed_count[b] as f64;
-                    tokens += p.mixed_tokens[b];
+        // What the prompt tokens of bucket `t` added to their steps: the steps' time less that of
+        // the decode tokens beside them.
+        let prompt = |p: &WorkloadProfile, t: usize| {
+            let (mut n, mut added, mut tokens) = (0u64, 0.0, 0u64);
+            for d in 0..PROMPT_DECODES {
+                let c = d * PROMPT_BUCKETS + t;
+                let count = p.prompt_count.get(c).copied().unwrap_or(0);
+                let base = if d == 0 { Some(0.0) } else { pure(d - 1) };
+                if let (Some(base), true) = (base, count > 0) {
+                    n += count;
+                    added += p.prompt_seconds[c] - base * count as f64;
+                    tokens += p.prompt_tokens[c];
                 }
             }
-            (tokens > 0.0).then(|| (added / tokens).max(0.0))
+            (n > 0).then(|| ((tokens as f64 / n as f64).round().max(1.0) as usize, (added / n as f64).max(0.0)))
         };
-        let prefill_token_s = token(window).or_else(|| token(lifetime));
+        let prompt_step = (0..PROMPT_BUCKETS).filter_map(|t| prompt(window, t).or_else(|| prompt(lifetime, t))).collect();
         let buckets = window.pure_count.len().max(lifetime.pure_count.len());
         let draft_shapes = [window, lifetime].into_iter().map(|p| &p.draft_shapes).find(|s| s.iter().any(|&n| n > 0)).cloned().unwrap_or_default();
-        let mut cost = Cost { prefill_token_s, draft_shapes, ..Default::default() };
+        let mut cost = Cost { prompt_step, draft_shapes, ..Default::default() };
         // The mean decode tokens of the steps counted in a bucket, or the most it holds.
         let rows = |sum: &[u64], count: &[u64], b: usize| match sum.get(b) {
             Some(&s) if s > 0 => (s as f64 / count[b] as f64).round().max(1.0) as usize,
@@ -71,12 +73,6 @@ impl Cost {
             if let Some(t) = pure(b) {
                 let p = if window.pure_count.get(b).copied().unwrap_or(0) > 0 { window } else { lifetime };
                 cost.decode_step.push((rows(&p.pure_rows, &p.pure_count, b), t));
-            }
-            let mixed = [window, lifetime].into_iter().find(|p| p.mixed_count.get(b).copied().unwrap_or(0) > 0);
-            if let Some(p) = mixed {
-                let n = p.mixed_count[b] as f64;
-                let base = p.mixed_seconds[b] / n - prefill_token_s.unwrap_or(0.0) * p.mixed_tokens[b] / n;
-                cost.mixed_step.push((rows(&p.mixed_rows, &p.mixed_count, b), base.max(pure(b).unwrap_or(0.0))));
             }
         }
         cost
@@ -97,8 +93,7 @@ pub fn sim_args(facts: &EngineFacts, cost: &Cost, layout: &Layout) -> ReplayArgs
     a.disk_tokens = facts.disk_tokens;
     a.pipeline_depth = facts.pipeline_depth;
     a.cost.decode_step = cost.decode_step.clone();
-    a.cost.mixed_step = cost.mixed_step.clone();
-    a.cost.prefill_token_s = cost.prefill_token_s;
+    a.cost.prompt_step = cost.prompt_step.clone();
     a.cost.draft_shapes = cost.draft_shapes.clone();
     a
 }
@@ -247,7 +242,7 @@ mod tests {
 
     fn entry(name: &str, admit_every: usize) -> Entry {
         let facts = EngineFacts { max_num_seqs: 64, max_num_batched_tokens: 512, max_model_len: 4096, decode_reserve_tokens: 64, kv_tokens: 200_000, store_tokens: 0, disk_tokens: 0, block_size: 16, vocab_size: 1000, pipeline_depth: 1, kv_bytes_per_token: 0 };
-        let cost = Cost { decode_step: vec![(1, 0.002), (64, 0.008)], mixed_step: vec![(64, 0.02)], prefill_token_s: Some(0.0001), draft_shapes: vec![] };
+        let cost = Cost { decode_step: vec![(1, 0.002), (64, 0.008)], prompt_step: vec![(100, 0.012), (1000, 0.1)], draft_shapes: vec![] };
         Entry { setup: Setup { name: name.into(), values: Values { admit_every, ..Default::default() }, ..Default::default() }, score: None, facts, cost }
     }
 
@@ -259,12 +254,16 @@ mod tests {
         l.record_shape(60, 0, 0.5);
         l.record_shape(3, 0, 0.004);
         l.record_shape(0, 1000, 0.1);
+        l.record_shape(0, 20, 0.006);
+        l.record_shape(0, 24, 0.008);
         let c = Cost::learned(&w, &l);
         assert_eq!(c.decode_step, vec![(3, 0.004), (60, 0.010)]);
-        // With no step of prompt tokens alone, their time is what they added to mixed steps.
-        assert!((c.prefill_token_s.unwrap() - 0.0002).abs() < 1e-12);
-        assert!((c.mixed_step[0].1 - 0.010).abs() < 1e-12 && c.mixed_step[0].0 == 60);
-        assert_eq!(Cost::learned(&l, &l).prefill_token_s, Some(0.0001));
+        // Prompt tokens cost what they added to their steps, each size apart: 22 of them 7 ms,
+        // 100 beside 60 decode tokens 20 ms, 1000 of them 100 ms.
+        assert_eq!(c.prompt_step.iter().map(|s| s.0).collect::<Vec<_>>(), vec![22, 100, 1000]);
+        for (got, want) in c.prompt_step.iter().zip([0.007, 0.020, 0.1]) {
+            assert!((got.1 - want).abs() < 1e-12);
+        }
     }
 
     #[test]
