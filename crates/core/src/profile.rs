@@ -29,31 +29,21 @@ pub struct WorkloadProfile {
     /// were right and no more.
     #[serde(default)]
     pub draft_shapes: Vec<u64>,
-    /// Per bucket of decode tokens: steps that only decoded, and steps that also computed prompt
-    /// tokens, with their total times.
+    /// Per bucket of decode tokens: steps that only decoded, their total time and decode tokens.
     #[serde(default)]
     pub pure_count: Vec<u64>,
     #[serde(default)]
     pub pure_seconds: Vec<f64>,
     #[serde(default)]
-    pub mixed_count: Vec<u64>,
-    #[serde(default)]
-    pub mixed_seconds: Vec<f64>,
-    /// Per bucket, the prompt tokens of the steps that also computed some.
-    #[serde(default)]
-    pub mixed_tokens: Vec<f64>,
-    /// Per bucket, the decode tokens of the steps that only decoded, and of the others.
-    #[serde(default)]
     pub pure_rows: Vec<u64>,
+    /// Steps that computed prompt tokens, at `prompt_cell(decode, tokens)`: their count, total
+    /// time and prompt tokens.
     #[serde(default)]
-    pub mixed_rows: Vec<u64>,
-    /// Steps that computed prompt tokens and decoded nothing: their count, time and tokens.
+    pub prompt_count: Vec<u64>,
     #[serde(default)]
-    pub prefill_count: u64,
+    pub prompt_seconds: Vec<f64>,
     #[serde(default)]
-    pub prefill_seconds: f64,
-    #[serde(default)]
-    pub prefill_tokens: u64,
+    pub prompt_tokens: Vec<u64>,
     /// Steps scheduled with sequences decoding: their decode rows, the requests they admitted,
     /// the prompt tokens of those, and how many also carried a prompt already under way.
     #[serde(default)]
@@ -73,6 +63,17 @@ pub fn bucket_rows(b: usize) -> usize {
     1 << b
 }
 
+/// Decode sizes the prompt steps are kept apart by: none, then each bucket of decode tokens.
+pub const PROMPT_DECODES: usize = BUCKETS + 1;
+/// Buckets of prompt tokens the prompt steps are kept apart by.
+pub const PROMPT_BUCKETS: usize = BUCKETS;
+
+/// Where a step of `decode` decode tokens and `tokens` prompt tokens is counted.
+pub fn prompt_cell(decode: usize, tokens: usize) -> usize {
+    let d = if decode == 0 { 0 } else { bucket(decode).min(BUCKETS - 1) + 1 };
+    d * PROMPT_BUCKETS + bucket(tokens).min(PROMPT_BUCKETS - 1)
+}
+
 fn bucket(rows: usize) -> usize {
     (usize::BITS - rows.max(1).saturating_sub(1).leading_zeros()) as usize
 }
@@ -88,14 +89,10 @@ impl WorkloadProfile {
             draft_shapes: vec![0; (MAX_DRAFTS + 1) * (MAX_DRAFTS + 1)],
             pure_count: vec![0; BUCKETS],
             pure_seconds: vec![0.0; BUCKETS],
-            mixed_count: vec![0; BUCKETS],
-            mixed_seconds: vec![0.0; BUCKETS],
-            mixed_tokens: vec![0.0; BUCKETS],
             pure_rows: vec![0; BUCKETS],
-            mixed_rows: vec![0; BUCKETS],
-            prefill_count: 0,
-            prefill_seconds: 0.0,
-            prefill_tokens: 0,
+            prompt_count: vec![0; PROMPT_DECODES * PROMPT_BUCKETS],
+            prompt_seconds: vec![0.0; PROMPT_DECODES * PROMPT_BUCKETS],
+            prompt_tokens: vec![0; PROMPT_DECODES * PROMPT_BUCKETS],
             schedules: 0,
             decode_rows: 0,
             admitted: 0,
@@ -114,25 +111,29 @@ impl WorkloadProfile {
     /// A step of `decode` decode tokens (one per row, and its drafts) and `prefill_tokens` prompt
     /// tokens that took `seconds`.
     pub fn record_shape(&mut self, decode: usize, prefill_tokens: usize, seconds: f64) {
-        if decode == 0 {
-            if prefill_tokens > 0 {
-                self.prefill_count += 1;
-                self.prefill_seconds += seconds;
-                self.prefill_tokens += prefill_tokens as u64;
+        if prefill_tokens > 0 {
+            let cells = PROMPT_DECODES * PROMPT_BUCKETS;
+            if self.prompt_count.len() < cells {
+                self.prompt_count.resize(cells, 0);
+                self.prompt_seconds.resize(cells, 0.0);
+                self.prompt_tokens.resize(cells, 0);
             }
+            let c = prompt_cell(decode, prefill_tokens);
+            self.prompt_count[c] += 1;
+            self.prompt_seconds[c] += seconds;
+            self.prompt_tokens[c] += prefill_tokens as u64;
+            return;
+        }
+        if decode == 0 {
             return;
         }
         let b = bucket(decode).min(BUCKETS - 1);
-        let (count, time, rows) = if prefill_tokens == 0 { (&mut self.pure_count, &mut self.pure_seconds, &mut self.pure_rows) } else { (&mut self.mixed_count, &mut self.mixed_seconds, &mut self.mixed_rows) };
-        count[b] += 1;
-        time[b] += seconds;
-        if rows.len() < BUCKETS {
-            rows.resize(BUCKETS, 0);
+        self.pure_count[b] += 1;
+        self.pure_seconds[b] += seconds;
+        if self.pure_rows.len() < BUCKETS {
+            self.pure_rows.resize(BUCKETS, 0);
         }
-        rows[b] += decode as u64;
-        if prefill_tokens > 0 {
-            self.mixed_tokens[b] += prefill_tokens as f64;
-        }
+        self.pure_rows[b] += decode as u64;
     }
 
     /// A step scheduled with `decode` rows that admitted `admitted` requests computing `tokens`
@@ -184,20 +185,18 @@ impl WorkloadProfile {
         each(&mut self.draft_shapes, &other.draft_shapes);
         each(&mut self.pure_count, &other.pure_count);
         each(&mut self.pure_seconds, &other.pure_seconds);
-        each(&mut self.mixed_count, &other.mixed_count);
-        each(&mut self.mixed_seconds, &other.mixed_seconds);
-        each(&mut self.mixed_tokens, &other.mixed_tokens);
-        for (mine, theirs) in [(&mut self.pure_rows, &other.pure_rows), (&mut self.mixed_rows, &other.mixed_rows)] {
+        for (mine, theirs) in [(&mut self.pure_rows, &other.pure_rows), (&mut self.prompt_count, &other.prompt_count), (&mut self.prompt_tokens, &other.prompt_tokens)] {
             if mine.len() < theirs.len() {
                 mine.resize(theirs.len(), 0);
             }
             each(mine, theirs);
         }
+        if self.prompt_seconds.len() < other.prompt_seconds.len() {
+            self.prompt_seconds.resize(other.prompt_seconds.len(), 0.0);
+        }
+        each(&mut self.prompt_seconds, &other.prompt_seconds);
         self.decode_steps += other.decode_steps;
         self.decode_seqs += other.decode_seqs;
-        self.prefill_count += other.prefill_count;
-        self.prefill_seconds += other.prefill_seconds;
-        self.prefill_tokens += other.prefill_tokens;
         self.schedules += other.schedules;
         self.decode_rows += other.decode_rows;
         self.admitted += other.admitted;
@@ -226,10 +225,15 @@ mod tests {
         p.record_shape(60, 0, 0.012);
         p.record_shape(64, 100, 0.030);
         p.record_shape(0, 512, 0.040);
-        assert_eq!((p.pure_count[6], p.mixed_count[6]), (2, 1));
+        assert_eq!(p.pure_count[6], 2);
         assert!((p.pure_seconds[6] - 0.022).abs() < 1e-12);
-        assert_eq!(p.mixed_tokens[6], 100.0);
-        assert_eq!((p.prefill_count, p.prefill_tokens, p.prefill_seconds), (1, 512, 0.040));
+        let (beside, alone) = (prompt_cell(64, 100), prompt_cell(0, 512));
+        assert_eq!((p.prompt_count[beside], p.prompt_tokens[beside], p.prompt_seconds[beside]), (1, 100, 0.030));
+        assert_eq!((p.prompt_count[alone], p.prompt_tokens[alone], p.prompt_seconds[alone]), (1, 512, 0.040));
+        let mut sum = WorkloadProfile::default();
+        sum.add(&p);
+        sum.add(&p);
+        assert_eq!((sum.prompt_count[alone], sum.prompt_tokens[alone], sum.prompt_seconds[alone]), (2, 1024, 0.080));
         p.record_schedule(64, 2, 30, true);
         assert_eq!((p.schedules, p.decode_rows, p.admitted, p.admitted_tokens, p.continuing), (1, 64, 2, 30, 1));
         // A repeating text is drafted right.
