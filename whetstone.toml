@@ -1,6 +1,9 @@
 # The jobs Whetstone's `lab gpu JOB` runs on a GPU VM, from this repo's root. Results: local/runs/.
 name = "insystem"
 
+[vm]
+usd_per_hour = 3.0   # Nebius H200 spot in eu-north1 on 2026-12-28; the spot price moves
+
 [setup]
 script = "tools/gpu-setup.sh openai/gpt-oss-20b"
 

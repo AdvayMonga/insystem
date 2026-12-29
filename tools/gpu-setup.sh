@@ -32,7 +32,7 @@ venv() {   # venv NAME PACKAGES...: one isolated environment per tool, so their 
 echo "== baselines and client"
 venv vllm vllm
 venv sglang "sglang[all]"
-venv aiperf aiperf huggingface_hub
+venv aiperf aiperf huggingface_hub "pyarrow<27"   # pyarrow 27 fails to load the AgentX traces
 for v in vllm sglang aiperf; do echo "$v: $("$HOME/venvs/$v/bin/python" -c "import importlib.metadata as m; print(m.version('$v'))")"; done
 
 echo "== model $MODEL"
