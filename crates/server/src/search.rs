@@ -4,6 +4,8 @@
 //! traffic and the target, and from what every setup tried so far scored. Each proposal is
 //! compiled and replayed in the simulator. The best of them are then served on a real engine
 //! (`--gate`), after a tenth of the traffic to warm it and beside the setup that engine runs now.
+//! Each setup served there is also replayed in the simulator on the traffic the engine recorded
+//! under it (`replayed`), which is kept in the library.
 //! The winner there is saved to the library with the traffic as the engine recorded it: a
 //! proposal that beat the engine's own setup by `--gate-margin`, else the engine's own. Without `--gate` the
 //! search prints what the simulator found and saves nothing.
@@ -18,7 +20,7 @@ use insystem_core::{Layout, Policy, Setup, BLOCK_FACTS, PART_FACTS, REQUEST_FACT
 use serde_json::{json, Value};
 
 use crate::gate::{Gate, Started};
-use crate::library::{sim_args, Entry, Library, Meta};
+use crate::library::{sim_args, sim_score, Entry, Library, Meta};
 use crate::replay::{self, Session};
 use crate::target::{Score, Target};
 
@@ -376,7 +378,12 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
             None => gate.run(&baseline, sessions.clone(), block, a.concurrency, &format!("{salt}-0"), &target).await?,
         };
         let base_score = base.score.ok_or_else(|| anyhow::anyhow!("the gate finished no request"))?;
-        let mut measured = vec![json!({"setup": baseline.name, "by": "current", "score": base_score})];
+        // What the simulator gives a setup on the traffic the gate served under it, kept in the library.
+        let replayed = |setup: &Setup, run: &crate::gate::Run| {
+            library.keep_measured(if setup.name.is_empty() { "default" } else { &setup.name }, &run.requests, run.facts.block_size)?;
+            sim_score(&replay::recorded(&run.requests), run.facts.block_size, &run.facts, &run.cost, setup, &target)
+        };
+        let mut measured = vec![json!({"setup": baseline.name, "by": "current", "score": base_score, "replayed": replayed(&baseline, &base)?})];
         let mut best: Option<(Setup, Score, crate::gate::Run)> = None;
         for (i, t) in candidates.iter().enumerate() {
             let moved = bench.moves(&t.setup);
@@ -396,7 +403,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
                 Err(e) => return Err(e),
             };
             let Some(score) = run.score else { continue };
-            measured.push(json!({"setup": t.setup.name, "by": t.by, "score": score, "simulated": t.sim}));
+            measured.push(json!({"setup": t.setup.name, "by": t.by, "score": score, "simulated": t.sim, "replayed": replayed(&t.setup, &run)?}));
             if best.as_ref().is_none_or(|b| score.beats(&b.1, 0.0)) {
                 best = Some((t.setup.clone(), score, run));
             }

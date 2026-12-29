@@ -6,6 +6,7 @@
 //! setups/NAME.jsonl    the recording
 //! current              the name of the setup in effect
 //! recordings/T.jsonl   recent traffic kept for a search, with T.json beside it
+//! measured/NAME.jsonl  the traffic a search's gate served under each setup it measured
 //! search-wanted.json   written when the score fell and stayed down
 //! swap-wanted.json     the saved setup an engine should be started with, written when it
 //!                      would serve the traffic better and its layout is not the engine's
@@ -129,6 +130,12 @@ impl Library {
         std::fs::create_dir_all(dir.join("setups"))?;
         std::fs::create_dir_all(dir.join("recordings"))?;
         Ok(Self { dir: dir.to_path_buf() })
+    }
+
+    /// Keeps the traffic a gate served under the setup `name`.
+    pub fn keep_measured(&self, name: &str, recording: &[Recorded], block_size: usize) -> anyhow::Result<()> {
+        std::fs::create_dir_all(self.dir.join("measured"))?;
+        crate::record::write(&self.dir.join("measured").join(format!("{}.jsonl", file_name(name))), recording, block_size)
     }
 
     pub fn dir(&self) -> &Path {
@@ -264,6 +271,17 @@ mod tests {
         for (got, want) in c.prompt_step.iter().zip([0.007, 0.020, 0.1]) {
             assert!((got.1 - want).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn the_traffic_a_gate_served_under_a_setup_is_kept_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("insystem-library-measured-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::open(&dir).unwrap();
+        lib.keep_measured("a b", &recording(3, 0.5), 16).unwrap();
+        let (sessions, block) = replay::load(&dir.join("measured").join("a-b.jsonl"), 0, f64::INFINITY).unwrap();
+        assert_eq!((sessions.len(), block, sessions[2].start), (3, 16, Some(1.0)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
