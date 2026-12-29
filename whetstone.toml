@@ -1,0 +1,13 @@
+# The jobs Whetstone's `lab gpu JOB` runs on a GPU VM, from this repo's root. Results: local/runs/.
+name = "insystem"
+
+[setup]
+script = "tools/gpu-setup.sh openai/gpt-oss-20b"
+
+[jobs.bench]        # AgentX, quick tier, on an H200 (sm_90a)
+run = "export PATH=/usr/local/cuda/bin:$PATH && cargo build -q --release --locked --bin insystem && tools/build-kernels.sh sm_90a ~/kernels/sm_90a && ~/venvs/aiperf/bin/python bench/run.py insystem --out local/bench"
+fetch = "local/bench"
+
+[jobs.gpu-check]    # every seed setup, simulator against the engine
+run = "bench/gpu-check/run.sh C1"
+fetch = "bench/gpu-check/out"
