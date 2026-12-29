@@ -59,5 +59,5 @@ Decode costs are the same under every setup, and prompt costs agree within 10% e
 `rare-admit`.
 
 Across the three GPU runs of this date the default setup scored 2236, 2235 and 2236 on chat and `rare-admit`
-2211, 2207 and 2204. The simulator's own run is within 2.5% of the GPU's throughput for every setup, and
-the chat setups other than `small-prompts` are within 1.5% of each other on the GPU.
+2211, 2207 and 2204. The simulator's own run is within 3.6% of the GPU's throughput for every chat setup, and
+the chat setups other than `small-prompts` are within 1.6% of each other on the GPU.
