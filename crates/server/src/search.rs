@@ -383,7 +383,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
             library.keep_measured(if setup.name.is_empty() { "default" } else { &setup.name }, &run.requests, run.facts.block_size)?;
             sim_score(&replay::recorded(&run.requests), run.facts.block_size, &run.facts, &run.cost, setup, &target)
         };
-        let mut measured = vec![json!({"setup": baseline.name, "by": "current", "score": base_score, "replayed": replayed(&baseline, &base)?})];
+        let mut measured = vec![json!({"setup": baseline.name, "by": "current", "score": base_score, "replayed": replayed(&baseline, &base)?, "cost": base.cost})];
         let mut best: Option<(Setup, Score, crate::gate::Run)> = None;
         for (i, t) in candidates.iter().enumerate() {
             let moved = bench.moves(&t.setup);
@@ -403,7 +403,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
                 Err(e) => return Err(e),
             };
             let Some(score) = run.score else { continue };
-            measured.push(json!({"setup": t.setup.name, "by": t.by, "score": score, "simulated": t.sim, "replayed": replayed(&t.setup, &run)?}));
+            measured.push(json!({"setup": t.setup.name, "by": t.by, "score": score, "simulated": t.sim, "replayed": replayed(&t.setup, &run)?, "cost": run.cost}));
             if best.as_ref().is_none_or(|b| score.beats(&b.1, 0.0)) {
                 best = Some((t.setup.clone(), score, run));
             }
