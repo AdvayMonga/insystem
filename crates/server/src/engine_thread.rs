@@ -480,6 +480,7 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                 Cmd::SetSetup { setup, reply } => {
                     let fits = if setup.layout.fits(&layout) { Ok(setup) } else { Err(format!("layout: this engine started with {}; a setup with another layout needs an engine started with it", serde_json::json!(layout))) };
                     let applied = fits.and_then(Policy::new).map(|p| {
+                        engine.resize(&p.setup().layout.over(&layout));
                         engine.sched.set_policy(p);
                         version += 1;
                         crate::log::info("setup", serde_json::json!({"version": version, "setup": engine.sched.policy().setup()}));

@@ -108,9 +108,11 @@ impl Bench {
         self.command.is_some() || setup.layout.fits(&self.layout)
     }
 
-    /// Whether measuring `setup` starts the engine again.
+    /// Whether measuring `setup` starts the engine again: its layout is not the one the engine
+    /// was started with, nor one an engine started with its own sizes takes while it runs.
     fn moves(&self, setup: &Setup) -> bool {
-        self.command.is_some() && self.started.as_ref() != Some(&setup.layout)
+        let live = self.started == Some(Layout::default()) && setup.layout.fits(&self.layout);
+        self.command.is_some() && self.started != Some(setup.layout) && !live
     }
 
     /// Makes the engine one that takes `setup`, starting it again with the setup's layout when
@@ -155,9 +157,9 @@ struct Attempt {
 /// given; `layouts` says whether a setup may name a layout other than the engine's.
 pub fn interface(layouts: bool) -> String {
     let layout = if layouts {
-        "The engine is started again with a setup's layout to measure it, and the setup goes live by starting an engine in the running one's place, never by loading it into a running engine. An engine that cannot start with a layout (its memory does not hold it) fails that setup. The measured step times below are those of the engine's own layout; the simulator applies them to any layout as they are."
+        "A layout whose max_num_seqs, max_num_batched_tokens and pipeline_depth are at most the engine's own and whose kv_tokens and store_tokens are null is loaded into the running engine. For any other layout the engine is started again to measure it, and the setup goes live by starting an engine in the running one's place. An engine that cannot start with a layout (its memory does not hold it) fails that setup. The measured step times below are those of the engine's own layout; the simulator applies them to any layout as they are."
     } else {
-        "The engine in this search cannot be started again: leave every layout field null, or the setup is refused."
+        "The engine in this search cannot be started again: a setup is refused unless its max_num_seqs, max_num_batched_tokens and pipeline_depth are null or at most the engine's own, and its kv_tokens and store_tokens are null."
     };
     let list = |facts: &[(&str, &str)]| facts.iter().map(|(name, text)| format!("- {name}: {}\n", text.trim())).collect::<String>();
     format!(
@@ -169,7 +171,7 @@ A setup is JSON: {{"name": string, "values": {{"admit_every": whole number >= 1,
 - values.drafts: most draft tokens per greedy decode row (n-gram drafts checked by the model in the same step).
 - values.step_tokens: most tokens one step holds, decode rows, their drafts and prompt tokens together; null for max_step_tokens.
 - values.reserve_tokens: output tokens each admitted request is promised KV cache room for; a waiting request is admitted beside running ones only while its whole uncached prompt and this reserve fit next to what they were promised. null for the engine's own.
-- layout: sizes an engine takes when it starts; null keeps the engine's own, listed under Engine sizes. {layout}
+- layout: sizes of the engine; null keeps the engine's own, listed under Engine sizes. {layout}
   - layout.max_num_seqs: most sequences the engine runs. layout.max_num_batched_tokens: most tokens it takes in one step. layout.pipeline_depth: steps it keeps in flight (it plans a step while earlier ones run).
   - layout.kv_tokens: tokens the KV cache holds. layout.store_tokens: tokens the block store holds; 0 is no store. The store takes cached blocks whose room is taken and gives them back to a later request with the same prefix, at the cost of copying them. A token takes kv_bytes_per_token bytes in either, and both come out of the same memory: together they may hold at most the engine's own kv_tokens and store_tokens together. max_num_seqs is at most {seqs}, max_num_batched_tokens 16 to {step}, pipeline_depth 1 to {depth}; a layout outside these is refused.
 - script: Rhai source defining any of these functions. A function it leaves out is answered as described.
@@ -261,7 +263,7 @@ fn simulate(sessions: &[Session], block: usize, meta: &Meta, concurrency: usize,
         return (None, json!({"refused": e}));
     }
     if fixed.is_some_and(|engine| !setup.layout.fits(&engine)) {
-        return (None, json!({"refused": "layout: the engine at the gate cannot be started again, so a setup keeps its layout"}));
+        return (None, json!({"refused": "layout: the engine at the gate cannot be started again, and does not take this layout while it runs"}));
     }
     let mut args = sim_args(&meta.facts, &meta.cost, &setup.layout);
     args.concurrency = concurrency;
@@ -461,7 +463,7 @@ mod tests {
     #[test]
     fn the_interface_names_every_fact_and_function() {
         let text = interface(true);
-        assert!(text.contains("store_tokens") && interface(false).contains("leave every layout field null"));
+        assert!(text.contains("store_tokens") && interface(false).contains("cannot be started again"));
         for (name, _) in STEP_FACTS.iter().chain(REQUEST_FACTS).chain(PART_FACTS).chain(ROW_FACTS).chain(BLOCK_FACTS) {
             assert!(text.contains(&format!("- {name}: ")), "{name}");
         }
