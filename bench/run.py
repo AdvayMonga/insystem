@@ -25,6 +25,7 @@ import resource
 import shlex
 import shutil
 import signal
+import socket
 import statistics
 import subprocess
 import sys
@@ -127,6 +128,13 @@ class Run:
             print(f"# server: {cmd}")
             yield None
             return
+        for _ in range(1200):             # the last point's server may still be draining: it would answer the probe below
+            with socket.socket() as probe:
+                if probe.connect_ex(("127.0.0.1", PORT)) != 0:
+                    break
+            time.sleep(0.25)
+        else:
+            raise SystemExit(f"port {PORT} is still taken after 5 minutes")
         env = {**os.environ, "PATH": f"{HOME}/venvs/{self.a.engine}/bin:{os.environ['PATH']}"}   # engines compile at startup
         with open(log, "a") as f:
             p = subprocess.Popen(cmd, shell=True, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, env=env)
