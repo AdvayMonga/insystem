@@ -294,7 +294,8 @@ impl Values {
     }
 }
 
-/// Sizes an engine takes when it starts; a field left out is the engine's own.
+/// Sizes of an engine; a field left out is the one the engine started with. A running engine
+/// takes step sizes up to its own; the memory sizes are taken only at start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
@@ -316,12 +317,14 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Whether an engine started with `engine` already has every size this layout names.
+    /// Whether an engine started with `engine` takes this layout while it runs: no step size
+    /// above the one it started with, and the memory sizes it started with.
     pub fn fits(&self, engine: &Layout) -> bool {
         let same = |want: Option<usize>, has: Option<usize>| want.is_none() || want == has;
-        same(self.max_num_seqs, engine.max_num_seqs)
-            && same(self.max_num_batched_tokens, engine.max_num_batched_tokens)
-            && same(self.pipeline_depth, engine.pipeline_depth)
+        let within = |want: Option<usize>, has: Option<usize>| want.is_none() || want <= has;
+        within(self.max_num_seqs, engine.max_num_seqs)
+            && within(self.max_num_batched_tokens, engine.max_num_batched_tokens)
+            && within(self.pipeline_depth, engine.pipeline_depth)
             && same(self.kv_tokens, engine.kv_tokens)
             && same(self.store_tokens, engine.store_tokens)
     }
@@ -795,6 +798,8 @@ mod tests {
         let engine = Layout { max_num_seqs: Some(64), max_num_batched_tokens: Some(2048), pipeline_depth: Some(2), kv_tokens: Some(1 << 20), store_tokens: Some(0) };
         assert!(Layout::default().fits(&engine));
         assert!(Layout { max_num_seqs: Some(64), ..Default::default() }.fits(&engine));
+        assert!(Layout { max_num_seqs: Some(8), max_num_batched_tokens: Some(512), pipeline_depth: Some(1), ..Default::default() }.fits(&engine));
+        assert!(!Layout { max_num_seqs: Some(65), ..Default::default() }.fits(&engine) && !Layout { kv_tokens: Some(1 << 19), ..Default::default() }.fits(&engine));
         let bigger = Layout { store_tokens: Some(1 << 18), ..Default::default() };
         assert!(!bigger.fits(&engine));
         assert_eq!(bigger.over(&engine), Layout { store_tokens: Some(1 << 18), ..engine });

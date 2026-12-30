@@ -314,6 +314,13 @@ impl<E: Executor> Engine<E> {
         self.sched.take_events()
     }
 
+    /// Takes the step sizes of `l`: most sequences, a step's tokens and steps in flight.
+    pub fn resize(&mut self, l: &crate::Layout) {
+        self.sched.cfg.max_num_seqs = l.max_num_seqs.unwrap_or(self.sched.cfg.max_num_seqs);
+        self.sched.cfg.max_num_batched_tokens = l.max_num_batched_tokens.unwrap_or(self.sched.cfg.max_num_batched_tokens);
+        self.depth = l.pipeline_depth.unwrap_or(self.depth);
+    }
+
     /// Steps kept in flight.
     pub fn depth(&self) -> usize {
         self.depth

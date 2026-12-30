@@ -886,6 +886,35 @@ mod tests {
     }
 
 
+    /// An engine resized while it runs keeps to the new sizes from its next step.
+    #[test]
+    fn a_running_engine_takes_smaller_step_sizes() {
+        let cost = Cli::parse_from(["x"]).cost;
+        let spec = CacheSpec { block_size: 4, groups: vec![GroupSpec { kind: KvKind::Full, num_blocks: 64 }], store_blocks: 0, disk_blocks: 0, fingerprint: "t".into() };
+        let exec = SimExecutor { rows: Rows::new(4, 1), spec: spec.clone(), cost, clock: 0.0, busy: 0.0, last: 0.0, results: VecDeque::new(), finished_at: 0.0 };
+        let cfg = EngineConfig { max_num_seqs: 4, max_num_batched_tokens: 64, max_model_len: 128, enable_prefix_caching: true, eos_token_ids: vec![], num_speculative_tokens: 0, pipeline_depth: 1, publish_kv_events: false, decode_reserve_tokens: 0, save_finished: false };
+        let mut e = Engine::new(cfg, exec).unwrap();
+        let add = |e: &mut Engine<SimExecutor>, id: u64| e.add_request(Request { id, prompt: (1..=9).map(|t| t + id as u32 * 100).collect(), cache_salt: None, constraint: None, params: SamplingParams { max_tokens: 40, ignore_eos: true, ..Default::default() } }).unwrap();
+        (1..=4).for_each(|id| add(&mut e, id));
+        e.step().unwrap();
+        assert_eq!(e.sched.num_running(), 4);
+        e.resize(&insystem_core::Layout { max_num_seqs: Some(2), max_num_batched_tokens: Some(16), ..Default::default() });
+        (5..=8).for_each(|id| add(&mut e, id));
+        while e.sched.num_running() > 2 {
+            e.step().unwrap();
+        }
+        // The four that waited run two at a time, each step within 16 tokens.
+        let before = e.stats.step_tokens_mixed.sum + e.stats.step_tokens_decode.sum;
+        let steps = e.stats.step_tokens_mixed.counts.iter().chain(&e.stats.step_tokens_decode.counts).sum::<u64>();
+        while e.has_work() {
+            e.step().unwrap();
+            assert!(e.sched.num_running() <= 2);
+        }
+        let after = e.stats.step_tokens_mixed.sum + e.stats.step_tokens_decode.sum;
+        let more = e.stats.step_tokens_mixed.counts.iter().chain(&e.stats.step_tokens_decode.counts).sum::<u64>() - steps;
+        assert!(more > 0 && (after - before) / more as f64 <= 16.0);
+    }
+
     /// With one sequence at a time each request waits for the one before; every wait and
     /// step is recorded, and a prompt sent again computes one token in a mixed step.
     #[test]

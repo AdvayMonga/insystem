@@ -745,13 +745,14 @@ measured.
   send each other back forever), and a failing script falls back to the values. A setup changes when things run and what stays cached, never an
   answer. New decision points are added the same way: facts in, a choice out, a bound in the
   engine.
-- **Layout.** A setup may name sizes an engine takes only when it starts (`Layout`: most
-  sequences, a step's tokens, steps in flight, tokens the cache and the store hold). Nothing is
-  resized in a running engine: an engine started with a setup takes its layout in place of its
-  flags, and refuses to load a setup that names another. The simulator replays a setup on an
-  engine of its layout; the search starts the gate's engine again for each layout it measures
-  (`--gate-command`), so a layout is saved only after an engine really started and served
-  with it. The cache and the store of a layout together stay within what the engine's own
+- **Layout.** A setup may name sizes of the engine (`Layout`: most sequences, a step's
+  tokens, steps in flight, tokens the cache and the store hold). An engine started with a
+  setup takes its layout in place of its flags. A running engine takes the first three from a
+  setup it loads, up to the ones it started with (its buffers are that large); the cache and
+  the store are allocated at start, and it refuses a setup that names other sizes for them.
+  The simulator replays a setup on an engine of its layout; the search starts the gate's
+  engine again for each layout the running one does not take (`--gate-command`), so a layout
+  is saved only after an engine really served with it. The cache and the store of a layout together stay within what the engine's own
   take. A layout goes live by an engine started in the running one's place: when a saved
   setup of another layout beats everything the engine can switch to, the adapt loop writes it
   to `swap-wanted.json` and runs `--swap-command`.
