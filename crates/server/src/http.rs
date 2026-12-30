@@ -42,6 +42,7 @@ pub(crate) struct App {
     pub(crate) metrics: Arc<Metrics>,
     /// Longest sequence, prompt and output, the engine runs.
     pub(crate) max_model_len: usize,
+    vocab_size: usize,
     /// Requests held at once before new ones are answered 429.
     pub(crate) max_in_flight: usize,
     pub(crate) timeout: Option<std::time::Duration>,
@@ -177,6 +178,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     // The server publishes prefix changes at /kv/events.
     let engine = crate::build_engine(&args, true)?;
     let max_model_len = engine.sched.cfg.max_model_len;
+    let vocab_size = engine.exec.spec().vocab_size;
     let spec = engine.exec.spec();
     let grammars = match startup::time("grammars", || codec.as_ref().map(|_| Grammars::new(&text_dir.join("tokenizer.json"), spec.vocab_size, &spec.eos_token_ids))) {
         Some(Ok(g)) => Some(g),
@@ -209,7 +211,7 @@ pub fn serve(mut args: EngineArgs, opts: ServeArgs) -> anyhow::Result<()> {
     // Without a store there is no KV to serve peers.
     let grace = if info.store_blocks > 0 { grace } else { 0 };
     let transfer = Transfer::new(&args.kv_peers, &args.kv_peer_dns, &info, api_key.as_deref(), args.kv_fetch_bytes)?;
-    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, max_in_flight: max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer, target, adapt: status.clone(), library });
+    let app = Arc::new(App { engine, codec, grammars, metrics: Arc::new(Metrics::default()), max_model_len, vocab_size, max_in_flight: max_num_seqs + args.max_queued_requests, timeout: (args.request_timeout_s > 0).then(|| std::time::Duration::from_secs(args.request_timeout_s)), next_id: AtomicU64::new(1), model: names[0].clone(), names, api_key, vllm_metrics: opts.vllm_metrics, draining: AtomicBool::new(false), transfer, target, adapt: status.clone(), library });
     rt.block_on(async move {
         if let Some((cfg, status)) = adapt.zip(status) {
             tokio::spawn(crate::adapt::run(app.engine.clone(), cfg, status));
@@ -685,6 +687,9 @@ async fn run(app: Shared, body: Value, prompt: Vec<u32>, setups: Vec<ChoiceSetup
     let id0 = app.next_id.fetch_add(n as u64, Ordering::Relaxed);
     if prompt.len() >= app.max_model_len {
         return err(StatusCode::BAD_REQUEST, format!("the prompt has {} tokens; this server's context is {}", prompt.len(), app.max_model_len));
+    }
+    if let Some(t) = prompt.iter().find(|&&t| t as usize >= app.vocab_size) {
+        return err(StatusCode::BAD_REQUEST, format!("token {t} is not in this model's vocabulary of {}", app.vocab_size));
     }
     let params = match sampling_params(&body, is_chat, app.max_model_len) {
         Ok(p) => p,
