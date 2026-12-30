@@ -47,7 +47,7 @@ def main():
     rows, stop, lock = [], threading.Event(), threading.Lock()
 
     def session(i):
-        ids = [1000 + i] * 200
+        ids = [100 + i] * 200
         while not stop.is_set():
             body = json.dumps({"prompt": ids, "max_tokens": 16, "temperature": 0}).encode()
             req = urllib.request.Request(f"http://127.0.0.1:{pr}/v1/completions", body, {"content-type": "application/json", "x-session-id": f"s{i}"})
@@ -55,13 +55,13 @@ def main():
             try:
                 with urllib.request.urlopen(req, timeout=60) as r:
                     out = json.load(r)
-                row = (t, 200, len(ids), out["usage"]["prompt_tokens_details"]["cached_tokens"])
-                ids = ids + [2000 + i] * 24
+                row = (t, 200, len(ids), out["usage"]["prompt_tokens_details"]["cached_tokens"], i)
+                ids = ids + [200 + i] * 24
             except Exception as e:
-                row = (t, getattr(e, "code", str(e)), len(ids), 0)
+                row = (t, getattr(e, "code", str(e)), len(ids), 0, i)
             with lock:
                 rows.append(row)
-            if len(ids) > 1500:
+            if len(ids) > 440:
                 ids = ids[:200]
 
     threads = [threading.Thread(target=session, args=(i,)) for i in range(a.sessions)]
@@ -83,14 +83,15 @@ def main():
         for p in (pa, pb):
             f = os.path.join(work, f"engine-{p}.pid")
             if os.path.exists(f):
-                subprocess.run(["kill", open(f).read().strip()])
+                subprocess.run(["kill", "-KILL", open(f).read().strip()], stderr=subprocess.DEVNULL)
     failed = [r for r in rows if r[1] != 200]
-    # A moved session's first request after a swap: its prompt but for the last turn is cached.
+    # A session's first request after a swap, when it is a later turn: all but that turn is cached.
     resumed = 0
     for _, done in swapped:
-        after = [r for r in rows if r[1] == 200 and done <= r[0] < done + 2.0 and r[2] > 200]
-        resumed += sum(r[3] >= r[2] - 64 for r in after)
-    report = {"requests": len(rows), "failed": len(failed), "swaps": len(swapped), "swap_seconds": [round(e - s, 1) for s, e in swapped], "resumed_from_old_kv": resumed, "failures": failed[:5], "logs": work}
+        for i in range(a.sessions):
+            first = next((r for r in sorted(rows) if r[4] == i and r[0] >= done), None)
+            resumed += first is not None and first[2] > 200 and first[3] >= first[2] - 64
+    report = {"requests": len(rows), "failed": len(failed), "swaps": len(swapped), "swap_seconds": [round(e - s, 1) for s, e in swapped], "resumed_from_old_kv": resumed, "failures": [(round(r[0] - swapped[0][0], 2), r[1]) for r in sorted(failed)[:: max(1, len(failed) // 8)]], "logs": work}
     print(json.dumps(report))
     raise SystemExit(1 if failed or resumed == 0 else 0)
 
