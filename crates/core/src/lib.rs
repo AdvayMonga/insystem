@@ -35,5 +35,5 @@ pub use request::{Constraint, FinishReason, Grammar, Request, RequestId, Request
 pub use blockstore::{BlockStore, Located, SharedStore, SlotPool, StoreKind};
 pub use disk::DiskTier;
 pub use rows::{Rows, PLACEHOLDER};
-pub use step::{CacheSpec, Executor, Load, NewSeq, Sampling, SeqResult, SeqStep, StepDelta, StepResult};
+pub use step::{padded, CacheSpec, Executor, Load, NewSeq, Sampling, SeqResult, SeqStep, StepDelta, StepResult};
 pub use store::{BlockCopy, KvEvent, Medium, Moves, StoreHandle, StoreIndex};

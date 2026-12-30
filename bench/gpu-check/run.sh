@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The engine check on a GPU, run from the engine tree: bench/gpu-check/run.sh A|C1|C2. Results in bench/gpu-check/out.
+# The engine check on a GPU, run from the engine tree: bench/gpu-check/run.sh A|C1|C2|D. Results in bench/gpu-check/out.
 #   A   the engine before the fixes (bench/gpu-check/old, a `git archive` of that commit) against this one,
 #       on a cache too small for the batch traffic with three steps in flight, with and without room kept for answers
 #   C1, C2  every seed setup scored by the simulator and measured on the engine, on chat and batch traffic
+#   D   the engine's own decode sizes against one every 4 rows, on chat and batch traffic with 24 in flight
 # DEVICE=cpu MODEL=DIR BLOCK=N runs it without a GPU on a small model.
 set -u
 export PATH="/usr/local/cuda/bin:$HOME/.cargo/bin:$PATH"
@@ -48,7 +49,7 @@ search() { # BIN NAME TRACE SEEDS...
   local bin=$1 name=$2 trace=$3
   shift 3
   rm -rf "lib-$name"
-  timeout 1500 "$bin" search --agents 0 --rounds 0 --traces "$trace" --concurrency 32 --target target.toml --library "lib-$name" --gate "$URL" --gate-top 8 "$@" >"out-$name.json" 2>"out-$name.err"
+  timeout 1500 "$bin" search --agents 0 --rounds 0 --traces "$trace" --concurrency "${CONC:-32}" --target target.toml --library "lib-$name" --gate "$URL" --gate-top 8 "$@" >"out-$name.json" 2>"out-$name.err"
   local rc=$?
   echo "DONE $name rc=$rc $(date +%T)"
   [ $rc = 0 ] || { tail -3 "out-$name.err"; FAILED=1; }
@@ -80,7 +81,22 @@ case $1 in
       FAILED=1
     fi
     ;;
-  *) echo "usage: run.sh A|C1|C2"; exit 2 ;;
+  D)
+    CONC=24
+    for which in own fine; do
+      SIZES=()
+      [ $which = fine ] && SIZES=(--decode-sizes "$(seq -s, 4 4 64 | sed 's/^/1,2,/')")
+      if serve "$NEW" "D-$which" "${SIZES[@]}"; then
+        for w in chat batch; do
+          search "$NEW" "D-$which-$w" "$w.jsonl"
+        done
+        stop
+      else
+        FAILED=1
+      fi
+    done
+    ;;
+  *) echo "usage: run.sh A|C1|C2|D"; exit 2 ;;
 esac
 echo "ALL-DONE $1 $(date +%T)"
 exit $FAILED

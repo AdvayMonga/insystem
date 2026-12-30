@@ -52,6 +52,8 @@ pub struct CudaConfig {
     pub gpu_memory_utilization: f64,
     /// Replay decode steps from CUDA graphs.
     pub cuda_graphs: bool,
+    /// Batch sizes graphs are captured for; `None` takes 1, 2, 4, 8 and every 16th.
+    pub decode_sizes: Option<Vec<usize>>,
     /// Device memory for the block store, which other processes on this machine can map (0: no
     /// store).
     pub kv_store_bytes: usize,
@@ -358,6 +360,10 @@ impl Executor for CudaExecutor {
 
     fn store_mut(&mut self) -> Option<&mut dyn BlockStore> {
         self.block_store.as_mut().map(|s| s as &mut dyn BlockStore)
+    }
+
+    fn decode_sizes(&self) -> Vec<usize> {
+        self.plan.graphs.iter().map(|(b, _)| *b).collect()
     }
 
     fn cache_spec(&self) -> CacheSpec {

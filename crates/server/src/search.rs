@@ -112,7 +112,7 @@ impl Bench {
     /// was started with, nor one an engine started with its own sizes takes while it runs.
     fn moves(&self, setup: &Setup) -> bool {
         let live = self.started == Some(Layout::default()) && setup.layout.fits(&self.layout);
-        self.command.is_some() && self.started != Some(setup.layout) && !live
+        self.command.is_some() && self.started.as_ref() != Some(&setup.layout) && !live
     }
 
     /// Makes the engine one that takes `setup`, starting it again with the setup's layout when
@@ -133,7 +133,7 @@ impl Bench {
         }
         std::fs::write(&self.setup_file, serde_json::to_string(setup)?)?;
         self.process = Some(Started::start(&cmd, Some(&self.setup_file), &self.gate, self.wait).await?);
-        self.started = Some(setup.layout);
+        self.started = Some(setup.layout.clone());
         self.layout = self.gate.layout().await?;
         Ok(true)
     }
@@ -157,9 +157,9 @@ struct Attempt {
 /// given; `layouts` says whether a setup may name a layout other than the engine's.
 pub fn interface(layouts: bool) -> String {
     let layout = if layouts {
-        "A layout whose max_num_seqs, max_num_batched_tokens and pipeline_depth are at most the engine's own and whose kv_tokens and store_tokens are null is loaded into the running engine. For any other layout the engine is started again to measure it, and the setup goes live by starting an engine in the running one's place. An engine that cannot start with a layout (its memory does not hold it) fails that setup. The measured step times below are those of the engine's own layout; the simulator applies them to any layout as they are."
+        "A layout whose max_num_seqs, max_num_batched_tokens and pipeline_depth are at most the engine's own and whose kv_tokens, store_tokens and decode_sizes are null is loaded into the running engine. For any other layout the engine is started again to measure it, and the setup goes live by starting an engine in the running one's place. An engine that cannot start with a layout (its memory does not hold it) fails that setup. The measured step times below are those of the engine's own layout; the simulator applies them to any layout as they are."
     } else {
-        "The engine in this search cannot be started again: a setup is refused unless its max_num_seqs, max_num_batched_tokens and pipeline_depth are null or at most the engine's own, and its kv_tokens and store_tokens are null."
+        "The engine in this search cannot be started again: a setup is refused unless its max_num_seqs, max_num_batched_tokens and pipeline_depth are null or at most the engine's own, and its kv_tokens, store_tokens and decode_sizes are null."
     };
     let list = |facts: &[(&str, &str)]| facts.iter().map(|(name, text)| format!("- {name}: {}\n", text.trim())).collect::<String>();
     format!(
@@ -174,6 +174,7 @@ A setup is JSON: {{"name": string, "values": {{"admit_every": whole number >= 1,
 - layout: sizes of the engine; null keeps the engine's own, listed under Engine sizes. {layout}
   - layout.max_num_seqs: most sequences the engine runs. layout.max_num_batched_tokens: most tokens it takes in one step. layout.pipeline_depth: steps it keeps in flight (it plans a step while earlier ones run).
   - layout.kv_tokens: tokens the KV cache holds. layout.store_tokens: tokens the block store holds; 0 is no store. The store takes cached blocks whose room is taken and gives them back to a later request with the same prefix, at the cost of copying them. A token takes kv_bytes_per_token bytes in either, and both come out of the same memory: together they may hold at most the engine's own kv_tokens and store_tokens together. max_num_seqs is at most {seqs}, max_num_batched_tokens 16 to {step}, pipeline_depth 1 to {depth}; a layout outside these is refused.
+  - layout.decode_sizes: the batch sizes a step of decode rows alone runs at, ascending, at most {sizes} of them; such a step runs at the first size that holds its rows and takes the time of that size, and past the largest at its own size. The engine's own are listed under Engine sizes as decode_sizes; empty means it pads none. It is taken only at start.
 - script: Rhai source defining any of these functions. A function it leaves out is answered as described.
   - `fn step(f)`, called once per step: returns a map with any of `admit` (most waiting requests admitted this step), `prompt_tokens` (most prompt tokens the step computes; decode rows do not count against it), `drafts`, `step_tokens`, `reserve_tokens`. A key it leaves out is answered by the values.
   - `fn rank(f, r)`, called when request `r` arrives, and for every waiting request when a setup is loaded: returns a whole number. Waiting requests are admitted lowest first, in arrival order among equals. Left out: arrival order.
@@ -206,6 +207,7 @@ The simulator replays the traffic through the engine's real scheduler and KV cac
         seqs = insystem_core::setup::MAX_LAYOUT_SEQS,
         step = insystem_core::setup::MAX_LAYOUT_STEP_TOKENS,
         depth = insystem_core::setup::MAX_LAYOUT_DEPTH,
+        sizes = insystem_core::setup::MAX_LAYOUT_DECODE_SIZES,
         parts = insystem_core::setup::MAX_PARTS,
         waited = insystem_core::setup::MAX_WAITED_STEPS,
         plan_waiting = insystem_core::setup::MAX_PLAN_WAITING,
@@ -301,7 +303,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
     };
     let gate = bench.as_ref().map(|b| b.gate.clone());
     // The layout setups keep, when the engine at the gate cannot be started again.
-    let fixed = bench.as_ref().filter(|b| b.command.is_none()).map(|b| b.layout);
+    let fixed = bench.as_ref().filter(|b| b.command.is_none()).map(|b| b.layout.clone());
     let mut baseline = Setup::default();
     let mut baseline_run = None;
     // Each search keeps its prompts apart from the cache of the ones before it.
@@ -319,7 +321,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
             // No step times came with the trace: the gate's setup serves it once to measure them.
             let gate = gate.as_ref().ok_or_else(|| anyhow::anyhow!("no --meta, no file beside the trace, and no --gate to measure step times on"))?;
             let run = gate.run(&baseline, sessions.clone(), block, a.concurrency, &format!("{salt}-0"), &target).await?;
-            let meta = Meta { facts: run.facts, cost: run.cost.clone() };
+            let meta = Meta { facts: run.facts.clone(), cost: run.cost.clone() };
             baseline_run = Some(run);
             meta
         }
@@ -332,7 +334,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
         if tried.iter().any(|t| t.setup.values == setup.values && t.setup.script == setup.script && t.setup.layout == setup.layout) {
             continue;
         }
-        let (sim, detail) = simulate(&sessions, block, &meta, a.concurrency, &setup, &target, fixed);
+        let (sim, detail) = simulate(&sessions, block, &meta, a.concurrency, &setup, &target, fixed.clone());
         tried.push(Attempt { setup, by: by.into(), sim, detail });
     }
     if a.rounds * a.agents > 0 {
@@ -346,7 +348,7 @@ async fn search(a: SearchArgs) -> anyhow::Result<()> {
                         if setup.name.is_empty() || tried.iter().any(|t| t.setup.name == setup.name) {
                             setup.name = format!("r{}a{}", round + 1, i + 1);
                         }
-                        let (sessions, meta, s) = (sessions.clone(), meta.clone(), setup.clone());
+                        let (sessions, meta, s, fixed) = (sessions.clone(), meta.clone(), setup.clone(), fixed.clone());
                         let (sim, detail) = tokio::task::spawn_blocking(move || simulate(&sessions, block, &meta, a.concurrency, &s, &target, fixed)).await?;
                         eprintln!("{}", json!({"by": by, "setup": setup.name, "simulated": detail}));
                         tried.push(Attempt { setup, by, sim, detail });

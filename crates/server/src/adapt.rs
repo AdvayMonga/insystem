@@ -210,7 +210,7 @@ async fn step(engine: &EngineHandle, cfg: &AdaptConfig, st: &mut State, w: Windo
         let saved: Vec<Setup> = cfg.library.entries()?.into_iter().map(|e| e.setup).filter(|s| *s != w.setup).collect();
         let newest = st.recent.back().map_or(0.0, |r| r.t);
         let requests: Vec<Recorded> = st.recent.iter().filter(|r| r.t >= newest - REPLAY_WINDOWS * cfg.every.as_secs_f64()).cloned().collect();
-        let (facts, current, target) = (w.facts, w.setup.clone(), cfg.target);
+        let (facts, current, target) = (w.facts.clone(), w.setup.clone(), cfg.target);
         let sim_cost = cost.clone();
         // The replays run off the serving threads.
         let scores = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(Setup, Option<Score>)>> {

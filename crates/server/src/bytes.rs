@@ -71,6 +71,7 @@ impl BytesArgs {
             hbm_bytes_per_s: self.bytes_hbm_bytes_per_s,
             link_bytes_per_s: f64::INFINITY,
             decode_step: self.bytes_decode_step.clone(),
+            decode_sizes: Vec::new(),
             prompt_step: self.bytes_prompt_step.clone(),
             draft_shapes: Vec::new(),
         }
