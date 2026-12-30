@@ -62,6 +62,45 @@ pub struct CandidateArgs {
     /// The share by which a score must differ to count as better or worse.
     #[arg(long, default_value_t = 0.02)]
     pub margin: f64,
+    /// Starts an engine from the binary `INSYSTEM_BIN` names with the setup `INSYSTEM_SETUP`
+    /// names, answering at `--trial`. With it an edit that passes the simulator is measured on
+    /// that engine against the unedited binary.
+    #[arg(long)]
+    pub trial_command: Option<String>,
+    #[arg(long, default_value = "http://127.0.0.1:8000")]
+    pub trial: String,
+    /// Seconds a started engine has to answer.
+    #[arg(long, default_value_t = 900)]
+    pub trial_wait_s: u64,
+    /// Run when an edit passes its trial, with `INSYSTEM_BIN` naming its binary and
+    /// `INSYSTEM_SOURCE` its source: puts that engine in the running one's place.
+    #[arg(long)]
+    pub swap_command: Option<String>,
+}
+
+/// Each workload of `bests` measured on an engine started from `bin`, under the setup the
+/// simulator found best for it there.
+async fn measure(bin: &Path, a: &CandidateArgs, target: &Target, bests: &[Best]) -> anyhow::Result<Vec<Best>> {
+    let command = a.trial_command.as_ref().expect("a trial has a command");
+    let gate = crate::gate::Gate::new(&a.trial, None);
+    let library = Library::open(&a.library)?;
+    let entries = library.entries()?;
+    let file = std::env::temp_dir().join(format!("insystem-trial-setup-{}.json", std::process::id()));
+    let mut out = Vec::new();
+    for (i, b) in bests.iter().enumerate() {
+        let setup = entries.iter().map(|e| &e.setup).find(|s| s.name == b.setup).cloned().unwrap_or_default();
+        std::fs::write(&file, serde_json::to_string(&setup)?)?;
+        let (sessions, block) = library.recording(&b.workload)?;
+        anyhow::ensure!(gate.current().await.is_err(), "--trial-command: an engine already answers at {}", a.trial);
+        let mut engine = crate::gate::Started::start(&format!("export INSYSTEM_BIN='{}'; {command}", bin.display()), Some(&file), &gate, std::time::Duration::from_secs(a.trial_wait_s)).await?;
+        let run = gate.run(&setup, std::sync::Arc::new(sessions), block, 1, &format!("trial-{}-{i}", std::process::id()), target).await;
+        engine.stop();
+        if let Some(score) = run?.score {
+            out.push(Best { workload: b.workload.clone(), setup: b.setup.clone(), score });
+        }
+    }
+    let _ = std::fs::remove_file(&file);
+    Ok(out)
 }
 
 /// Setups every candidate is proved under beside the saved ones: drafts, the four decision
@@ -142,7 +181,7 @@ fn changed(source: &Path) -> Result<Vec<String>, String> {
 
 /// Judges the edit in the working tree of `source`: where it was stopped, or the workloads it
 /// is better on, with what each stage found.
-fn judge(source: &Path, a: &CandidateArgs, target: &Target) -> anyhow::Result<Value> {
+async fn judge(source: &Path, a: &CandidateArgs, target: &Target) -> anyhow::Result<Value> {
     let mut stages = Vec::new();
     let mut stage = |name: &str, started: Instant, detail: Value| stages.push(json!({"stage": name, "seconds": started.elapsed().as_secs_f64(), "detail": detail}));
     let verdict = 'verdict: {
@@ -212,7 +251,31 @@ fn judge(source: &Path, a: &CandidateArgs, target: &Target) -> anyhow::Result<Va
         if better.is_empty() {
             break 'verdict json!({"stopped_at": "simulator", "why": "it beats the saved setups on no workload"});
         }
-        json!({"passed": "simulator", "better_on": better, "of": ours.len(), "next": "a trial on a real engine"})
+        if a.trial_command.is_none() {
+            break 'verdict json!({"passed": "simulator", "better_on": better, "of": ours.len(), "next": "a trial on a real engine"});
+        }
+
+        let t = Instant::now();
+        let ours = measure(&std::env::current_exe()?, a, target, &ours).await?;
+        let theirs = measure(&bin, a, target, &theirs).await?;
+        let (better, worse) = compare(&ours, &theirs, a.margin);
+        stage("trial", t, json!({"unedited": ours, "candidate": theirs, "better": better, "worse": worse}));
+        if !worse.is_empty() {
+            break 'verdict json!({"stopped_at": "trial", "why": "on a real engine it is worse on a workload", "worse": worse});
+        }
+        if better.is_empty() {
+            break 'verdict json!({"stopped_at": "trial", "why": "on a real engine it is better on no workload"});
+        }
+        let Some(swap) = &a.swap_command else {
+            break 'verdict json!({"passed": "trial", "better_on": better, "of": ours.len(), "next": "the swap"});
+        };
+        let t = Instant::now();
+        let swapped = run(Command::new("sh").arg("-c").arg(swap).env("INSYSTEM_BIN", &bin).env("INSYSTEM_SOURCE", source));
+        stage("swap", t, json!(swapped.as_ref().err()));
+        if swapped.is_err() {
+            break 'verdict json!({"stopped_at": "swap", "why": "the swap command failed"});
+        }
+        json!({"passed": "swap", "better_on": better, "of": ours.len()})
     };
     Ok(json!({"verdict": verdict, "stages": stages}))
 }
@@ -266,7 +329,7 @@ The edit is judged in this order, and stopped at the first it fails:
 1. It builds (`cargo build --release`).
 2. Proof: the engine is run under its own setup, four fixed ones (drafts, the decision points, a plan, cache ranking) and every saved one on engines and traffic drawn from seeds (small caches, a store, steps in flight, aborts, failed loads) against an executor that knows what every KV slot holds. It fails when a request's tokens differ from those it gets served alone or from those the unedited engine gives, a request does not finish within a bound of steps, or a cache block stays held at the end. The proof and the executor are not among the files that may change.
 3. Simulator: every workload is replayed through the edited scheduler and cache with the step times measured for it, under the engine's own setup and every saved setup, and the best score is kept. The unedited engine is scored the same way. The edit fails when it is worse on any workload by more than {margin} of its score, or better on none.
-An edit that passes is tried on a real engine next.
+An edit that passes is measured on a real engine against the unedited one, on the same workloads, and must be better on one and worse on none there too.
 
 What a setup can already do without a source edit, which an edit has to beat:
 {interface}
@@ -325,7 +388,7 @@ async fn agents(a: CandidateArgs, target: Target) -> anyhow::Result<()> {
                 }
             };
             let judged = match edits(&text).and_then(|e| apply(&copies[i], &e)) {
-                Ok(()) => judge(&copies[i], &a, &target)?,
+                Ok(()) => judge(&copies[i], &a, &target).await?,
                 Err(e) => json!({"verdict": {"stopped_at": "edit", "why": e}}),
             };
             eprintln!("{}", json!({"by": by, "verdict": judged["verdict"]}));
@@ -339,10 +402,11 @@ async fn agents(a: CandidateArgs, target: Target) -> anyhow::Result<()> {
 
 pub fn run_candidate(a: CandidateArgs) -> anyhow::Result<()> {
     let target = Target::load(&a.target)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     if a.agents > 0 {
-        return tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(agents(a, target));
+        return runtime.block_on(agents(a, target));
     }
-    println!("{}", serde_json::to_string_pretty(&judge(&a.source, &a, &target)?)?);
+    println!("{}", serde_json::to_string_pretty(&runtime.block_on(judge(&a.source, &a, &target))?)?);
     Ok(())
 }
 

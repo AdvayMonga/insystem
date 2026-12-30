@@ -950,9 +950,16 @@ at the first stage it fails.
   stopped by the proof in half a second; a comment was stopped as better on no workload; one
   that holds admission back was stopped as worse on both workloads. A first build of a copy took
   6.6 minutes and a rebuild 3; proof and simulator together took 13 seconds.
-- **Not built:** the trial of a passing edit on a real engine, and the swap. "Best a setup can
-  do" is the best saved setup, not the result of a new setup search. The agent path has not
-  been run.
+- **Trial** (`--trial-command`). An edit that passes the simulator is measured: for each
+  workload an engine is started from the unedited binary, then from the candidate's
+  (`INSYSTEM_BIN`), with the setup the simulator found best for that binary there, and serves
+  the workload's recording. The candidate is stopped when it is worse on any workload by more
+  than `--margin`, or better on none.
+- **Swap** (`--swap-command`). Run for an edit that passes its trial, with `INSYSTEM_BIN` and
+  `INSYSTEM_SOURCE`. Putting that engine in the running one's place is the deployment's: a
+  new engine beside the old one, which drains and hands its sessions' KV over (D64).
+- **Not built:** "best a setup can do" is the best saved setup, not the result of a new setup
+  search. The agent path has not been run.
 
 **D76. The distributed paths run with real KV bytes and no forward pass** (`serve --device
 bytes`, `server/bytes.rs`). The simulator (D33) keeps no KV bytes and charges store traffic as
