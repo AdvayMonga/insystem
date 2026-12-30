@@ -118,6 +118,8 @@ pub struct Engine<E: Executor> {
     pub exec: E,
     pub stats: EngineStats,
     depth: usize,
+    /// Batch sizes the executor pads a decode step up to.
+    decode_sizes: Vec<usize>,
     /// Steps submitted and not yet waited for: what each computes and when it was submitted.
     inflight: std::collections::VecDeque<(StepShape, Instant)>,
     /// One line per finished step: `decode,prefill_seqs,prefill_tokens,drafts,seconds`.
@@ -163,7 +165,8 @@ impl<E: Executor> Engine<E> {
             kv,
             store,
         );
-        Ok(Self { started: Instant::now(), sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth, inflight: Default::default(), step_log: None, last_result: None, queued: HashMap::new() })
+        let decode_sizes = exec.decode_sizes();
+        Ok(Self { started: Instant::now(), sched, exec, stats: EngineStats::default(), depth: cfg.pipeline_depth, decode_sizes, inflight: Default::default(), step_log: None, last_result: None, queued: HashMap::new() })
     }
 
     /// The store's entries for the prefix `hashes`, up to its first hash the store lacks.
@@ -362,7 +365,9 @@ impl<E: Executor> Engine<E> {
         let drafts = res.seqs.iter().map(|s| s.num_drafts as usize).sum::<usize>();
         let seconds = self.exec.step_seconds().unwrap_or((t2 - self.last_result.map_or(submitted, |r| r.max(submitted))).as_secs_f64());
         self.sched.profile.record_step((shape.decode + shape.prefill_tokens) as usize + drafts, seconds);
-        self.sched.profile.record_shape(shape.decode as usize + drafts, shape.prefill_tokens as usize, seconds);
+        // A decode step is recorded at the size it ran at.
+        let decode = if shape.prefill_tokens == 0 && drafts == 0 { crate::padded(&self.decode_sizes, shape.decode as usize) } else { shape.decode as usize + drafts };
+        self.sched.profile.record_shape(decode, shape.prefill_tokens as usize, seconds);
         if let Some(log) = &mut self.step_log {
             writeln!(log, "{},{},{},{drafts},{seconds:.6}", shape.decode, shape.prefill_seqs, shape.prefill_tokens)?;
         }

@@ -157,6 +157,9 @@ pub struct CostModel {
     /// modelled time.
     #[arg(long, value_delimiter = ',', value_parser = parse_step)]
     pub prompt_step: Vec<(usize, f64)>,
+    /// Batch sizes a step of decode rows alone is padded up to (`1,2,4,8,16,32`); none pads none.
+    #[arg(long, value_delimiter = ',')]
+    pub decode_sizes: Vec<usize>,
     /// Measured drafts, as the workload profile counts them: `[l * 9 + r]` drafts of `l` tokens
     /// whose first `r` were right. Empty: rows take no drafts.
     #[arg(skip)]
@@ -198,6 +201,9 @@ impl CostModel {
         } else {
             (if decoding > 0 { 0.0 } else { self.step_s }) + flops / self.flops_per_s + kv_read / self.hbm_bytes_per_s
         };
+        // A step of decode rows alone, none with drafts, runs at a padded size.
+        let alone = rows == plan.seqs.len() && decoding == rows;
+        let decoding = if alone { insystem_core::padded(&self.decode_sizes, decoding) } else { decoding };
         modelled + Self::lookup(&self.decode_step, decoding) + moved / self.link_bytes_per_s
     }
 
@@ -258,6 +264,9 @@ impl Executor for SimExecutor {
 
     fn now(&self) -> Option<f64> {
         Some(self.clock)
+    }
+    fn decode_sizes(&self) -> Vec<usize> {
+        self.cost.decode_sizes.clone()
     }
     fn step_seconds(&self) -> Option<f64> {
         Some(self.last)
@@ -843,6 +852,22 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         cost: CostModel,
+    }
+
+    #[test]
+    fn a_step_of_decode_rows_alone_costs_what_its_padded_size_does() {
+        let seq = |n: u32| insystem_core::SeqStep { id: 0, num_tokens: n, max_drafts: 0, new_blocks: Default::default(), mask: None };
+        let row = |q: u32| insystem_core::plan::SeqSlice { seq_id: 0, q_start: 0, q_len: q, ctx_len: 64, bt_start: 0, bt_len: 0, sample: None, n_sample: 1, mask: None };
+        let mut cost = Cli::parse_from(["x", "--decode-step", "16:0.005,32:0.007", "--prompt-step", "100:0.010", "--decode-sizes", "16,32"]).cost;
+        let decode = StepDelta { seqs: vec![seq(1); 17], ..Default::default() };
+        let plan = insystem_core::BatchPlan { seqs: vec![row(1); 17], ..Default::default() };
+        assert!((cost.step_time(&decode, &plan, 16) - 0.007).abs() < 1e-12);
+        cost.decode_sizes = vec![16, 24, 32];
+        assert!((cost.step_time(&decode, &plan, 16) - 0.006).abs() < 1e-12);
+        // Beside prompt tokens the rows are not padded.
+        let mixed = StepDelta { seqs: [vec![seq(1); 17], vec![seq(100)]].concat(), ..Default::default() };
+        let plan = insystem_core::BatchPlan { seqs: [vec![row(1); 17], vec![row(100)]].concat(), ..Default::default() };
+        assert!((cost.step_time(&mixed, &plan, 16) - (0.010 + 0.005 + 0.002 / 16.0)).abs() < 1e-12);
     }
 
     #[test]

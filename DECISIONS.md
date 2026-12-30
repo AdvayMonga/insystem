@@ -750,6 +750,9 @@ measured.
   setup takes its layout in place of its flags. A running engine takes the first three from a
   setup it loads, up to the ones it started with (its buffers are that large); the cache and
   the store are allocated at start, and it refuses a setup that names other sizes for them.
+  `decode_sizes` are the batch sizes CUDA decode graphs are captured for at start: a decode
+  step runs at the first that holds its rows, is recorded in the profile at that size, and
+  the simulator pads a step the same way.
   The simulator replays a setup on an engine of its layout; the search starts the gate's
   engine again for each layout the running one does not take (`--gate-command`), so a layout
   is saved only after an engine really served with it. The cache and the store of a layout together stay within what the engine's own

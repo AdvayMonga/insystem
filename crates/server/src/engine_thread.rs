@@ -173,7 +173,7 @@ enum Cmd {
 }
 
 /// The engine's fixed sizes, as a replay of its traffic needs them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EngineFacts {
     pub max_num_seqs: usize,
     pub max_num_batched_tokens: usize,
@@ -192,12 +192,15 @@ pub struct EngineFacts {
     /// Bytes of KV one token of context takes in the cache or the store; 0 when not known.
     #[serde(default)]
     pub kv_bytes_per_token: usize,
+    /// Batch sizes a decode step is padded up to, ascending; empty pads none.
+    #[serde(default)]
+    pub decode_sizes: Vec<usize>,
 }
 
 impl EngineFacts {
     /// These sizes as a layout.
     pub fn layout(&self) -> Layout {
-        Layout { max_num_seqs: Some(self.max_num_seqs), max_num_batched_tokens: Some(self.max_num_batched_tokens), pipeline_depth: Some(self.pipeline_depth), kv_tokens: Some(self.kv_tokens), store_tokens: Some(self.store_tokens) }
+        Layout { max_num_seqs: Some(self.max_num_seqs), max_num_batched_tokens: Some(self.max_num_batched_tokens), pipeline_depth: Some(self.pipeline_depth), kv_tokens: Some(self.kv_tokens), store_tokens: Some(self.store_tokens), decode_sizes: Some(self.decode_sizes.clone()) }
     }
 
     /// The sizes of an engine like this one started with `layout`.
@@ -209,7 +212,8 @@ impl EngineFacts {
             pipeline_depth: l.pipeline_depth.unwrap_or(self.pipeline_depth),
             kv_tokens: l.kv_tokens.unwrap_or(self.kv_tokens),
             store_tokens: l.store_tokens.unwrap_or(self.store_tokens),
-            ..*self
+            decode_sizes: l.decode_sizes.unwrap_or_default(),
+            ..self.clone()
         }
     }
 }
@@ -306,6 +310,7 @@ fn facts(engine: &ServerEngine) -> EngineFacts {
         vocab_size: engine.exec.spec().vocab_size,
         pipeline_depth: engine.depth(),
         kv_bytes_per_token: crate::kv_bytes_per_token(engine.exec.spec()),
+        decode_sizes: engine.exec.decode_sizes(),
     }
 }
 
@@ -475,7 +480,7 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                 }
                 Cmd::GetSetup(reply) => {
                     let p = engine.sched.policy();
-                    let _ = reply.send(serde_json::json!({"setup": p.setup(), "version": version, "script_errors": p.errors, "last_error": p.last_error, "facts": facts(&engine), "layout": layout, "profile": engine.sched.profile}));
+                    let _ = reply.send(serde_json::json!({"setup": p.setup(), "version": version, "script_errors": p.errors, "last_error": p.last_error, "facts": facts(&engine), "layout": &layout, "profile": engine.sched.profile}));
                 }
                 Cmd::SetSetup { setup, reply } => {
                     let fits = if setup.layout.fits(&layout) { Ok(setup) } else { Err(format!("layout: this engine started with {}; a setup with another layout needs an engine started with it", serde_json::json!(layout))) };
@@ -496,7 +501,7 @@ fn serve(mut engine: ServerEngine, record: bool, rx: mpsc::Receiver<Cmd>, hb: &H
                     measured.busy_seconds = profile.step_seconds.iter().sum();
                     live.since = now;
                     live.ids = 0;
-                    let _ = reply.send(Window { measured, requests: std::mem::take(&mut live.done), profile, facts: facts(&engine), layout, setup: engine.sched.policy().setup().clone(), version });
+                    let _ = reply.send(Window { measured, requests: std::mem::take(&mut live.done), profile, facts: facts(&engine), layout: layout.clone(), setup: engine.sched.policy().setup().clone(), version });
                 }
                 Cmd::KvEvents { after, reply } => {
                     log.push(engine.take_events());

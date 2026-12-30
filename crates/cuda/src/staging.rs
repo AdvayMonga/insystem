@@ -71,7 +71,10 @@ impl CudaExecutor {
     /// inputs that write no KV.
     pub(crate) fn capture_graphs(&mut self) -> anyhow::Result<()> {
         let max = self.cfg.max_num_seqs.min(self.max_tokens);
-        let sizes = graph_sizes(max);
+        let sizes = match &self.cfg.decode_sizes {
+            Some(v) => v.iter().copied().filter(|&b| (1..=max).contains(&b)).collect(),
+            None => graph_sizes(max),
+        };
         self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.io.fill_src)?;
         for g in 0..self.groups.len() {
             self.stream.memcpy_htod(&vec![-1i32; self.max_tokens], &mut self.io.slots[g])?;

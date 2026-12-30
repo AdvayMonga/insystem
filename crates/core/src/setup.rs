@@ -295,8 +295,8 @@ impl Values {
 }
 
 /// Sizes of an engine; a field left out is the one the engine started with. A running engine
-/// takes step sizes up to its own; the memory sizes are taken only at start.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// takes step sizes up to its own; the memory sizes and the decode sizes are taken only at start.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
     /// Most sequences the engine runs.
@@ -314,6 +314,9 @@ pub struct Layout {
     /// Tokens the block store holds.
     #[serde(default)]
     pub store_tokens: Option<usize>,
+    /// Batch sizes a decode step is padded up to, ascending; empty pads none.
+    #[serde(default)]
+    pub decode_sizes: Option<Vec<usize>>,
 }
 
 impl Layout {
@@ -327,6 +330,7 @@ impl Layout {
             && within(self.pipeline_depth, engine.pipeline_depth)
             && same(self.kv_tokens, engine.kv_tokens)
             && same(self.store_tokens, engine.store_tokens)
+            && (self.decode_sizes.is_none() || self.decode_sizes == engine.decode_sizes)
     }
 
     /// Whether an engine like `engine` could be started with this layout: every size in its
@@ -341,6 +345,12 @@ impl Layout {
         within("pipeline_depth", self.pipeline_depth, 1, MAX_LAYOUT_DEPTH)?;
         let (kv, store) = (engine.kv_tokens.unwrap_or(0), engine.store_tokens.unwrap_or(0));
         within("kv_tokens", self.kv_tokens, 1, usize::MAX)?;
+        if let Some(sizes) = &self.decode_sizes {
+            let ascending = sizes.windows(2).all(|w| w[0] < w[1]);
+            if sizes.len() > MAX_LAYOUT_DECODE_SIZES || !ascending || sizes.iter().any(|b| !(1..=MAX_LAYOUT_SEQS).contains(b)) {
+                return Err(format!("layout: decode_sizes is at most {MAX_LAYOUT_DECODE_SIZES} ascending sizes of 1 to {MAX_LAYOUT_SEQS}"));
+            }
+        }
         let asked = self.kv_tokens.unwrap_or(kv).saturating_add(self.store_tokens.unwrap_or(store));
         if asked > kv + store {
             return Err(format!("layout: kv_tokens and store_tokens come to {asked}, more than the {} the engine's memory holds", kv + store));
@@ -356,6 +366,7 @@ impl Layout {
             pipeline_depth: self.pipeline_depth.or(engine.pipeline_depth),
             kv_tokens: self.kv_tokens.or(engine.kv_tokens),
             store_tokens: self.store_tokens.or(engine.store_tokens),
+            decode_sizes: self.decode_sizes.clone().or_else(|| engine.decode_sizes.clone()),
         }
     }
 }
@@ -393,6 +404,7 @@ const MAX_FAILURES: u32 = 8;
 pub const MAX_WAITED_STEPS: usize = 256;
 /// The most a layout may name for sequences, a step's tokens and steps in flight.
 pub const MAX_LAYOUT_SEQS: usize = 4096;
+pub const MAX_LAYOUT_DECODE_SIZES: usize = 64;
 pub const MAX_LAYOUT_STEP_TOKENS: usize = 65536;
 pub const MAX_LAYOUT_DEPTH: usize = 4;
 /// Most parts of one finished request a policy is asked about.
@@ -795,16 +807,19 @@ mod tests {
 
     #[test]
     fn a_layout_fits_an_engine_that_has_every_size_it_names() {
-        let engine = Layout { max_num_seqs: Some(64), max_num_batched_tokens: Some(2048), pipeline_depth: Some(2), kv_tokens: Some(1 << 20), store_tokens: Some(0) };
+        let engine = Layout { max_num_seqs: Some(64), max_num_batched_tokens: Some(2048), pipeline_depth: Some(2), kv_tokens: Some(1 << 20), store_tokens: Some(0), decode_sizes: Some(vec![1, 16, 64]) };
         assert!(Layout::default().fits(&engine));
         assert!(Layout { max_num_seqs: Some(64), ..Default::default() }.fits(&engine));
         assert!(Layout { max_num_seqs: Some(8), max_num_batched_tokens: Some(512), pipeline_depth: Some(1), ..Default::default() }.fits(&engine));
         assert!(!Layout { max_num_seqs: Some(65), ..Default::default() }.fits(&engine) && !Layout { kv_tokens: Some(1 << 19), ..Default::default() }.fits(&engine));
         let bigger = Layout { store_tokens: Some(1 << 18), ..Default::default() };
         assert!(!bigger.fits(&engine));
-        assert_eq!(bigger.over(&engine), Layout { store_tokens: Some(1 << 18), ..engine });
+        assert_eq!(bigger.over(&engine), Layout { store_tokens: Some(1 << 18), ..engine.clone() });
         assert!(Layout { kv_tokens: Some(1 << 19), store_tokens: Some(1 << 19), max_num_seqs: Some(512), ..Default::default() }.check(&engine).is_ok());
         assert!(bigger.check(&engine).is_err() && Layout { max_num_seqs: Some(0), ..Default::default() }.check(&engine).is_err());
+        let sizes = |v: &[usize]| Layout { decode_sizes: Some(v.to_vec()), ..Default::default() };
+        assert!(sizes(&[1, 16, 64]).fits(&engine) && !sizes(&[1, 8, 64]).fits(&engine));
+        assert!(sizes(&[1, 8, 64]).check(&engine).is_ok() && sizes(&[]).check(&engine).is_ok() && sizes(&[8, 8]).check(&engine).is_err() && sizes(&[0]).check(&engine).is_err());
         let setup: Setup = serde_json::from_str(r#"{"name": "s", "layout": {"kv_tokens": 4096}}"#).unwrap();
         assert_eq!(setup.layout.kv_tokens, Some(4096));
         assert!(serde_json::from_str::<Setup>(r#"{"layout": {"block_size": 32}}"#).is_err());

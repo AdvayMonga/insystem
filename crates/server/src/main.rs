@@ -219,6 +219,10 @@ pub struct EngineArgs {
     /// the CPU, whose executor runs a step inside submit.
     #[arg(long)]
     pub pipeline_depth: Option<usize>,
+    /// Batch sizes CUDA decode graphs are captured for (`1,2,4,8,16,24,32`); a decode step runs
+    /// at the first that holds it. Defaults to 1, 2, 4, 8 and every 16th.
+    #[arg(long, value_delimiter = ',')]
+    pub decode_sizes: Option<Vec<usize>>,
     /// Output tokens each request is promised KV room for when admitted.
     #[arg(long, default_value_t = 512)]
     pub decode_reserve_tokens: usize,
@@ -265,6 +269,7 @@ fn laid_out(a: &EngineArgs, layout: &insystem_core::Layout, bytes_per_token: usi
     a.max_num_seqs = layout.max_num_seqs.unwrap_or(a.max_num_seqs);
     a.max_num_batched_tokens = layout.max_num_batched_tokens.or(a.max_num_batched_tokens);
     a.pipeline_depth = layout.pipeline_depth.or(a.pipeline_depth);
+    a.decode_sizes = layout.decode_sizes.clone().or(a.decode_sizes);
     a.kv_cache_gb = layout.kv_tokens.map(gb).or(a.kv_cache_gb);
     a.kv_store_gb = layout.store_tokens.map(gb).unwrap_or(a.kv_store_gb);
     a
@@ -322,6 +327,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                     kv_cache_bytes,
                     gpu_memory_utilization: a.gpu_memory_utilization,
                     cuda_graphs: !a.no_cuda_graphs,
+                    decode_sizes: a.decode_sizes.clone(),
                     kv_store_bytes: (a.kv_store_gb * (1u64 << 30) as f64) as usize,
                     kv_disk_bytes,
                     kv_disk_dir: a.kv_disk_dir.clone(),

@@ -143,6 +143,16 @@ pub trait Executor {
     fn now(&self) -> Option<f64> {
         None
     }
+
+    /// Batch sizes a decode step is padded up to, ascending; empty when none is padded.
+    fn decode_sizes(&self) -> Vec<usize> {
+        Vec::new()
+    }
+}
+
+/// The size a decode step of `n` rows runs at: the first of `sizes` that holds it, else `n`.
+pub fn padded(sizes: &[usize], n: usize) -> usize {
+    sizes.iter().copied().find(|&b| b >= n).unwrap_or(n)
 }
 
 impl<E: Executor + ?Sized> Executor for Box<E> {
@@ -160,6 +170,9 @@ impl<E: Executor + ?Sized> Executor for Box<E> {
 
     fn now(&self) -> Option<f64> {
         (**self).now()
+    }
+    fn decode_sizes(&self) -> Vec<usize> {
+        (**self).decode_sizes()
     }
     fn step_seconds(&self) -> Option<f64> {
         (**self).step_seconds()
