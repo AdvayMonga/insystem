@@ -128,7 +128,7 @@ impl Table {
     }
 
     /// The engine for a request: its session's engine while that one is up, else the least
-    /// loaded engine that is up and not in `skip`. With it, the engine the session just moved
+    /// loaded engine that is up and not in `skip`, else one marked down. With it, the engine the session just moved
     /// off, unless that one was found unreachable.
     fn place(&mut self, session: Option<&str>, skip: Option<usize>) -> Option<(usize, Option<usize>)> {
         let now = Instant::now();
@@ -146,7 +146,9 @@ impl Table {
         for (e, _) in self.sessions.values() {
             held[*e] += 1;
         }
-        let e = (0..self.engines.len()).filter(|&e| Some(e) != skip && self.up(e, now)).min_by_key(|&e| (self.engines[e].inflight, held[e]))?;
+        let live = |e: &usize| Some(*e) != skip && !self.engines[*e].gone;
+        // With none up, the one marked down longest ago is tried again.
+        let e = (0..self.engines.len()).filter(|e| live(e) && self.up(*e, now)).min_by_key(|&e| (self.engines[e].inflight, held[e])).or_else(|| (0..self.engines.len()).filter(live).min_by_key(|&e| self.engines[e].down_until))?;
         let from = session.and_then(|s| self.sessions.insert(s.to_string(), (e, now))).map(|(f, _)| f);
         if from.is_some() {
             self.moved += 1;
@@ -381,7 +383,10 @@ async fn forward(State(s): State<Shared>, req: Request) -> Response {
                 skip = Some(e);
             }
             Ok(resp) => {
-                s.0.lock().expect("router table lock").engines[e].unreachable = false;
+                let mut t = s.0.lock().expect("router table lock");
+                t.engines[e].unreachable = false;
+                t.engines[e].down_until = None;
+                drop(t);
                 logged(Some(&base), resp.status());
                 let mut out = Response::builder().status(resp.status().as_u16());
                 for (k, v) in resp.headers() {
@@ -463,6 +468,15 @@ mod tests {
         assert_eq!(from, None, "an unreachable engine serves no KV");
         assert_eq!(t.moved, 1);
         assert_eq!(t.place(Some("a"), None), Some((b, None)));
+    }
+
+    #[test]
+    fn with_no_engine_up_the_one_down_longest_is_tried() {
+        let mut t = table(2);
+        t.engines[0].down_until = Some(Instant::now() + DOWN_FOR);
+        t.engines[1].down_until = Some(Instant::now() + DOWN_FOR / 2);
+        assert_eq!(t.place(None, None).unwrap().0, 1);
+        assert_eq!(t.place(None, Some(1)).unwrap().0, 0);
     }
 
     #[test]
