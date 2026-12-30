@@ -958,6 +958,9 @@ at the first stage it fails.
 - **Swap** (`--swap-command`). Run for an edit that passes its trial, with `INSYSTEM_BIN` and
   `INSYSTEM_SOURCE`. Putting that engine in the running one's place is the deployment's: a
   new engine beside the old one, which drains and hands its sessions' KV over (D64).
+  `tools/swap.sh` does it on one host, between two ports a router lists. `tools/swap_check.py`
+  swaps twice under 8 sessions on CPU: of 19,795 requests none failed, and 15 of the 16
+  session moves resumed from the old engine's KV.
 - **Not built:** "best a setup can do" is the best saved setup, not the result of a new setup
   search. The agent path has not been run.
 
