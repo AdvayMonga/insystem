@@ -41,3 +41,23 @@ With the default setup's costs the simulator answers about on time under default
 `rare-admit` and 40 to 50 ms late under the two setups that split prompts. The simulated client's waves are
 close to the GPU's in size and spread. Whether the step costs learned under each setup differ was not
 measured: this run did not keep them.
+
+## Step costs learned under each setup
+
+The same check at `1e3325c` (PR #75), which keeps the costs learned under each setup. Milliseconds a step
+takes, by tokens:
+
+| Chat setup | Tokens/s | Prompt tokens: ms | Decode tokens: ms |
+|---|---|---|---|
+| default | 2236 | 148: 9.3, 351: 11.9, 639: 18.3, 1851: 48.2 | 1: 2.4, 4: 3.8, 13: 5.0, 31: 6.9 |
+| rare-admit | 2204 | 148: 6.7, 311: 10.9, 667: 18.4, 1786: 46.0 | 1: 2.5, 7: 4.2, 13: 5.0, 24: 6.9 |
+| small-steps | 2205 | 158: 7.9, 359: 12.1, 970: 25.0 | 1: 2.4, 4: 3.7, 13: 4.9, 29: 6.9 |
+| small-prompts | 2172 | 150: 7.9, 493: 14.4 | 1: 2.4, 3: 3.6, 12: 4.9, 29: 6.9 |
+
+Decode costs are the same under every setup, and prompt costs agree within 10% except near 150 tokens
+(9.3 ms under default, 6.7 to 7.9 under the others). The costs do not explain the simulator's error on
+`rare-admit`.
+
+Across the three GPU runs of this date the default setup scored 2236, 2235 and 2236 on chat and `rare-admit`
+2211, 2207 and 2204. The simulator's own run is within 3.6% of the GPU's throughput for every chat setup, and
+the chat setups other than `small-prompts` are within 1.6% of each other on the GPU.
