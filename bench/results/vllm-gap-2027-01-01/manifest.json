@@ -1,0 +1,23 @@
+{
+  "repo": "insystem",
+  "job": "gap",
+  "run": "export PATH=/usr/local/cuda/bin:$PATH && cargo build -q --release --locked --bin insystem && tools/build-kernels.sh sm_90a ~/kernels/sm_90a && P=~/venvs/aiperf/bin/python && $P bench/run.py insystem --tier full --out local/gap --suite agentx; $P bench/run.py vllm --tier full --out local/gap --suite agentx; $P bench/run.py insystem --tier full --out local/gap --suite shapes profile cold; $P bench/run.py vllm --tier full --out local/gap --suite shapes cold",
+  "fetch": "local/gap",
+  "sandbox": false,
+  "commit": "dc123d709b77a4a4b8f8591605a4f9b6b43e866e",
+  "dirty": false,
+  "vm": "whetstone-insystem-6c216f",
+  "vm_type": "gpu-h200-sxm/1gpu-16vcpu-200gb",
+  "spot": true,
+  "attempts": 1,
+  "detached": true,
+  "started": "2027-01-01T03:44:25Z",
+  "began": 1798774585,
+  "exit": 255,
+  "seconds": 36293,
+  "vm_seconds": 36773,
+  "cost": {
+    "usd": 30.6442,
+    "usd_per_hour": 3.0
+  }
+}
