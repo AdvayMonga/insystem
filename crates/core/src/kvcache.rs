@@ -342,18 +342,22 @@ pub struct KvBudget {
     pub block_size: usize,
     /// Blocks each group keeps beyond its count (the executor's probe batch).
     pub probe_blocks: usize,
+    /// Most sequences and most tokens in a step, which bound what a window group holds.
+    pub max_num_seqs: usize,
+    pub max_num_batched_tokens: usize,
 }
 
-/// Groups layers by the kind of KV state they keep and splits `budget.bytes` between the groups.
-/// `layers` gives each layer's kind and its KV bytes per token. Returns the groups and each
-/// layer's group.
-///
-/// Every sequence holds the same number of table entries in every group, and a prefix can be
-/// resumed at a depth only while every group still holds its blocks there, so every group gets
-/// the same block count: a window group's blocks behind the window then stay cached as long as
-/// the full-attention blocks beside them.
-pub fn plan_groups(layers: &[(KvKind, usize)], budget: &KvBudget) -> anyhow::Result<(Vec<GroupSpec>, Vec<usize>)> {
-    let bs = budget.block_size;
+impl KvBudget {
+    /// Blocks a window group holds at most: per sequence its window, the block it writes, one its
+    /// step straddles and one given back but still read by the step in flight; and the tokens of
+    /// the step scheduled and the one in flight.
+    fn window_blocks(&self, window: usize) -> usize {
+        self.max_num_seqs * (window.div_ceil(self.block_size) + 3) + 2 * self.max_num_batched_tokens.div_ceil(self.block_size)
+    }
+}
+
+/// Groups `layers` by kind; returns the kinds, each layer's group and each group's block bytes.
+fn group_layers(layers: &[(KvKind, usize)], bs: usize) -> (Vec<KvKind>, Vec<usize>, Vec<usize>) {
     let mut kinds: Vec<KvKind> = Vec::new();
     let mut layer_group = Vec::with_capacity(layers.len());
     for &(kind, _) in layers {
@@ -363,10 +367,51 @@ pub fn plan_groups(layers: &[(KvKind, usize)], budget: &KvBudget) -> anyhow::Res
         });
         layer_group.push(g);
     }
-    let block_bytes: Vec<usize> = (0..kinds.len()).map(|g| layers.iter().zip(&layer_group).filter(|(_, &lg)| lg == g).map(|(l, _)| l.1 * bs).sum()).collect();
-    let n = (budget.bytes / block_bytes.iter().sum::<usize>()).saturating_sub(budget.probe_blocks);
-    anyhow::ensure!(n > 0, "KV cache of {} bytes is too small for this model", budget.bytes);
-    Ok((kinds.into_iter().map(|kind| GroupSpec { kind, num_blocks: n }).collect(), layer_group))
+    let block_bytes = (0..kinds.len()).map(|g| layers.iter().zip(&layer_group).filter(|(_, &lg)| lg == g).map(|(l, _)| l.1 * bs).sum()).collect();
+    (kinds, layer_group, block_bytes)
+}
+
+/// Groups layers by the kind of KV state they keep and splits `budget.bytes` between the groups.
+/// `layers` gives each layer's kind and its KV bytes per token. Returns the groups and each
+/// layer's group.
+///
+/// A window group gets what its sequences can hold at most ([`KvBudget::window_blocks`]), and
+/// full-attention groups the rest, all the same count. With no full-attention group, or a cache
+/// too small for that, every group gets the same count.
+pub fn plan_groups(layers: &[(KvKind, usize)], budget: &KvBudget) -> anyhow::Result<(Vec<GroupSpec>, Vec<usize>)> {
+    let (kinds, layer_group, block_bytes) = group_layers(layers, budget.block_size);
+    let p = budget.probe_blocks;
+    let equal = (budget.bytes / block_bytes.iter().sum::<usize>()).saturating_sub(p);
+    anyhow::ensure!(equal > 0, "KV cache of {} bytes is too small for this model", budget.bytes);
+    let mut num: Vec<usize> = kinds.iter().map(|&k| match k {
+        KvKind::Window(w) if kinds.contains(&KvKind::Full) => budget.window_blocks(w).min(equal),
+        _ => equal,
+    }).collect();
+    let (window_bytes, full_bytes) = kinds.iter().zip(&num).zip(&block_bytes).fold((0, 0), |(w, f), ((&k, &n), &bb)| if k == KvKind::Full { (w, f + bb) } else { (w + (n + p) * bb, f) });
+    if full_bytes > 0 {
+        let full = ((budget.bytes - window_bytes) / full_bytes).saturating_sub(p);
+        kinds.iter().zip(&mut num).filter(|(&k, _)| k == KvKind::Full).for_each(|(_, n)| *n = full);
+    }
+    Ok((kinds.into_iter().zip(num).map(|(kind, num_blocks)| GroupSpec { kind, num_blocks }).collect(), layer_group))
+}
+
+/// The bytes `plan_groups` turns into `tokens` in each full-attention group (`budget.bytes` is
+/// not read).
+pub fn kv_bytes(layers: &[(KvKind, usize)], tokens: usize, budget: &KvBudget) -> usize {
+    let (kinds, _, block_bytes) = group_layers(layers, budget.block_size);
+    let n = tokens.div_ceil(budget.block_size);
+    let has_full = kinds.contains(&KvKind::Full);
+    kinds
+        .iter()
+        .zip(&block_bytes)
+        .map(|(&k, bb)| {
+            let blocks = match k {
+                KvKind::Window(w) if has_full => budget.window_blocks(w).min(n),
+                _ => n,
+            };
+            (blocks + budget.probe_blocks) * bb
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -449,11 +494,37 @@ mod tests {
         assert_eq!(c2.acquire_prefix(&hs, |_, k| k == 0).num_blocks(), 0);
     }
 
+    fn budget(bytes: usize) -> KvBudget {
+        KvBudget { bytes, block_size: 16, probe_blocks: 2, max_num_seqs: 4, max_num_batched_tokens: 64 }
+    }
+
     #[test]
-    fn every_group_gets_the_same_block_count() {
+    fn window_groups_get_what_their_sequences_hold() {
         let layers = [(KvKind::Full, 100), (KvKind::Window(128), 100), (KvKind::Full, 100), (KvKind::Window(128), 100)];
-        let (groups, layer_group) = plan_groups(&layers, &KvBudget { bytes: 64_000_000, block_size: 16, probe_blocks: 2 }).unwrap();
+        let (groups, layer_group) = plan_groups(&layers, &budget(64_000_000)).unwrap();
         assert_eq!(layer_group, vec![0, 1, 0, 1]);
-        assert_eq!(groups.iter().map(|g| g.num_blocks).collect::<Vec<_>>(), vec![9998, 9998]);
+        // 4 sequences of 128 / 16 + 3 blocks and two steps of 64 / 16; the full group takes the
+        // rest of 64e6 / 3200-byte blocks, less 2 probe blocks in each group.
+        assert_eq!(groups.iter().map(|g| g.num_blocks).collect::<Vec<_>>(), vec![20_000 - 52 - 4, 52]);
+        assert_eq!(kv_bytes(&layers, (20_000 - 56) * 16, &budget(0)), 64_000_000);
+    }
+
+    #[test]
+    fn sizing_is_unchanged_without_window_layers() {
+        let layers = [(KvKind::Full, 100), (KvKind::Full, 100)];
+        let (groups, _) = plan_groups(&layers, &budget(64_000_000)).unwrap();
+        assert_eq!(groups, vec![GroupSpec { kind: KvKind::Full, num_blocks: 19_998 }]);
+        assert_eq!(kv_bytes(&layers, 19_998 * 16, &budget(0)), 64_000_000);
+    }
+
+    #[test]
+    fn small_caches_and_window_only_models_split_evenly() {
+        let mixed = [(KvKind::Full, 100), (KvKind::Window(128), 100)];
+        // 20 blocks a group is less than the window group's 52.
+        let (groups, _) = plan_groups(&mixed, &budget(64_000)).unwrap();
+        assert_eq!(groups.iter().map(|g| g.num_blocks).collect::<Vec<_>>(), vec![18, 18]);
+        assert_eq!(kv_bytes(&mixed, 18 * 16, &budget(0)), 64_000);
+        let window = [(KvKind::Window(128), 100)];
+        assert_eq!(plan_groups(&window, &budget(64_000_000)).unwrap().0[0].num_blocks, 39_998);
     }
 }

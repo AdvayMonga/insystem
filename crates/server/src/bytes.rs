@@ -102,6 +102,7 @@ pub struct BytesConfig {
     pub kv_disk_dir: Option<std::path::PathBuf>,
     pub block_size: usize,
     pub max_num_batched_tokens: usize,
+    pub max_num_seqs: usize,
     pub cost: CostModel,
 }
 
@@ -195,7 +196,7 @@ impl ByteExecutor {
     pub fn new(spec: ModelSpec, cfg: BytesConfig) -> anyhow::Result<Self> {
         let bs = cfg.block_size;
         let layers: Vec<(KvKind, usize)> = spec.layers.iter().map(|l| (l.attn.sliding_window.map_or(KvKind::Full, KvKind::Window), 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim)).collect();
-        let (groups, layer_group) = plan_groups(&layers, &KvBudget { bytes: cfg.kv_cache_bytes, block_size: bs, probe_blocks: 0 })?;
+        let (groups, layer_group) = plan_groups(&layers, &KvBudget { bytes: cfg.kv_cache_bytes, block_size: bs, probe_blocks: 0, max_num_seqs: cfg.max_num_seqs, max_num_batched_tokens: cfg.max_num_batched_tokens })?;
         let entry_len: Vec<usize> = (0..groups.len()).map(|g| spec.layers.iter().zip(&layer_group).filter(|(_, &lg)| lg == g).map(|(l, _)| 2 * l.attn.n_kv_heads * l.attn.head_dim * bs).sum()).collect();
         // Zeroed pages are mapped when first written, so an unused cache costs no memory.
         let cache = groups.iter().zip(&entry_len).map(|(g, &n)| vec![0u16; g.num_blocks * n]).collect();
@@ -387,7 +388,7 @@ mod tests {
 
     fn engine(spec: ModelSpec, store_bytes: usize, prefill: bool, depth: usize) -> Engine<ByteExecutor> {
         let cost = BytesArgs { bytes_step_s: 0.0, bytes_flops_per_s: 1e30, bytes_hbm_bytes_per_s: 1e30, ..Default::default() }.cost(&spec);
-        let exec = ByteExecutor::new(spec, BytesConfig { kv_cache_bytes: 1 << 20, kv_store_bytes: store_bytes, kv_disk_bytes: 0, kv_disk_dir: None, block_size: 16, max_num_batched_tokens: 64, cost }).unwrap();
+        let exec = ByteExecutor::new(spec, BytesConfig { kv_cache_bytes: 1 << 20, kv_store_bytes: store_bytes, kv_disk_bytes: 0, kv_disk_dir: None, block_size: 16, max_num_batched_tokens: 64, max_num_seqs: 4, cost }).unwrap();
         let cfg = EngineConfig { max_num_seqs: 8, max_num_batched_tokens: 64, max_model_len: 1024, enable_prefix_caching: true, eos_token_ids: vec![0], num_speculative_tokens: 0, pipeline_depth: depth, publish_kv_events: false, decode_reserve_tokens: 16, save_finished: prefill };
         Engine::new(cfg, exec).unwrap()
     }
