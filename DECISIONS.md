@@ -305,6 +305,12 @@ gpt-oss-20b the window group held about 1,300 blocks beside 300,000 full-attenti
 flight a prompt sent again was prefilled again (64 of ~800 tokens cached), where vLLM answered
 in 20 ms. Equal counts halve the tokens the cache holds for a model whose layers alternate, and
 every one of them can be resumed.
+Measured again 2026-12-31 (H200, gpt-oss-20b, AgentX, one run each): a window group sized for
+its running sequences (11,520 blocks at 1,024 sequences) let full attention hold 4.62M tokens
+instead of 2.40M, but cache read fell from 92.6% to 6.2% at 32 users (39.2K to 11.6K tokens/s)
+and from 36.3% to 3.8% at 64. AgentX resumes at the end of the previous prompt, where the window
+blocks were given back early in that request's life and were evicted long before the next turn
+arrived. To get both, size and retention, window and full groups need to share one pool.
 
 **D67. The step's token budget is 2,048 on a GPU and belongs to the setup.** At 512 every
 admission stall under load was the budget: on an H200 with gpt-oss-20b, 1,024 clients of 1K
