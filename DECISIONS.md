@@ -1003,3 +1003,26 @@ executor is the other cut: everything but the forward pass is the serving engine
   and a store. The store's pages are first touched during a fetch, as on any engine that has
   not filled its store yet.
 - **Not built:** replay taking the measured fetch times in place of its link term.
+
+**D77. Prefill attention shares each key tile across the kv group and splits long key ranges.**
+Measured on an H200 with gpt-oss-20b: a 512-token chunk over a 100K prefix spent 49.4 of a 64.2 ms
+step in attention, about 165 TF/s timed alone; vLLM's logged prompt throughput on AgentX implies about 400.
+- `attention_prefill_tc` ran a block per 4 query heads over 16 tokens, so each key tile fed 64
+  rows and every kv head's keys crossed L2 twice per tile. A block now covers the kv group's 8
+  heads (128 rows per tile), and K fragments load with `ldmatrix` instead of 32-bit reads.
+- A key range is split into runs, one per 32 chunks of 64 keys and at most 4 (`blockIdx.z`);
+  `attention_prefill_merge` combines them. Runs follow each sequence's own length, so a tile of a
+  long sequence splits and a short context stays one run: that run writes `out` itself and marks
+  the row for the merge to skip, and blocks of runs no range of the tile uses leave before
+  reading Q. Window layers are never split (3–4× slower split). The partial buffers grow to 4 runs
+  per row of the largest step (134 MB at 2,048 tokens).
+- Kernel alone against the old one on a paged cache (ms, 100K prefix): 128 tokens 2.18 to 1.00,
+  512 5.38 to 3.91, 2,048 17.97 to 15.69; 4 sequences at 50K over 448 tokens 4.45 to 2.42;
+  8 sequences at 8K–90K over 2,044 tokens 11.08 to 8.85; a 1K prefix 0.098 to 0.077 at 512
+  tokens and within 0.005 ms at 1,024 and 2,048.
+- `bench --profile`, attention per 2,048-token step: 100K 125.4 to 108.3 ms, 32K 53.0 to 46.7,
+  8 prompts of 32K 41.0 to 35.5. `bench --ab` over 16 long prompts (4K–45K words): prefill steps
+  1.073 (95% interval 1.068 to 1.077) at 2 in flight, 1.077 (1.073 to 1.081) at 8.
+- What bounds it now is the mma.sync issue rate with Q's rounding remainders, which double the
+  Q K^T multiplies: a Q in bf16 alone measured 1.2–1.3× faster again, and wgmma is the rest.
+
