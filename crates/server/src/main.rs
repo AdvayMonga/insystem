@@ -258,15 +258,23 @@ pub fn start_setup(a: &EngineArgs) -> anyhow::Result<Option<insystem_core::Setup
     }
 }
 
-/// `a` with the sizes `layout` names, for a model whose KV takes `bytes_per_token`.
-fn laid_out(a: &EngineArgs, layout: &insystem_core::Layout, bytes_per_token: usize) -> EngineArgs {
-    let gb = |tokens: usize| (tokens * bytes_per_token) as f64 / (1u64 << 30) as f64;
+/// The most tokens `a`'s engine takes in a step.
+fn step_tokens(a: &EngineArgs) -> usize {
+    a.max_num_batched_tokens.unwrap_or(if a.device == DeviceKind::Cpu { 512 } else { 2048 })
+}
+
+/// `a` with the sizes `layout` names, for a model of `spec`.
+fn laid_out(a: &EngineArgs, layout: &insystem_core::Layout, spec: &insystem_model::ModelSpec) -> EngineArgs {
+    let gb = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
     let mut a = a.clone();
     a.max_num_seqs = layout.max_num_seqs.unwrap_or(a.max_num_seqs);
     a.max_num_batched_tokens = layout.max_num_batched_tokens.or(a.max_num_batched_tokens);
     a.pipeline_depth = layout.pipeline_depth.or(a.pipeline_depth);
-    a.kv_cache_gb = layout.kv_tokens.map(gb).or(a.kv_cache_gb);
-    a.kv_store_gb = layout.store_tokens.map(gb).unwrap_or(a.kv_store_gb);
+    // A window group takes a fixed share, so the cache's bytes follow the planner, not tokens alone.
+    let layers: Vec<_> = spec.layers.iter().map(|l| (l.attn.sliding_window.map_or(insystem_core::KvKind::Full, insystem_core::KvKind::Window), 2 * 2 * l.attn.n_kv_heads * l.attn.head_dim)).collect();
+    let budget = insystem_core::kvcache::KvBudget { bytes: 0, block_size: a.block_size, probe_blocks: 0, max_num_seqs: a.max_num_seqs, max_num_batched_tokens: step_tokens(&a) };
+    a.kv_cache_gb = layout.kv_tokens.map(|t| gb(insystem_core::kvcache::kv_bytes(&layers, t, &budget))).or(a.kv_cache_gb);
+    a.kv_store_gb = layout.store_tokens.map(|t| gb(t * kv_bytes_per_token(spec))).unwrap_or(a.kv_store_gb);
     a
 }
 
@@ -275,7 +283,7 @@ fn laid_out(a: &EngineArgs, layout: &insystem_core::Layout, bytes_per_token: usi
 pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<engine_thread::ServerEngine> {
     let start = start_setup(a)?;
     let a = &match &start {
-        Some(s) => laid_out(a, &s.layout, kv_bytes_per_token(&insystem_model::hf::load_spec(&a.model)?)),
+        Some(s) => laid_out(a, &s.layout, &insystem_model::hf::load_spec(&a.model)?),
         None => a.clone(),
     };
     anyhow::ensure!(a.role != Role::Prefill || a.kv_store_gb > 0.0, "--role prefill keeps KV in the block store: set --kv-store-gb");
@@ -290,7 +298,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
     let max_model_len = a.max_model_len.unwrap_or(limit);
     anyhow::ensure!(max_model_len <= limit, "--max-model-len {max_model_len} exceeds the model's limit of {limit} positions");
     let kv_cache_bytes = a.kv_cache_gb.map(|g| (g * (1u64 << 30) as f64) as usize);
-    let max_num_batched_tokens = a.max_num_batched_tokens.unwrap_or(if a.device == DeviceKind::Cpu { 512 } else { 2048 });
+    let max_num_batched_tokens = step_tokens(a);
     let exec: Box<dyn Device> = match a.device {
         DeviceKind::Cpu => {
             let cfg = ExecutorConfig {
@@ -346,6 +354,7 @@ pub fn build_engine(a: &EngineArgs, publish_kv_events: bool) -> anyhow::Result<e
                     kv_disk_dir: a.kv_disk_dir.clone(),
                     block_size: a.block_size,
                     max_num_batched_tokens,
+                    max_num_seqs: a.max_num_seqs,
                     cost,
                 },
             )?)

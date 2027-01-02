@@ -1,0 +1,43 @@
++ cd /home/lab/insystem
++ tools/gpu-golden.sh
+built 47 kernels for sm_90a into kernels/build/sm_90a
+== --no-cuda-graphs --pipeline-depth 1
+loaded model=GptOssForCausalLM params_b=20.91 layers=24 seconds=7.1 kernels={"engine":"unknown","current":{"model":"41171ad1d86863fa","kernels":"d275cea72d63f799"},"base":null} kv_groups=[(Window(128), 432), (Full, 299862)] block_size=16
+{"pass":true,"prompts":8,"tokens_compared":171,"near_tie_divergences":1,"max_logprob_diff":0.15105819702148438,"mean_logprob_diff":0.013503307069526517,"tolerance":0.2378244400024414,"cached_prompt_tokens":0}
+== --pipeline-depth 1
+loaded model=GptOssForCausalLM params_b=20.91 layers=24 seconds=7.0 kernels={"engine":"unknown","current":{"model":"41171ad1d86863fa","kernels":"d275cea72d63f799"},"base":null} kv_groups=[(Window(128), 432), (Full, 299862)] block_size=16
+{"pass":true,"prompts":8,"tokens_compared":171,"near_tie_divergences":1,"max_logprob_diff":0.15105819702148438,"mean_logprob_diff":0.013503307069526517,"tolerance":0.2378244400024414,"cached_prompt_tokens":0}
+== --no-cuda-graphs
+loaded model=GptOssForCausalLM params_b=20.91 layers=24 seconds=6.9 kernels={"engine":"unknown","current":{"model":"41171ad1d86863fa","kernels":"d275cea72d63f799"},"base":null} kv_groups=[(Window(128), 432), (Full, 299862)] block_size=16
+{"pass":true,"prompts":8,"tokens_compared":171,"near_tie_divergences":1,"max_logprob_diff":0.15105819702148438,"mean_logprob_diff":0.013503307069526517,"tolerance":0.2378244400024414,"cached_prompt_tokens":0}
+== 
+loaded model=GptOssForCausalLM params_b=20.91 layers=24 seconds=6.7 kernels={"engine":"unknown","current":{"model":"41171ad1d86863fa","kernels":"d275cea72d63f799"},"base":null} kv_groups=[(Window(128), 432), (Full, 299862)] block_size=16
+{"pass":true,"prompts":8,"tokens_compared":171,"near_tie_divergences":1,"max_logprob_diff":0.15105819702148438,"mean_logprob_diff":0.013503307069526517,"tolerance":0.2378244400024414,"cached_prompt_tokens":0}
+== --kv-cache-gb 2 --max-num-batched-tokens 64 --repeat 2
+loaded model=GptOssForCausalLM params_b=20.91 layers=24 seconds=6.8 kernels={"engine":"unknown","current":{"model":"41171ad1d86863fa","kernels":"d275cea72d63f799"},"base":null} kv_groups=[(Window(128), 184), (Full, 5277)] block_size=16
+max_model_len set to what the KV cache holds; raise --kv-cache-gb for more max_model_len=84432 model_allows=131072
+{"pass":true,"prompts":16,"tokens_compared":329,"near_tie_divergences":3,"max_logprob_diff":0.14858245849609375,"mean_logprob_diff":0.012908590047430576,"tolerance":0.2378244400024414,"cached_prompt_tokens":432}
+== --kv-store-gb 8 --kv-cache-gb 2 --repeat 2
+loaded model=GptOssForCausalLM params_b=20.91 layers=24 seconds=6.7 kernels={"engine":"unknown","current":{"model":"41171ad1d86863fa","kernels":"d275cea72d63f799"},"base":null} kv_groups=[(Window(128), 432), (Full, 5029)] block_size=16
+max_model_len set to what the KV cache holds; raise --kv-cache-gb for more max_model_len=80464 model_allows=131072
+{"pass":true,"prompts":16,"tokens_compared":342,"near_tie_divergences":2,"max_logprob_diff":0.21836352348327637,"mean_logprob_diff":0.013702665309950013,"tolerance":0.2378244400024414,"cached_prompt_tokens":336}
+== --num-speculative-tokens 4 --max-num-seqs 4
+loaded model=GptOssForCausalLM params_b=20.91 layers=24 seconds=6.7 kernels={"engine":"unknown","current":{"model":"41171ad1d86863fa","kernels":"d275cea72d63f799"},"base":null} kv_groups=[(Window(128), 300), (Full, 299994)] block_size=16
+{"pass":true,"prompts":8,"tokens_compared":171,"near_tie_divergences":1,"max_logprob_diff":0.15105819702148438,"mean_logprob_diff":0.012161005107272003,"tolerance":0.2378244400024414,"cached_prompt_tokens":64}
+== disaggregated: prefill and decode engines sharing this GPU
+ok   prompt 0: 867 tokens, 864 from the prefill engine, 0.10s
+  first difference ' has' vs ' gave', margin 0.043
+ok   prompt 1: 1667 tokens, 1664 from the prefill engine, 0.09s
+ok   prompt 2: 2467 tokens, 2464 from the prefill engine, 0.10s
+  first difference ' has' vs ' posted', margin 0.015
+ok   prompt 3: 3267 tokens, 3264 from the prefill engine, 0.11s
+ok   prompt 4: 4067 tokens, 4064 from the prefill engine, 0.12s
+ok   prompt 5: 4867 tokens, 4864 from the prefill engine, 0.12s
+  first difference ' has' vs ' posted', margin 0.024
+ok   prompt 6: 5667 tokens, 5664 from the prefill engine, 0.13s
+ok   prompt 7: 6467 tokens, 6464 from the prefill engine, 0.14s
+kv fetched source=http://127.0.0.1:58149 trace_id=79d0b0a92244b32933dc2a17becb4e00 path=store blocks=300 wanted=300 ms=4
+kv fetched source=http://127.0.0.1:58149 trace_id=124342d60b1c6afb2ba71728bc7060fb path=store blocks=350 wanted=350 ms=4
+kv fetched source=http://127.0.0.1:58149 trace_id=42f53d77e7dd49a03d4e543d4147f772 path=store blocks=400 wanted=400 ms=5
+all passed
+golden exit 0
