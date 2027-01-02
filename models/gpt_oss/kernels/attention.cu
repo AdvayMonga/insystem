@@ -318,10 +318,15 @@ extern "C" __global__ void attention_bf16(const float* qkv, const int* positions
 }
 
 // ---- Tensor-core attention for prefill batches (d == 64) ----
-// Grid: (ceil(tokens / 16), n_kv); block: 32 * (n_heads / n_kv). Warp w is query head g * (nh / nkv) + w
-// over the block's 16 consecutive tokens. Keys stream through shared memory in chunks of 64, one
-// chunk range per distinct sequence among the tile's tokens; rows of other sequences are masked.
-// S = Q K^T and O += P V on mma.m16n8k16 (bf16 in, f32 accumulate), online softmax in base 2.
+// Grid: (ceil(tokens / 16), n_kv, parts); block: 32 * (n_heads / n_kv), at most 512. Warp w is query
+// head g * (n_heads / n_kv) + w over the block's 16 consecutive tokens, so all the kv group's heads
+// share each key tile. Keys stream through shared memory in chunks of 64, one chunk range per
+// distinct sequence among the tile's tokens; rows of other sequences are masked. Each range is split
+// into min(parts, chunks / min_run) contiguous runs of chunks (at least one), run blockIdx.z here. S = Q K^T and O += P V on
+// mma.m16n8k16 (bf16 in, f32 accumulate), online softmax in base 2. With parts == 1 the block
+// writes out; otherwise each row's max logit, denominator and unnormalized output go to
+// pm / pl / po at ((tile row) * n_heads + head) * parts + run for attention_prefill_merge, the
+// output only where the max logit is finite (the run saw a key of the row).
 // The tiles cover tokens sel[first..first + n_tokens] (0..n_tokens if sel is null).
 #define PA_KC 64
 #define PA_LD 72  // padded bf16 row stride of the K / V tiles
@@ -342,8 +347,11 @@ __device__ __forceinline__ void mma_bf16(float* c, uint32_t a0, uint32_t a1, uin
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* positions, const int* tok_bt, const int* tables, const __nv_bfloat16* kc, const __nv_bfloat16* vc,
-                                                const __nv_bfloat16* sinks, __nv_bfloat16* out, int n_tokens, int n_heads, int n_kv, int bs, int window, float scale, const int* sel, int first) {
+extern "C" __global__ void attention_prefill_tc(const float*, const int*, const int*, const int*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*,
+                                                float*, float*, float*, int, int, int, int, int, float, const int*, int, int, int);
+extern "C" __launch_bounds__(512) __global__ void attention_prefill_tc(const float* qkv, const int* positions, const int* tok_bt, const int* tables, const __nv_bfloat16* kc, const __nv_bfloat16* vc,
+                                                const __nv_bfloat16* sinks, __nv_bfloat16* out, float* pm, float* pl, float* po,
+                                                int n_tokens, int n_heads, int n_kv, int bs, int window, float scale, const int* sel, int first, int parts, int min_run) {
     const int d = 64;
     __shared__ __align__(16) __nv_bfloat16 ks2[2][PA_KC * PA_LD];
     __shared__ __align__(16) __nv_bfloat16 vs2[2][PA_KC * PA_LD];
@@ -353,7 +361,7 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
     pdl_wait();
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tid = lane & 3;
     int nthreads = blockDim.x, sh = bs_shift(bs);
-    int t0 = blockIdx.x * 16, h = blockIdx.y * (blockDim.x >> 5) + warp, g = (blockIdx.y * (blockDim.x >> 5)) / (n_heads / n_kv);
+    int g = blockIdx.y, h = g * (n_heads / n_kv) + warp, z = blockIdx.z, t0 = blockIdx.x * 16;
     if (threadIdx.x < 16) {
         int i = t0 + threadIdx.x;
         if (i < n_tokens) {
@@ -370,7 +378,15 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
             done[threadIdx.x] = 1;
         }
     }
-    // Q fragments, scaled by scale * log2(e)
+    // Blocks of runs past the first have nothing to do when every range of the tile is one run
+    __syncthreads();
+    if (z > 0) {
+        int lo = 0x7fffffff, hi = -1;
+        for (int r = 0; r < 16; r++)
+            if (r_p[r] >= 0) lo = min(lo, r_lo[r]), hi = max(hi, r_p[r]);
+        if ((hi - lo + PA_KC) / PA_KC < 2 * min_run) return;
+    }
+    // Q fragments, scaled by scale * log2(e), and their bf16 rounding remainders
     const float qs = scale * 1.4426950408889634f;
     uint32_t qa[4][4], ql[4][4];
     {
@@ -404,9 +420,11 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
     __syncthreads();
     int tbA = r_tb[gid], tbB = r_tb[gid + 8];
     int loA = r_lo[gid], loB = r_lo[gid + 8], pA = r_p[gid], pB = r_p[gid + 8];
+    bool oneA = true, oneB = true;  // the row's range is a single run
     while (true) {
         if (threadIdx.x == 0) {
             int b = -1, lo = 0x7fffffff, hi = -1, maxlo = -1, minp = 0x7fffffff, all = 1;
+#pragma unroll 1
             for (int r = 0; r < 16; r++)
                 if (!done[r]) {
                     if (b < 0) b = r_tb[r];
@@ -430,7 +448,10 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
         if (b < 0) break;
         const int* table = tables + b;
         bool inA = tbA == b, inB = tbB == b;
-        int nch = (khi - klo + PA_KC) / PA_KC;
+        int nch = (khi - klo + PA_KC) / PA_KC, runs = max(1, min(parts, nch / min_run)), per = (nch + runs - 1) / runs;
+        int c0 = min(nch, z * per), c1 = z < runs ? min(nch, c0 + per) : c0;
+        if (inA) oneA = runs == 1;
+        if (inB) oneB = runs == 1;
         auto issue = [&](int ci) {
             int kb = klo + ci * PA_KC;
             __nv_bfloat16* kd = ks2[ci & 1];
@@ -447,10 +468,10 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
             }
             asm volatile("cp.async.commit_group;");
         };
-        issue(0);
-        for (int ci = 0; ci < nch; ci++) {
+        if (c0 < c1) issue(c0);
+        for (int ci = c0; ci < c1; ci++) {
             int k0 = klo + ci * PA_KC;
-            if (ci + 1 < nch) {
+            if (ci + 1 < c1) {
                 issue(ci + 1);
                 asm volatile("cp.async.wait_group 1;");
             } else {
@@ -460,18 +481,21 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
             const __nv_bfloat16* ks = ks2[ci & 1];
             const __nv_bfloat16* vs = vs2[ci & 1];
             bool nomask = allin && k0 >= maxlo && k0 + PA_KC - 1 <= minp;
-            // S = Q K^T: 16 x 64
+            // S = Q K^T: 16 x 64; ldmatrix.x4 gives keys j*8 + (lane & 7) at columns kp*32 + (lane >> 3) * 8
             float s[8][4];
 #pragma unroll
             for (int j = 0; j < 8; j++) {
                 s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
-                const __nv_bfloat16* kr = ks + (j * 8 + gid) * PA_LD + 2 * tid;
 #pragma unroll
-                for (int kk = 0; kk < 4; kk++) {
-                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(kr + kk * 16);
-                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(kr + kk * 16 + 8);
+                for (int kp = 0; kp < 2; kp++) {
+                    uint32_t sa = (uint32_t)__cvta_generic_to_shared(ks + (j * 8 + (lane & 7)) * PA_LD + kp * 32 + (lane >> 3) * 8);
+                    uint32_t b0, b1, b2, b3;
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(sa));
+                    int kk = 2 * kp;
                     mma_bf16(s[j], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b0, b1);
                     mma_bf16(s[j], ql[kk][0], ql[kk][1], ql[kk][2], ql[kk][3], b0, b1);
+                    mma_bf16(s[j], qa[kk + 1][0], qa[kk + 1][1], qa[kk + 1][2], qa[kk + 1][3], b2, b3);
+                    mma_bf16(s[j], ql[kk + 1][0], ql[kk + 1][1], ql[kk + 1][2], ql[kk + 1][3], b2, b3);
                 }
             }
             // mask and row max
@@ -496,7 +520,7 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
             }
             float n0 = fmaxf(m0, mx0), n1 = fmaxf(m1, mx1);
             float u0 = n0 == -INFINITY ? 0.f : n0, u1 = n1 == -INFINITY ? 0.f : n1;
-            float c0 = ex2(m0 - u0), c1 = ex2(m1 - u1);
+            float f0 = ex2(m0 - u0), f1 = ex2(m1 - u1);
             m0 = n0;
             m1 = n1;
             float ps0 = 0.f, ps1 = 0.f;
@@ -508,13 +532,13 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
                 s[j][3] = ex2(s[j][3] - u1);
                 ps0 += s[j][0] + s[j][1];
                 ps1 += s[j][2] + s[j][3];
-                o[j][0] *= c0;
-                o[j][1] *= c0;
-                o[j][2] *= c1;
-                o[j][3] *= c1;
+                o[j][0] *= f0;
+                o[j][1] *= f0;
+                o[j][2] *= f1;
+                o[j][3] *= f1;
             }
-            l0 = l0 * c0 + ps0;
-            l1 = l1 * c1 + ps1;
+            l0 = l0 * f0 + ps0;
+            l1 = l1 * f1 + ps1;
             // O += P V
 #pragma unroll
             for (int kk = 0; kk < 4; kk++) {
@@ -542,19 +566,66 @@ extern "C" __global__ void attention_prefill_tc(const float* qkv, const int* pos
         l0 += __shfl_xor_sync(0xffffffff, l0, x);
         l1 += __shfl_xor_sync(0xffffffff, l1, x);
     }
+    // a single-run row is written in full by run 0, which marks it done for the merge with pm = +inf
+    bool va = t0 + gid < n_tokens, vb = t0 + gid + 8 < n_tokens;
+    bool fa = va && (parts == 1 || oneA), fb = vb && (parts == 1 || oneB);
+    if (parts > 1) {
+        size_t ia = ((size_t)(t0 + gid) * n_heads + h) * parts + z, ib = ((size_t)(t0 + gid + 8) * n_heads + h) * parts + z;
+        bool pa = va && !fa, pb = vb && !fb;
+        if (tid == 0) {
+            if (pa) pm[ia] = m0, pl[ia] = l0;
+            if (pb) pm[ib] = m1, pl[ib] = l1;
+            if (fa && z == 0) pm[ia] = INFINITY;
+            if (fb && z == 0) pm[ib] = INFINITY;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            int c = j * 8 + 2 * tid;
+            if (pa && m0 != -INFINITY) *reinterpret_cast<float2*>(po + ia * d + c) = make_float2(o[j][0], o[j][1]);
+            if (pb && m1 != -INFINITY) *reinterpret_cast<float2*>(po + ib * d + c) = make_float2(o[j][2], o[j][3]);
+        }
+        if (z > 0) return;
+    }
     float sk = sinks ? bf(sinks[h]) * 1.4426950408889634f : -INFINITY;
     float M0 = fmaxf(m0, sk), M1 = fmaxf(m1, sk);
-    float f0 = m0 == -INFINITY ? 0.f : ex2(m0 - M0), f1 = m1 == -INFINITY ? 0.f : ex2(m1 - M1);
-    float L0 = l0 * f0 + (sinks ? ex2(sk - M0) : 0.f), L1 = l1 * f1 + (sinks ? ex2(sk - M1) : 0.f);
-    float i0 = L0 > 0.f ? f0 / L0 : 0.f, i1 = L1 > 0.f ? f1 / L1 : 0.f;
-    bool va = t0 + gid < n_tokens, vb = t0 + gid + 8 < n_tokens;
+    float e0 = m0 == -INFINITY ? 0.f : ex2(m0 - M0), e1 = m1 == -INFINITY ? 0.f : ex2(m1 - M1);
+    float L0 = l0 * e0 + (sinks ? ex2(sk - M0) : 0.f), L1 = l1 * e1 + (sinks ? ex2(sk - M1) : 0.f);
+    float i0 = L0 > 0.f ? e0 / L0 : 0.f, i1 = L1 > 0.f ? e1 / L1 : 0.f;
     int ta = !va ? 0 : sel ? sel[first + t0 + gid] : t0 + gid, tb2 = !vb ? 0 : sel ? sel[first + t0 + gid + 8] : t0 + gid + 8;
 #pragma unroll
     for (int j = 0; j < 8; j++) {
         int c = j * 8 + 2 * tid;
-        if (va) *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)ta * n_heads + h) * d + c) = __floats2bfloat162_rn(o[j][0] * i0, o[j][1] * i0);
-        if (vb) *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)tb2 * n_heads + h) * d + c) = __floats2bfloat162_rn(o[j][2] * i1, o[j][3] * i1);
+        if (fa) *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)ta * n_heads + h) * d + c) = __floats2bfloat162_rn(o[j][0] * i0, o[j][1] * i0);
+        if (fb) *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)tb2 * n_heads + h) * d + c) = __floats2bfloat162_rn(o[j][2] * i1, o[j][3] * i1);
     }
+}
+
+// Merges the runs of attention_prefill_tc (parts > 1) into out; a run with no finite max logit has
+// no output, and a row whose run 0 has max logit +inf is already in out.
+// Grid: (tokens, ceil(n_heads / 8)); block: 256, a warp per head, 2 dims per lane.
+extern "C" __global__ void attention_prefill_merge(const __nv_bfloat16* sinks, const float* pm, const float* pl, const float* po, __nv_bfloat16* out,
+                                                   int n_heads, int parts, const int* sel, int first) {
+    const int d = 64;
+    pdl_wait();
+    int i = blockIdx.x, t = sel ? sel[first + i] : i, hd = blockIdx.y * 8 + (threadIdx.x >> 5), j = 2 * (threadIdx.x & 31);
+    if (hd >= n_heads) return;
+    size_t base = ((size_t)i * n_heads + hd) * parts;
+    if (pm[base] == INFINITY) return;
+    float sink = sinks ? bf(sinks[hd]) * 1.4426950408889634f : -INFINITY;
+    float M = sink;
+    for (int r = 0; r < parts; r++) M = fmaxf(M, pm[base + r]);
+    float L = sinks ? ex2(sink - M) : 0.f, a0 = 0.f, a1 = 0.f;
+    for (int r = 0; r < parts; r++) {
+        float mr = pm[base + r];
+        if (mr == -INFINITY) continue;
+        float sc = ex2(mr - M);
+        float2 v = *reinterpret_cast<const float2*>(po + (base + r) * d + j);
+        L += pl[base + r] * sc;
+        a0 += v.x * sc;
+        a1 += v.y * sc;
+    }
+    float inv = L > 0.f ? 1.f / L : 0.f;
+    *reinterpret_cast<__nv_bfloat162*>(out + ((size_t)t * n_heads + hd) * d + j) = __floats2bfloat162_rn(a0 * inv, a1 * inv);
 }
 
 // The partitions a decode row at position p uses, at least 80 keys each from `first` (the row's

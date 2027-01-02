@@ -71,6 +71,14 @@ fn decode_parts(t: usize, nh: usize) -> usize {
     (PARTIALS / (t * nh).max(1)).clamp(1, 128)
 }
 
+// Key runs per prefill row on a full-attention layer, as many as the `cap` partials of the buffers
+// hold, at most 4; the kernel gives a sequence one run per PREFILL_RUN chunks of 64 keys, so long
+// contexts split and balance across sequences, and short ones don't. Window layers read few keys.
+fn prefill_parts(tp: usize, nh: usize, window: i32, cap: usize) -> usize {
+    if window > 0 { 1 } else { (cap / (tp * nh).max(1)).clamp(1, 4) }
+}
+const PREFILL_RUN: i32 = 32;
+
 // Partitions the partial buffers hold when a step's rows are few.
 const PARTIALS: usize = 32768;
 
@@ -102,9 +110,9 @@ pub fn scratch(st: &Arc<CudaStream>, spec: &ModelSpec, w: &Weights, t: usize, ns
         gsorted: st.alloc_zeros(t * top_k)?,
         gtiles: st.alloc_zeros(4 + 3 * ((t * top_k).div_ceil(64) + n_experts))?,
         gact: st.alloc_zeros(t * top_k * inter)?,
-        part_m: st.alloc_zeros((t * a.n_heads).max(PARTIALS))?,
-        part_l: st.alloc_zeros((t * a.n_heads).max(PARTIALS))?,
-        part_o: st.alloc_zeros((t * a.n_heads).max(PARTIALS) * a.head_dim)?,
+        part_m: st.alloc_zeros((4 * t * a.n_heads).max(PARTIALS))?,
+        part_l: st.alloc_zeros((4 * t * a.n_heads).max(PARTIALS))?,
+        part_o: st.alloc_zeros((4 * t * a.n_heads).max(PARTIALS) * a.head_dim)?,
         tick: st.alloc_zeros(t * a.n_heads)?,
         inv_freq: st.clone_htod(&inv)?,
         rope_scale,
@@ -197,18 +205,28 @@ pub fn forward(x: &mut CudaExecutor, pkg: &KernelPackage, w: &Weights, s: &mut S
         let scale = 1.0 / (d as f32).sqrt();
         let parts = attn_parts(t, nh as usize) as u32;
         let use4 = d == 64 && nh % nkv == 0 && (nh / nkv) % 4 == 0;
-        let pw = if (nh / nkv) % 4 == 0 { 4 } else { nh / nkv };
         // The prefill kernel shares each sequence's keys across a tile of its tokens, so it takes
         // the sequences with 8 tokens or more and the split-K kernel the rest (decode rows).
         let tc = t >= 64 && ns < t && d == 64 && use4 && (nh / nkv) <= 16;
         let short = if tc { x.io.n_short.min(t) } else { t };
         if short < t {
+            let tp = t - short;
+            let parts = prefill_parts(tp, nh as usize, window, s.part_m.len());
             let k = kernel(&st, pkg.get("attention_prefill_tc")?).ptr(&s.qkv).ptr(&x.io.positions).ptr(&x.io.tok_bt).ptr(&x.io.tables[g]).ptr(&x.k_cache[layer]).ptr(&x.v_cache[layer]);
             let k = match &lw.sinks {
                 Some(sinks) => k.ptr(sinks),
                 None => k.null(),
             };
-            unsafe { k.ptr_mut(&mut s.attn).int((t - short) as i32).int(nh).int(nkv).int(bs).int(window).float(scale).ptr(&x.io.sel).int(short as i32).run(Shape { grid: ((t - short).div_ceil(16) as u32, (nh / pw) as u32, 1), block: 32 * pw as u32, pdl: true }) }?;
+            let k = k.ptr_mut(&mut s.attn).ptr_mut(&mut s.part_m).ptr_mut(&mut s.part_l).ptr_mut(&mut s.part_o);
+            unsafe { k.int(tp as i32).int(nh).int(nkv).int(bs).int(window).float(scale).ptr(&x.io.sel).int(short as i32).int(parts as i32).int(PREFILL_RUN).run(Shape { grid: (tp.div_ceil(16) as u32, nkv as u32, parts as u32), block: 32 * (nh / nkv) as u32, pdl: true }) }?;
+            if parts > 1 {
+                let k = kernel(&st, pkg.get("attention_prefill_merge")?);
+                let k = match &lw.sinks {
+                    Some(sinks) => k.ptr(sinks),
+                    None => k.null(),
+                };
+                unsafe { k.ptr(&s.part_m).ptr(&s.part_l).ptr(&s.part_o).ptr_mut(&mut s.attn).int(nh).int(parts as i32).ptr(&x.io.sel).int(short as i32).run(Shape { grid: (tp as u32, (nh as u32).div_ceil(8), 1), block: 256, pdl: true }) }?;
+            }
         }
         if short == 0 {
             // every token went to the prefill kernel
