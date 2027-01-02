@@ -14,3 +14,7 @@ fetch = "local/bench"
 [jobs.gpu-check]    # every seed setup, simulator against the engine
 run = "bench/gpu-check/run.sh C1"
 fetch = "bench/gpu-check/out"
+
+[jobs.gap]          # insystem against vLLM: AgentX on both first, then the shapes, profile and cold start; full tier
+run = "export PATH=/usr/local/cuda/bin:$PATH && cargo build -q --release --locked --bin insystem && tools/build-kernels.sh sm_90a ~/kernels/sm_90a && P=~/venvs/aiperf/bin/python && $P bench/run.py insystem --tier full --out local/gap --suite agentx; $P bench/run.py vllm --tier full --out local/gap --suite agentx; $P bench/run.py insystem --tier full --out local/gap --suite shapes profile cold; $P bench/run.py vllm --tier full --out local/gap --suite shapes cold"
+fetch = "local/gap"

@@ -1,0 +1,4449 @@
+{
+  "schema_version": "1.1",
+  "aiperf_version": "0.15.0",
+  "benchmark_id": "3d5795764f2c",
+  "summary": {
+    "endpoints_configured": [
+      "http://localhost:8000/metrics"
+    ],
+    "endpoints_successful": [
+      "http://localhost:8000/metrics"
+    ],
+    "start_time": "2027-01-01T05:15:52.947877",
+    "end_time": "2027-01-01T05:31:22.955710",
+    "endpoint_info": {
+      "http://localhost:8000/metrics": {
+        "total_fetches": 4813,
+        "first_fetch_ns": 1798779864173630767,
+        "last_fetch_ns": 1798781484958162415,
+        "avg_fetch_latency_ms": 95.43333258902972,
+        "unique_updates": 4812,
+        "first_update_ns": 1798779864173630767,
+        "last_update_ns": 1798781484958162415,
+        "duration_seconds": 1620.784531648,
+        "avg_update_interval_ms": 336.8914012986905,
+        "median_update_interval_ms": 334.217485
+      }
+    },
+    "phase_time_ranges": {
+      "profiling": {
+        "start_ns": 1798780552947877063,
+        "end_ns": 1798781482955709948
+      },
+      "warmup": {
+        "start_ns": 1798779864557764870,
+        "end_ns": 1798780552931081289
+      }
+    }
+  },
+  "metrics_phase": "profiling",
+  "metrics": {
+    "insystem_admission_stalls": {
+      "type": "counter",
+      "description": "Scheduling passes that left requests waiting, by what stopped admission.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "budget"
+          },
+          "stats": {
+            "total": 5539.0,
+            "rate": 5.942960362598291
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "kv"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "preempted"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "seqs"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "setup"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_attention_cover_ratio": {
+      "type": "histogram",
+      "description": "Share of a probe's attended blocks that holds `mass` of its attention.",
+      "unit": "ratio",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "mass": "0.5"
+          },
+          "stats": {
+            "count": 1056,
+            "sum": 4.385497232400372,
+            "avg": 0.004152932985227625,
+            "count_rate": 1.1330142883018226,
+            "sum_rate": 0.004705332410622841,
+            "p1_estimate": 0.0,
+            "p5_estimate": 0.00014902731332953233,
+            "p10_estimate": 0.0003798691887258796,
+            "p25_estimate": 0.0010723948149149215,
+            "p50_estimate": 0.002298989101766446,
+            "p75_estimate": 0.0038551252151304257,
+            "p90_estimate": 0.004788806883148814,
+            "p95_estimate": 0.017179744805885494,
+            "p99_estimate": 0.04230466535564296
+          },
+          "buckets": {
+            "0.01": 961,
+            "0.02": 1019,
+            "0.05": 1052,
+            "0.1": 1056,
+            "0.2": 1056,
+            "0.3": 1056,
+            "0.5": 1056,
+            "0.75": 1056,
+            "1": 1056,
+            "+Inf": 1056
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "mass": "0.9"
+          },
+          "stats": {
+            "count": 1056,
+            "sum": 115.19611348882955,
+            "avg": 0.10908722868260375,
+            "count_rate": 1.1330142883018226,
+            "sum_rate": 0.12359738876863846,
+            "p1_estimate": 0.0016767226190193406,
+            "p5_estimate": 0.008829264991900697,
+            "p10_estimate": 0.015678190455928078,
+            "p25_estimate": 0.0405791360326212,
+            "p50_estimate": 0.08549178264737467,
+            "p75_estimate": 0.15741141623656313,
+            "p90_estimate": 0.23000687796917169,
+            "p95_estimate": 0.2788494705617643,
+            "p99_estimate": 0.4419388799943396
+          },
+          "buckets": {
+            "0.01": 59,
+            "0.02": 134,
+            "0.05": 312,
+            "0.1": 593,
+            "0.2": 907,
+            "0.3": 1015,
+            "0.5": 1053,
+            "0.75": 1056,
+            "1": 1056,
+            "+Inf": 1056
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "mass": "0.99"
+          },
+          "stats": {
+            "count": 1056,
+            "sum": 497.5801456801955,
+            "avg": 0.47119331977291246,
+            "count_rate": 1.1330142883018226,
+            "sum_rate": 0.5338687638550795,
+            "p1_estimate": 0.07107097837537023,
+            "p5_estimate": 0.15273897167611358,
+            "p10_estimate": 0.2140890536009608,
+            "p25_estimate": 0.3264302754732389,
+            "p50_estimate": 0.4780107352433538,
+            "p75_estimate": 0.619561750778599,
+            "p90_estimate": 0.7067038212631805,
+            "p95_estimate": 0.7357511780913744,
+            "p99_estimate": 0.9269505300255778
+          },
+          "buckets": {
+            "0.01": 1,
+            "0.02": 2,
+            "0.05": 7,
+            "0.1": 16,
+            "0.2": 83,
+            "0.3": 205,
+            "0.5": 553,
+            "0.75": 1007,
+            "1": 1056,
+            "+Inf": 1056
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "mass": "0.5"
+          },
+          "stats": {
+            "count": 1056,
+            "sum": 149.44444444444542,
+            "avg": 0.14151936026936118,
+            "count_rate": 1.1330142883018226,
+            "sum_rate": 0.16034345725651952,
+            "p1_estimate": 0.1,
+            "p5_estimate": 0.10077133290913642,
+            "p10_estimate": 0.10223623048264918,
+            "p25_estimate": 0.10663092320318747,
+            "p50_estimate": 0.11395541107075126,
+            "p75_estimate": 0.2,
+            "p90_estimate": 0.23310747715416916,
+            "p95_estimate": 0.25404001683670885,
+            "p99_estimate": 0.36328152759484517
+          },
+          "buckets": {
+            "0.01": 0,
+            "0.02": 0,
+            "0.05": 0,
+            "0.1": 0,
+            "0.2": 787,
+            "0.3": 1039,
+            "0.5": 1056,
+            "0.75": 1056,
+            "1": 1056,
+            "+Inf": 1056
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "mass": "0.9"
+          },
+          "stats": {
+            "count": 1056,
+            "sum": 464.4583333333326,
+            "avg": 0.43982796717171646,
+            "count_rate": 1.1330142883018226,
+            "sum_rate": 0.49833137120029974,
+            "p1_estimate": 0.13389219009437847,
+            "p5_estimate": 0.21107825128956714,
+            "p10_estimate": 0.2504439229313582,
+            "p25_estimate": 0.32296638722378357,
+            "p50_estimate": 0.4085590746782129,
+            "p75_estimate": 0.5597557224894324,
+            "p90_estimate": 0.675435547050836,
+            "p95_estimate": 0.7139954885713038,
+            "p99_estimate": 0.8767736129889652
+          },
+          "buckets": {
+            "0.01": 0,
+            "0.02": 0,
+            "0.05": 0,
+            "0.1": 0,
+            "0.2": 29,
+            "0.3": 163,
+            "0.5": 686,
+            "0.75": 1028,
+            "1": 1056,
+            "+Inf": 1056
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "mass": "0.99"
+          },
+          "stats": {
+            "count": 1056,
+            "sum": 890.4444444444719,
+            "avg": 0.8432239057239317,
+            "count_rate": 1.1330142883018226,
+            "sum_rate": 0.9553847334228837,
+            "p1_estimate": 0.46672457588457406,
+            "p5_estimate": 0.5683310549291359,
+            "p10_estimate": 0.6645901790167272,
+            "p25_estimate": 0.7932544663893425,
+            "p50_estimate": 0.8687117164979409,
+            "p75_estimate": 0.9328928056552098,
+            "p90_estimate": 0.9687131028962741,
+            "p95_estimate": 0.9806532019766289,
+            "p99_estimate": 0.9902052812409127
+          },
+          "buckets": {
+            "0.01": 0,
+            "0.02": 0,
+            "0.05": 0,
+            "0.1": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 13,
+            "0.75": 150,
+            "1": 1056,
+            "+Inf": 1056
+          }
+        }
+      ]
+    },
+    "insystem_attention_first_block_mass": {
+      "type": "counter",
+      "description": "Probed attention mass on a sequence's first block.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full"
+          },
+          "stats": {
+            "total": 17.274080173959355,
+            "rate": 0.018533882248453773
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_attention_mass_within_distance": {
+      "type": "counter",
+      "description": "Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "+Inf"
+          },
+          "stats": {
+            "total": 828.0848352067632,
+            "rate": 0.8884772255826922
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "0"
+          },
+          "stats": {
+            "total": 143.0839411234483,
+            "rate": 0.15351908117367774
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "1024"
+          },
+          "stats": {
+            "total": 519.197536110617,
+            "rate": 0.557062714833741
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "16"
+          },
+          "stats": {
+            "total": 212.22896776573998,
+            "rate": 0.2277068682482295
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "16384"
+          },
+          "stats": {
+            "total": 705.7374938033072,
+            "rate": 0.7572070684369944
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "256"
+          },
+          "stats": {
+            "total": 432.872414097831,
+            "rate": 0.4644418846444563
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "262144"
+          },
+          "stats": {
+            "total": 828.0848352067632,
+            "rate": 0.8884772255826922
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "4096"
+          },
+          "stats": {
+            "total": 593.534636755371,
+            "rate": 0.63682123489192
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "64"
+          },
+          "stats": {
+            "total": 301.9193089518658,
+            "rate": 0.3239383437089738
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "65536"
+          },
+          "stats": {
+            "total": 802.894795102763,
+            "rate": 0.861450070885033
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "+Inf"
+          },
+          "stats": {
+            "total": 602.4050009292523,
+            "rate": 0.6463385164747307
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "0"
+          },
+          "stats": {
+            "total": 336.2895351871848,
+            "rate": 0.36081519732335127
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "1024"
+          },
+          "stats": {
+            "total": 602.4050009292523,
+            "rate": 0.6463385164747307
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "16"
+          },
+          "stats": {
+            "total": 458.7139158308855,
+            "rate": 0.4921680121962812
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "16384"
+          },
+          "stats": {
+            "total": 602.4050009292523,
+            "rate": 0.6463385164747307
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "256"
+          },
+          "stats": {
+            "total": 602.4050009292523,
+            "rate": 0.6463385164747307
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "262144"
+          },
+          "stats": {
+            "total": 602.4050009292523,
+            "rate": 0.6463385164747307
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "4096"
+          },
+          "stats": {
+            "total": 602.4050009292523,
+            "rate": 0.6463385164747307
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "64"
+          },
+          "stats": {
+            "total": 553.3192258765048,
+            "rate": 0.5936729061649465
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "65536"
+          },
+          "stats": {
+            "total": 602.4050009292523,
+            "rate": 0.6463385164747307
+          }
+        }
+      ]
+    },
+    "insystem_attention_probes": {
+      "type": "counter",
+      "description": "Attention probes: one query token in one layer, its mass averaged over heads.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full"
+          },
+          "stats": {
+            "total": 1056.0,
+            "rate": 1.1330142883018226
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window"
+          },
+          "stats": {
+            "total": 1056.0,
+            "rate": 1.1330142883018226
+          }
+        }
+      ]
+    },
+    "insystem_attention_sink_logit_mass": {
+      "type": "counter",
+      "description": "Probed attention mass on learned sink logits, outside every block.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full"
+          },
+          "stats": {
+            "total": 227.9150532418862,
+            "rate": 0.2445369430323179
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window"
+          },
+          "stats": {
+            "total": 453.5949657782912,
+            "rate": 0.4866757361066101
+          }
+        }
+      ]
+    },
+    "insystem_exec_seconds": {
+      "type": "counter",
+      "description": "Time the engine waited on the executor.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 917.44704811,
+            "rate": 0.9843566423001512
+          }
+        }
+      ]
+    },
+    "insystem_generation_tokens": {
+      "type": "counter",
+      "description": "Tokens generated for finished requests.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 116727.0,
+            "rate": 125.23992313504436
+          }
+        }
+      ]
+    },
+    "insystem_http_responses": {
+      "type": "counter",
+      "description": "Responses, by path and status.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "code": "200",
+            "path": "/metrics"
+          },
+          "stats": {
+            "total": 3640.0,
+            "rate": 3.9054659180100706
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "code": "200",
+            "path": "/v1/chat/completions"
+          },
+          "stats": {
+            "total": 249.0,
+            "rate": 0.26715961911662295
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "code": "200",
+            "path": "/v1/models"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_inter_token_latency_seconds": {
+      "type": "histogram",
+      "description": "Between consecutive output tokens.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 116534,
+            "sum": 19445.34934765667,
+            "avg": 0.1668641713805127,
+            "count_rate": 125.03284760697406,
+            "sum_rate": 20.86350251128365,
+            "p1_estimate": 0.08181519947864804,
+            "p5_estimate": 0.08671280824597877,
+            "p10_estimate": 0.09283481920514214,
+            "p25_estimate": 0.11886686622452189,
+            "p50_estimate": 0.1584528027573869,
+            "p75_estimate": 0.20517040624348504,
+            "p90_estimate": 0.25733459124500374,
+            "p95_estimate": 0.2806247648009861,
+            "p99_estimate": 0.30569885150947745
+          },
+          "buckets": {
+            "0.001": 26,
+            "0.0025": 42,
+            "0.005": 111,
+            "0.01": 118,
+            "0.025": 118,
+            "0.05": 118,
+            "0.075": 170,
+            "0.1": 14029,
+            "0.15": 50964,
+            "0.2": 84084,
+            "0.3": 114753,
+            "0.5": 116534,
+            "0.75": 116534,
+            "1": 116534,
+            "2.5": 116534,
+            "5": 116534,
+            "10": 116534,
+            "20": 116534,
+            "40": 116534,
+            "80": 116534,
+            "+Inf": 116534
+          }
+        }
+      ]
+    },
+    "insystem_kv_cache_usage_ratio": {
+      "type": "gauge",
+      "description": "Share of KV cache blocks in use, over all groups.",
+      "unit": "ratio",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.3151298818289403,
+            "min": 0.0,
+            "max": 0.43898481284277724,
+            "std": 0.06268199502217453,
+            "p1": 0.07230229706585993,
+            "p5": 0.22542732622067024,
+            "p10": 0.24871052438674934,
+            "p25": 0.28922821385969705,
+            "p50": 0.31413058689466283,
+            "p75": 0.3492579684261734,
+            "p90": 0.3951406428052592,
+            "p95": 0.4143579944156042,
+            "p99": 0.43117122370236105
+          }
+        }
+      ]
+    },
+    "insystem_kv_cached_blocks": {
+      "type": "gauge",
+      "description": "KV cache blocks holding a cached prefix, over all groups.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 299807.1430107527,
+            "min": 299681.0,
+            "max": 300120.0,
+            "std": 33.76831369694591,
+            "p1": 299697.0,
+            "p5": 299746.0,
+            "p10": 299754.0,
+            "p25": 299799.0,
+            "p50": 299816.0,
+            "p75": 299828.0,
+            "p90": 299834.0,
+            "p95": 299836.0,
+            "p99": 299854.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_disk_blocks": {
+      "type": "gauge",
+      "description": "Block store entries on disk.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "p1": 0.0,
+            "p5": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_disk_usage_ratio": {
+      "type": "gauge",
+      "description": "Share of the disk tier's entries in use.",
+      "unit": "ratio",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "p1": 0.0,
+            "p5": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_evicted_blocks": {
+      "type": "counter",
+      "description": "Cached blocks the KV cache gave up, by group.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "group": "0"
+          },
+          "stats": {
+            "total": 683289.0,
+            "rate": 733.1214015525228
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "group": "1"
+          },
+          "stats": {
+            "total": 709118.0,
+            "rate": 760.8341156174355
+          }
+        }
+      ]
+    },
+    "insystem_kv_group_usage_ratio": {
+      "type": "gauge",
+      "description": "Share of a KV group's blocks in use.",
+      "unit": "ratio",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "group": "0"
+          },
+          "stats": {
+            "avg": 0.0021460161756441235,
+            "min": 0.0,
+            "max": 0.0028188536661757357,
+            "std": 0.00028802367087165504,
+            "p1": 0.0012054431197979331,
+            "p5": 0.0017659485142708098,
+            "p10": 0.0018059322542166578,
+            "p25": 0.002032506780575871,
+            "p50": 0.0021524580004131932,
+            "p75": 0.0023390487868266696,
+            "p90": 0.0024590000066639917,
+            "p95": 0.002565623313185994,
+            "p99": 0.0026329959149945965
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "group": "1"
+          },
+          "stats": {
+            "avg": 0.6281137474822366,
+            "min": 0.0,
+            "max": 0.8752840511525313,
+            "std": 0.12508968668779222,
+            "p1": 0.14339322009049657,
+            "p5": 0.44905171896761986,
+            "p10": 0.4955618048660212,
+            "p25": 0.576357281372242,
+            "p50": 0.6261320396372142,
+            "p75": 0.6962401956537675,
+            "p90": 0.78784027828683,
+            "p95": 0.8261540306941841,
+            "p99": 0.8597043868826677
+          }
+        }
+      ]
+    },
+    "insystem_kv_lookup_blocks": {
+      "type": "counter",
+      "description": "Prompt blocks of admitted requests, by where they were found.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "tier": "device"
+          },
+          "stats": {
+            "total": 115946.0,
+            "rate": 124.40196465098781
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "tier": "disk"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "tier": "miss"
+          },
+          "stats": {
+            "total": 706863.0,
+            "rate": 758.4146580226243
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "tier": "store"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_recomputed_tokens": {
+      "type": "counter",
+      "description": "Prompt tokens computed again whose blocks this engine had computed and given up.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 7794064.0,
+            "rate": 8362.4866249421
+          }
+        }
+      ]
+    },
+    "insystem_kv_reuse_distance_evictions": {
+      "type": "histogram",
+      "description": "Blocks the KV cache gave up between giving a block up and a request asking for it again.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 487129,
+            "sum": 71553879595.0,
+            "avg": 146888.97518932357,
+            "count_rate": 522.6554140588812,
+            "sum_rate": 76772318.14826064,
+            "p1_estimate": 2218.690340579212,
+            "p5_estimate": 15230.939019585276,
+            "p10_estimate": 49340.821473527074,
+            "p25_estimate": 103244.3805813029,
+            "p50_estimate": 146959.7237947825,
+            "p75_estimate": 197577.4043245907,
+            "p90_estimate": 231721.31065823275,
+            "p95_estimate": 273295.8757423861,
+            "p99_estimate": 306237.1707667108
+          },
+          "buckets": {
+            "1": 2,
+            "2": 3,
+            "4": 5,
+            "8": 9,
+            "16": 17,
+            "32": 33,
+            "64": 65,
+            "128": 257,
+            "256": 515,
+            "512": 1029,
+            "1024": 2059,
+            "2048": 4135,
+            "4096": 9718,
+            "8192": 16398,
+            "16384": 25106,
+            "32768": 41502,
+            "65536": 75507,
+            "131072": 184440,
+            "262144": 447843,
+            "524288": 487129,
+            "1048576": 487129,
+            "2097152": 487129,
+            "4194304": 487129,
+            "+Inf": 487129
+          }
+        }
+      ]
+    },
+    "insystem_kv_store_blocks": {
+      "type": "gauge",
+      "description": "Block store entries in memory.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "p1": 0.0,
+            "p5": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_store_evicted_blocks": {
+      "type": "counter",
+      "description": "Block store entries dropped for room, by tier.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "medium": "disk"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "medium": "store"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_store_loaded_blocks": {
+      "type": "counter",
+      "description": "Block store entries loaded into the KV cache, by tier.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "medium": "disk"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "medium": "store"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_preemptions": {
+      "type": "counter",
+      "description": "Sequences preempted for KV room.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_prefill_tokens": {
+      "type": "counter",
+      "description": "Input tokens computed in prompt chunks of more than one token.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 11232621.0,
+            "rate": 12051.818265226428
+          }
+        }
+      ]
+    },
+    "insystem_prompt_tokens": {
+      "type": "counter",
+      "description": "Prompt tokens of finished requests.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 16899146.0,
+            "rate": 18131.60405122973
+          }
+        }
+      ]
+    },
+    "insystem_prompt_tokens_cached": {
+      "type": "counter",
+      "description": "Prompt tokens of finished requests found in the prefix cache.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 1855072.0,
+            "rate": 1990.3627668831807
+          }
+        }
+      ]
+    },
+    "insystem_prompt_uncached_tokens": {
+      "type": "histogram",
+      "description": "Prompt tokens of a finished request found in no cache.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 193,
+            "sum": 11213970.0,
+            "avg": 58103.47150259068,
+            "count_rate": 0.20707552807031418,
+            "sum_rate": 12031.807044117415,
+            "p1_estimate": 185.3640626158067,
+            "p5_estimate": 597.2157741587343,
+            "p10_estimate": 1205.1492636020344,
+            "p25_estimate": 32768.0,
+            "p50_estimate": 62988.62782786218,
+            "p75_estimate": 81670.45598254509,
+            "p90_estimate": 108440.00861412405,
+            "p95_estimate": 117448.42966675559,
+            "p99_estimate": 124655.16650886086
+          },
+          "buckets": {
+            "16": 2,
+            "64": 2,
+            "256": 3,
+            "1024": 17,
+            "4096": 30,
+            "8192": 35,
+            "16384": 35,
+            "32768": 47,
+            "65536": 97,
+            "131072": 193,
+            "262144": 193,
+            "+Inf": 193
+          }
+        }
+      ]
+    },
+    "insystem_queue_wait_seconds": {
+      "type": "histogram",
+      "description": "From request arrival to its admission.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 194,
+            "sum": 44481.40398559996,
+            "avg": 229.28558755463897,
+            "count_rate": 0.2081484582675697,
+            "sum_rate": 47.72544155247196,
+            "p1_estimate": 0.0011857997478150282,
+            "p5_estimate": 8.828510345280872,
+            "p10_estimate": 27.422469224568736,
+            "p25_estimate": 108.30225302228284,
+            "p50_estimate": 229.68747154007366,
+            "p75_estimate": 351.0726900578645,
+            "p90_estimate": 423.903821168539,
+            "p95_estimate": 448.1808648720971,
+            "p99_estimate": 467.60249983494367
+          },
+          "buckets": {
+            "0.001": 1,
+            "0.0025": 4,
+            "0.005": 4,
+            "0.01": 4,
+            "0.025": 4,
+            "0.05": 4,
+            "0.075": 4,
+            "0.1": 4,
+            "0.15": 4,
+            "0.2": 4,
+            "0.3": 4,
+            "0.5": 4,
+            "0.75": 4,
+            "1": 4,
+            "2.5": 4,
+            "5": 6,
+            "10": 12,
+            "20": 16,
+            "40": 24,
+            "80": 37,
+            "+Inf": 194
+          }
+        }
+      ]
+    },
+    "insystem_request_latency_seconds": {
+      "type": "histogram",
+      "description": "From request arrival to its last token.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 249,
+            "sum": 74550.81286875288,
+            "avg": 299.4008548945899,
+            "count_rate": 0.26715961911662295,
+            "sum_rate": 79.98781835682993,
+            "p1_estimate": 24.104709438890744,
+            "p5_estimate": 56.4471252147007,
+            "p10_estimate": 80.0,
+            "p25_estimate": 161.948023191397,
+            "p50_estimate": 299.26633232292704,
+            "p75_estimate": 436.5846414544572,
+            "p90_estimate": 518.9756269333752,
+            "p95_estimate": 546.4392887596813,
+            "p99_estimate": 568.410218220726
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 0,
+            "0.075": 0,
+            "0.1": 0,
+            "0.15": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 0,
+            "0.75": 0,
+            "1": 0,
+            "2.5": 0,
+            "5": 0,
+            "10": 0,
+            "20": 1,
+            "40": 8,
+            "80": 25,
+            "+Inf": 249
+          }
+        }
+      ]
+    },
+    "insystem_requests_finished": {
+      "type": "counter",
+      "description": "Requests finished, by reason.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "abort"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "length"
+          },
+          "stats": {
+            "total": 166.0,
+            "rate": 0.1781064127444153
+          }
+        }
+      ]
+    },
+    "insystem_requests_in_flight": {
+      "type": "gauge",
+      "description": "Requests the server holds: queued, running or being answered.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 79.90215053763441,
+            "min": 0.0,
+            "max": 90.0,
+            "std": 14.307039880376319,
+            "p1": 24.89,
+            "p5": 42.0,
+            "p10": 64.90000000000003,
+            "p25": 83.0,
+            "p50": 84.0,
+            "p75": 86.0,
+            "p90": 87.0,
+            "p95": 88.0,
+            "p99": 90.0
+          }
+        }
+      ]
+    },
+    "insystem_requests_running": {
+      "type": "gauge",
+      "description": "Requests being computed.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 21.882078853046593,
+            "min": 0.0,
+            "max": 33.0,
+            "std": 4.617619611813218,
+            "p1": 6.0,
+            "p5": 15.0,
+            "p10": 16.0,
+            "p25": 20.0,
+            "p50": 22.0,
+            "p75": 25.0,
+            "p90": 27.0,
+            "p95": 29.0,
+            "p99": 30.0
+          }
+        }
+      ]
+    },
+    "insystem_requests_waiting": {
+      "type": "gauge",
+      "description": "Requests queued for admission.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 57.9741935483871,
+            "min": 0.0,
+            "max": 68.0,
+            "std": 11.630410767471155,
+            "p1": 18.0,
+            "p5": 25.0,
+            "p10": 46.0,
+            "p25": 59.0,
+            "p50": 62.0,
+            "p75": 63.0,
+            "p90": 65.0,
+            "p95": 66.0,
+            "p99": 68.0
+          }
+        }
+      ]
+    },
+    "insystem_sampled_tokens": {
+      "type": "counter",
+      "description": "Tokens sampled by engine steps.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 116754.0,
+            "rate": 125.26889225037027
+          }
+        }
+      ]
+    },
+    "insystem_sched_seconds": {
+      "type": "counter",
+      "description": "Time the engine spent scheduling.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 12.338995527000066,
+            "rate": 0.013238880904719084
+          }
+        }
+      ]
+    },
+    "insystem_scheduled_tokens": {
+      "type": "counter",
+      "description": "Input tokens computed by engine steps.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 11349209.0,
+            "rate": 12176.909051064053
+          }
+        }
+      ]
+    },
+    "insystem_session_prefix_kept_ratio": {
+      "type": "histogram",
+      "description": "Share of a session's previous prompt its next one starts with (below 1 when the context was compacted or edited).",
+      "unit": "ratio",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 225,
+            "sum": 220.70645417360586,
+            "avg": 0.980917574104915,
+            "count_rate": 0.24140929438249062,
+            "sum_rate": 0.23680261941205197,
+            "p1_estimate": 0.14030938123752487,
+            "p5_estimate": 0.9969930680383952,
+            "p10_estimate": 0.997293811275207,
+            "p25_estimate": 0.9981960409856425,
+            "p50_estimate": 0.9996997571697017,
+            "p75_estimate": 0.9998866457237662,
+            "p90_estimate": 0.9999540564083937,
+            "p95_estimate": 0.9999765266366029,
+            "p99_estimate": 0.9999945028191702
+          },
+          "buckets": {
+            "0.1": 3,
+            "0.25": 3,
+            "0.5": 5,
+            "0.75": 5,
+            "0.9": 5,
+            "0.99": 6,
+            "1": 225,
+            "+Inf": 225
+          }
+        }
+      ]
+    },
+    "insystem_session_turn_gap_seconds": {
+      "type": "histogram",
+      "description": "From a session's last request finishing to its next arriving, with none in flight.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 225,
+            "sum": 42488.76336332801,
+            "avg": 188.83894828145785,
+            "count_rate": 0.24140929438249062,
+            "sum_rate": 45.58747725655838,
+            "p1_estimate": 0.18529952280941542,
+            "p5_estimate": 0.6586022791725501,
+            "p10_estimate": 0.858860882189827,
+            "p25_estimate": 1.4171882978993517,
+            "p50_estimate": 6.01632503564256,
+            "p75_estimate": 262.8715099861509,
+            "p90_estimate": 678.7438131447706,
+            "p95_estimate": 941.4361197547299,
+            "p99_estimate": 1287.082217449943
+          },
+          "buckets": {
+            "0.1": 3,
+            "0.25": 3,
+            "0.5": 3,
+            "1": 30,
+            "2": 81,
+            "5": 108,
+            "10": 118,
+            "20": 127,
+            "30": 132,
+            "60": 143,
+            "120": 157,
+            "300": 171,
+            "600": 193,
+            "1800": 225,
+            "3600": 225,
+            "+Inf": 225
+          }
+        }
+      ]
+    },
+    "insystem_sessions_active": {
+      "type": "gauge",
+      "description": "Sessions with a request in flight.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 79.90179211469534,
+            "min": 0.0,
+            "max": 90.0,
+            "std": 14.306949709210096,
+            "p1": 24.89,
+            "p5": 42.0,
+            "p10": 64.90000000000003,
+            "p25": 83.0,
+            "p50": 84.0,
+            "p75": 86.0,
+            "p90": 87.0,
+            "p95": 88.0,
+            "p99": 90.0
+          }
+        }
+      ]
+    },
+    "insystem_sessions_parked": {
+      "type": "gauge",
+      "description": "Sessions with nothing in flight whose last turn ended in the last 300s.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 10.810035842293907,
+            "min": 3.0,
+            "max": 97.0,
+            "std": 7.108474658767053,
+            "p1": 4.0,
+            "p5": 5.0,
+            "p10": 5.0,
+            "p25": 8.0,
+            "p50": 10.0,
+            "p75": 12.0,
+            "p90": 14.0,
+            "p95": 22.0,
+            "p99": 32.11000000000013
+          }
+        }
+      ]
+    },
+    "insystem_setup_script_errors": {
+      "type": "gauge",
+      "description": "Calls the current setup's script failed.",
+      "unit": "errors",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "p1": 0.0,
+            "p5": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_setup_version": {
+      "type": "gauge",
+      "description": "Setups applied since start.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "p1": 0.0,
+            "p5": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_spec_accepted_tokens": {
+      "type": "counter",
+      "description": "Draft tokens accepted.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_spec_draft_tokens": {
+      "type": "counter",
+      "description": "Draft tokens proposed.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_step_tokens": {
+      "type": "histogram",
+      "description": "Tokens computed per engine step, by phase (decode: one token per sequence; mixed: any prompt tokens).",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "phase": "decode"
+          },
+          "stats": {
+            "count": 88,
+            "sum": 105.0,
+            "avg": 1.1931818181818181,
+            "count_rate": 0.09441785735848522,
+            "sum_rate": 0.11265767071182896,
+            "p1_estimate": 0.3799515123528053,
+            "p5_estimate": 0.4289655968598476,
+            "p10_estimate": 0.4902332024936504,
+            "p25_estimate": 0.6740360193950589,
+            "p50_estimate": 0.980374047564073,
+            "p75_estimate": 1.0,
+            "p90_estimate": 1.8588235294117645,
+            "p95_estimate": 2.0,
+            "p99_estimate": 2.0
+          },
+          "buckets": {
+            "1": 71,
+            "2": 88,
+            "4": 88,
+            "8": 88,
+            "16": 88,
+            "32": 88,
+            "64": 88,
+            "128": 88,
+            "256": 88,
+            "512": 88,
+            "1024": 88,
+            "2048": 88,
+            "4096": 88,
+            "8192": 88,
+            "16384": 88,
+            "32768": 88,
+            "+Inf": 88
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "phase": "mixed"
+          },
+          "stats": {
+            "count": 5543,
+            "sum": 11349104.0,
+            "avg": 2047.4659931445067,
+            "count_rate": 5.947252083387314,
+            "sum_rate": 12176.796393393342,
+            "p1_estimate": 2030.4915091848777,
+            "p5_estimate": 2032.379013570503,
+            "p10_estimate": 2034.738394052535,
+            "p25_estimate": 2041.8165354986304,
+            "p50_estimate": 2048.0,
+            "p75_estimate": 2048.0,
+            "p90_estimate": 2048.0,
+            "p95_estimate": 2048.0,
+            "p99_estimate": 2048.0
+          },
+          "buckets": {
+            "1": 0,
+            "2": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0,
+            "64": 0,
+            "128": 0,
+            "256": 0,
+            "512": 1,
+            "1024": 1,
+            "2048": 5543,
+            "4096": 5543,
+            "8192": 5543,
+            "16384": 5543,
+            "32768": 5543,
+            "+Inf": 5543
+          }
+        }
+      ]
+    },
+    "insystem_steps": {
+      "type": "counter",
+      "description": "Engine steps run.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 5631.0,
+            "rate": 6.041669940745798
+          }
+        }
+      ]
+    },
+    "insystem_steps_in_flight": {
+      "type": "gauge",
+      "description": "Engine steps submitted and not yet returned.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.9971326164874552,
+            "min": 0.0,
+            "max": 1.0,
+            "std": 0.05348071410227316,
+            "p1": 1.0,
+            "p5": 1.0,
+            "p10": 1.0,
+            "p25": 1.0,
+            "p50": 1.0,
+            "p75": 1.0,
+            "p90": 1.0,
+            "p95": 1.0,
+            "p99": 1.0
+          }
+        }
+      ]
+    },
+    "insystem_time_to_first_token_seconds": {
+      "type": "histogram",
+      "description": "From request arrival to its first token.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 193,
+            "sum": 45180.33477698002,
+            "avg": 234.09499884445606,
+            "count_rate": 0.20707552807031418,
+            "sum_rate": 48.47534550433532,
+            "p1_estimate": 0.1778861053649113,
+            "p5_estimate": 9.705523822127814,
+            "p10_estimate": 30.783414011516843,
+            "p25_estimate": 110.83405669369822,
+            "p50_estimate": 234.17028346849108,
+            "p75_estimate": 357.50651024328397,
+            "p90_estimate": 431.5082463081597,
+            "p95_estimate": 456.1754916631182,
+            "p99_estimate": 475.9092879470851
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 1,
+            "0.075": 1,
+            "0.1": 1,
+            "0.15": 1,
+            "0.2": 3,
+            "0.3": 3,
+            "0.5": 3,
+            "0.75": 3,
+            "1": 3,
+            "2.5": 3,
+            "5": 5,
+            "10": 11,
+            "20": 15,
+            "40": 23,
+            "80": 36,
+            "+Inf": 193
+          }
+        }
+      ]
+    },
+    "vllm:e2e_request_latency_seconds": {
+      "type": "histogram",
+      "description": "From request arrival to its last token.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "count": 249,
+            "sum": 74550.81286875288,
+            "avg": 299.4008548945899,
+            "count_rate": 0.26715961911662295,
+            "sum_rate": 79.98781835682993,
+            "p1_estimate": 24.104709438890744,
+            "p5_estimate": 56.4471252147007,
+            "p10_estimate": 80.0,
+            "p25_estimate": 161.948023191397,
+            "p50_estimate": 299.26633232292704,
+            "p75_estimate": 436.5846414544572,
+            "p90_estimate": 518.9756269333752,
+            "p95_estimate": 546.4392887596813,
+            "p99_estimate": 568.410218220726
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 0,
+            "0.075": 0,
+            "0.1": 0,
+            "0.15": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 0,
+            "0.75": 0,
+            "1": 0,
+            "2.5": 0,
+            "5": 0,
+            "10": 0,
+            "20": 1,
+            "40": 8,
+            "80": 25,
+            "+Inf": 249
+          }
+        }
+      ]
+    },
+    "vllm:generation_tokens": {
+      "type": "counter",
+      "description": "Tokens generated for finished requests.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 116727.0,
+            "rate": 125.23992313504436
+          }
+        }
+      ]
+    },
+    "vllm:gpu_cache_usage_perc": {
+      "type": "gauge",
+      "description": "Share of KV cache blocks in use, over all groups.",
+      "unit": "percent",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "avg": 0.3151298818289403,
+            "min": 0.0,
+            "max": 0.43898481284277724,
+            "std": 0.06268199502217453,
+            "p1": 0.07230229706585993,
+            "p5": 0.22542732622067024,
+            "p10": 0.24871052438674934,
+            "p25": 0.28922821385969705,
+            "p50": 0.31413058689466283,
+            "p75": 0.3492579684261734,
+            "p90": 0.3951406428052592,
+            "p95": 0.4143579944156042,
+            "p99": 0.43117122370236105
+          }
+        }
+      ]
+    },
+    "vllm:inter_token_latency_seconds": {
+      "type": "histogram",
+      "description": "Between consecutive output tokens.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "count": 116534,
+            "sum": 19445.34934765667,
+            "avg": 0.1668641713805127,
+            "count_rate": 125.03284760697406,
+            "sum_rate": 20.86350251128365,
+            "p1_estimate": 0.08181519947864804,
+            "p5_estimate": 0.08671280824597877,
+            "p10_estimate": 0.09283481920514214,
+            "p25_estimate": 0.11886686622452189,
+            "p50_estimate": 0.1584528027573869,
+            "p75_estimate": 0.20517040624348504,
+            "p90_estimate": 0.25733459124500374,
+            "p95_estimate": 0.2806247648009861,
+            "p99_estimate": 0.30569885150947745
+          },
+          "buckets": {
+            "0.001": 26,
+            "0.0025": 42,
+            "0.005": 111,
+            "0.01": 118,
+            "0.025": 118,
+            "0.05": 118,
+            "0.075": 170,
+            "0.1": 14029,
+            "0.15": 50964,
+            "0.2": 84084,
+            "0.3": 114753,
+            "0.5": 116534,
+            "0.75": 116534,
+            "1": 116534,
+            "2.5": 116534,
+            "5": 116534,
+            "10": 116534,
+            "20": 116534,
+            "40": 116534,
+            "80": 116534,
+            "+Inf": 116534
+          }
+        }
+      ]
+    },
+    "vllm:kv_cache_usage_perc": {
+      "type": "gauge",
+      "description": "Share of KV cache blocks in use, over all groups.",
+      "unit": "percent",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "avg": 0.3151298818289403,
+            "min": 0.0,
+            "max": 0.43898481284277724,
+            "std": 0.06268199502217453,
+            "p1": 0.07230229706585993,
+            "p5": 0.22542732622067024,
+            "p10": 0.24871052438674934,
+            "p25": 0.28922821385969705,
+            "p50": 0.31413058689466283,
+            "p75": 0.3492579684261734,
+            "p90": 0.3951406428052592,
+            "p95": 0.4143579944156042,
+            "p99": 0.43117122370236105
+          }
+        }
+      ]
+    },
+    "vllm:num_preemptions": {
+      "type": "counter",
+      "description": "Sequences preempted for KV room.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "vllm:num_requests_running": {
+      "type": "gauge",
+      "description": "Requests being computed.",
+      "unit": "requests",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "avg": 21.882078853046593,
+            "min": 0.0,
+            "max": 33.0,
+            "std": 4.617619611813218,
+            "p1": 6.0,
+            "p5": 15.0,
+            "p10": 16.0,
+            "p25": 20.0,
+            "p50": 22.0,
+            "p75": 25.0,
+            "p90": 27.0,
+            "p95": 29.0,
+            "p99": 30.0
+          }
+        }
+      ]
+    },
+    "vllm:num_requests_waiting": {
+      "type": "gauge",
+      "description": "Requests queued for admission.",
+      "unit": "requests",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "avg": 57.9741935483871,
+            "min": 0.0,
+            "max": 68.0,
+            "std": 11.630410767471155,
+            "p1": 18.0,
+            "p5": 25.0,
+            "p10": 46.0,
+            "p25": 59.0,
+            "p50": 62.0,
+            "p75": 63.0,
+            "p90": 65.0,
+            "p95": 66.0,
+            "p99": 68.0
+          }
+        }
+      ]
+    },
+    "vllm:prefix_cache_hits": {
+      "type": "counter",
+      "description": "Prompt tokens of finished requests found in the prefix cache.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 1855072.0,
+            "rate": 1990.3627668831807
+          }
+        }
+      ]
+    },
+    "vllm:prefix_cache_queries": {
+      "type": "counter",
+      "description": "Prompt tokens of finished requests.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 16899146.0,
+            "rate": 18131.60405122973
+          }
+        }
+      ]
+    },
+    "vllm:prompt_tokens": {
+      "type": "counter",
+      "description": "Prompt tokens of finished requests.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 16899146.0,
+            "rate": 18131.60405122973
+          }
+        }
+      ]
+    },
+    "vllm:request_success": {
+      "type": "counter",
+      "description": "Requests finished, by reason.",
+      "unit": "requests",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "finished_reason": "abort",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "finished_reason": "length",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 166.0,
+            "rate": 0.1781064127444153
+          }
+        }
+      ]
+    },
+    "vllm:time_per_output_token_seconds": {
+      "type": "histogram",
+      "description": "Between consecutive output tokens.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "count": 116534,
+            "sum": 19445.34934765667,
+            "avg": 0.1668641713805127,
+            "count_rate": 125.03284760697406,
+            "sum_rate": 20.86350251128365,
+            "p1_estimate": 0.08181519947864804,
+            "p5_estimate": 0.08671280824597877,
+            "p10_estimate": 0.09283481920514214,
+            "p25_estimate": 0.11886686622452189,
+            "p50_estimate": 0.1584528027573869,
+            "p75_estimate": 0.20517040624348504,
+            "p90_estimate": 0.25733459124500374,
+            "p95_estimate": 0.2806247648009861,
+            "p99_estimate": 0.30569885150947745
+          },
+          "buckets": {
+            "0.001": 26,
+            "0.0025": 42,
+            "0.005": 111,
+            "0.01": 118,
+            "0.025": 118,
+            "0.05": 118,
+            "0.075": 170,
+            "0.1": 14029,
+            "0.15": 50964,
+            "0.2": 84084,
+            "0.3": 114753,
+            "0.5": 116534,
+            "0.75": 116534,
+            "1": 116534,
+            "2.5": 116534,
+            "5": 116534,
+            "10": 116534,
+            "20": 116534,
+            "40": 116534,
+            "80": 116534,
+            "+Inf": 116534
+          }
+        }
+      ]
+    },
+    "vllm:time_to_first_token_seconds": {
+      "type": "histogram",
+      "description": "From request arrival to its first token.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "count": 193,
+            "sum": 45180.33477698002,
+            "avg": 234.09499884445606,
+            "count_rate": 0.20707552807031418,
+            "sum_rate": 48.47534550433532,
+            "p1_estimate": 0.1778861053649113,
+            "p5_estimate": 9.705523822127814,
+            "p10_estimate": 30.783414011516843,
+            "p25_estimate": 110.83405669369822,
+            "p50_estimate": 234.17028346849108,
+            "p75_estimate": 357.50651024328397,
+            "p90_estimate": 431.5082463081597,
+            "p95_estimate": 456.1754916631182,
+            "p99_estimate": 475.9092879470851
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 1,
+            "0.075": 1,
+            "0.1": 1,
+            "0.15": 1,
+            "0.2": 3,
+            "0.3": 3,
+            "0.5": 3,
+            "0.75": 3,
+            "1": 3,
+            "2.5": 3,
+            "5": 5,
+            "10": 11,
+            "20": 15,
+            "40": 23,
+            "80": 36,
+            "+Inf": 193
+          }
+        }
+      ]
+    }
+  },
+  "warmup_metrics": {
+    "insystem_admission_stalls": {
+      "type": "counter",
+      "description": "Scheduling passes that left requests waiting, by what stopped admission.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "budget"
+          },
+          "stats": {
+            "total": 4625.0,
+            "rate": 6.718675374072849
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "kv"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "preempted"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "seqs"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "setup"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_attention_cover_ratio": {
+      "type": "histogram",
+      "description": "Share of a probe's attended blocks that holds `mass` of its attention.",
+      "unit": "ratio",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "mass": "0.5"
+          },
+          "stats": {
+            "count": 888,
+            "sum": 26.025835465420883,
+            "avg": 0.029308373271870365,
+            "count_rate": 1.289985671821987,
+            "sum_rate": 0.03780738158512326,
+            "p1_estimate": 0.0,
+            "p5_estimate": 0.00108221179577735,
+            "p10_estimate": 0.002570466829334397,
+            "p25_estimate": 0.007035231930005537,
+            "p50_estimate": 0.017688589930915037,
+            "p75_estimate": 0.042422479076071266,
+            "p90_estimate": 0.0737834597444776,
+            "p95_estimate": 0.08773000062498071,
+            "p99_estimate": 0.15660701382857775
+          },
+          "buckets": {
+            "0.01": 298,
+            "0.02": 461,
+            "0.05": 703,
+            "0.1": 862,
+            "0.2": 886,
+            "0.3": 888,
+            "0.5": 888,
+            "0.75": 888,
+            "1": 888,
+            "+Inf": 888
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "mass": "0.9"
+          },
+          "stats": {
+            "count": 888,
+            "sum": 262.58313370760584,
+            "avg": 0.29570172714820475,
+            "count_rate": 1.289985671821987,
+            "sum_rate": 0.38145099115419884,
+            "p1_estimate": 0.03211958324303817,
+            "p5_estimate": 0.07406188890425473,
+            "p10_estimate": 0.10439857283627987,
+            "p25_estimate": 0.17125786931869194,
+            "p50_estimate": 0.28210085232508847,
+            "p75_estimate": 0.4057363449350134,
+            "p90_estimate": 0.4833165198621272,
+            "p95_estimate": 0.5921577364828243,
+            "p99_estimate": 0.7030327364828244
+          },
+          "buckets": {
+            "0.01": 2,
+            "0.02": 5,
+            "0.05": 15,
+            "0.1": 72,
+            "0.2": 271,
+            "0.3": 465,
+            "0.5": 808,
+            "0.75": 888,
+            "1": 888,
+            "+Inf": 888
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "mass": "0.99"
+          },
+          "stats": {
+            "count": 888,
+            "sum": 613.9755876967808,
+            "avg": 0.6914139501089874,
+            "count_rate": 1.289985671821987,
+            "sum_rate": 0.891914088938436,
+            "p1_estimate": 0.2282588523205831,
+            "p5_estimate": 0.33709730096783486,
+            "p10_estimate": 0.4240580852815604,
+            "p25_estimate": 0.5589341419746421,
+            "p50_estimate": 0.7137874939299493,
+            "p75_estimate": 0.8513711972660056,
+            "p90_estimate": 0.9020826847140195,
+            "p95_estimate": 0.9189865138633575,
+            "p99_estimate": 0.9325095771828279
+          },
+          "buckets": {
+            "0.01": 0,
+            "0.02": 0,
+            "0.05": 0,
+            "0.1": 0,
+            "0.2": 3,
+            "0.3": 23,
+            "0.5": 125,
+            "0.75": 483,
+            "1": 888,
+            "+Inf": 888
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "mass": "0.5"
+          },
+          "stats": {
+            "count": 888,
+            "sum": 131.0416666666685,
+            "avg": 0.1475694444444465,
+            "count_rate": 1.289985671821987,
+            "sum_rate": 0.19036246893206674,
+            "p1_estimate": 0.1,
+            "p5_estimate": 0.1,
+            "p10_estimate": 0.1,
+            "p25_estimate": 0.10259891405120741,
+            "p50_estimate": 0.11524636381349802,
+            "p75_estimate": 0.2,
+            "p90_estimate": 0.25573303350620064,
+            "p95_estimate": 0.27758032414659467,
+            "p99_estimate": 0.4190483325371239
+          },
+          "buckets": {
+            "0.01": 0,
+            "0.02": 0,
+            "0.05": 0,
+            "0.1": 0,
+            "0.2": 649,
+            "0.3": 852,
+            "0.5": 888,
+            "0.75": 888,
+            "1": 888,
+            "+Inf": 888
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "mass": "0.9"
+          },
+          "stats": {
+            "count": 888,
+            "sum": 398.37499999999955,
+            "avg": 0.448620495495495,
+            "count_rate": 1.289985671821987,
+            "sum_rate": 0.5787140112748689,
+            "p1_estimate": 0.16378345690744667,
+            "p5_estimate": 0.2211256638323134,
+            "p10_estimate": 0.2590316467382963,
+            "p25_estimate": 0.322859993070831,
+            "p50_estimate": 0.4089818951317421,
+            "p75_estimate": 0.5667698735364974,
+            "p90_estimate": 0.6951965144631385,
+            "p95_estimate": 0.75,
+            "p99_estimate": 0.930729585583294
+          },
+          "buckets": {
+            "0.01": 0,
+            "0.02": 0,
+            "0.05": 0,
+            "0.1": 0,
+            "0.2": 14,
+            "0.3": 131,
+            "0.5": 583,
+            "0.75": 842,
+            "1": 888,
+            "+Inf": 888
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "mass": "0.99"
+          },
+          "stats": {
+            "count": 888,
+            "sum": 764.972222222231,
+            "avg": 0.8614552052052151,
+            "count_rate": 1.289985671821987,
+            "sum_rate": 1.1112648716311972,
+            "p1_estimate": 0.511428816522515,
+            "p5_estimate": 0.6038246498558484,
+            "p10_estimate": 0.7193194415225151,
+            "p25_estimate": 0.8023350287765427,
+            "p50_estimate": 0.8857907033816836,
+            "p75_estimate": 0.9495385980694353,
+            "p90_estimate": 0.9842104162362871,
+            "p95_estimate": 0.995767688958571,
+            "p99_estimate": 1.0
+          },
+          "buckets": {
+            "0.01": 0,
+            "0.02": 0,
+            "0.05": 0,
+            "0.1": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 7,
+            "0.75": 103,
+            "1": 888,
+            "+Inf": 888
+          }
+        }
+      ]
+    },
+    "insystem_attention_first_block_mass": {
+      "type": "counter",
+      "description": "Probed attention mass on a sequence's first block.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full"
+          },
+          "stats": {
+            "total": 15.598275508294511,
+            "rate": 0.0226594053049907
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_attention_mass_within_distance": {
+      "type": "counter",
+      "description": "Probed attention mass on blocks within `le` tokens of the query (over probes_total: the share).",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "+Inf"
+          },
+          "stats": {
+            "total": 681.1135382374697,
+            "rate": 0.9894444878494516
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "0"
+          },
+          "stats": {
+            "total": 94.86691765114665,
+            "rate": 0.13781189695934182
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "1024"
+          },
+          "stats": {
+            "total": 271.96678523422827,
+            "rate": 0.39508249567977705
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "16"
+          },
+          "stats": {
+            "total": 130.35854814379127,
+            "rate": 0.18937011182996333
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "16384"
+          },
+          "stats": {
+            "total": 561.6951664099508,
+            "rate": 0.8159670231987649
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "256"
+          },
+          "stats": {
+            "total": 207.35518974576928,
+            "rate": 0.3012220988175358
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "262144"
+          },
+          "stats": {
+            "total": 681.1135382374697,
+            "rate": 0.9894444878494516
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "4096"
+          },
+          "stats": {
+            "total": 392.4090221376671,
+            "rate": 0.570047315373049
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "64"
+          },
+          "stats": {
+            "total": 159.07006114511023,
+            "rate": 0.2310789410957653
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full",
+            "le": "65536"
+          },
+          "stats": {
+            "total": 671.4860633556955,
+            "rate": 0.9754587844110341
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "+Inf"
+          },
+          "stats": {
+            "total": 453.03859259903675,
+            "rate": 0.6581230779675179
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "0"
+          },
+          "stats": {
+            "total": 252.44090127758682,
+            "rate": 0.3667175063399952
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "1024"
+          },
+          "stats": {
+            "total": 453.03859259903675,
+            "rate": 0.6581230779675179
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "16"
+          },
+          "stats": {
+            "total": 344.83876497275196,
+            "rate": 0.5009426417833781
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "16384"
+          },
+          "stats": {
+            "total": 453.03859259903675,
+            "rate": 0.6581230779675179
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "256"
+          },
+          "stats": {
+            "total": 453.03859259903675,
+            "rate": 0.6581230779675179
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "262144"
+          },
+          "stats": {
+            "total": 453.03859259903675,
+            "rate": 0.6581230779675179
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "4096"
+          },
+          "stats": {
+            "total": 453.03859259903675,
+            "rate": 0.6581230779675179
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "64"
+          },
+          "stats": {
+            "total": 410.2076580983703,
+            "rate": 0.5959031547506196
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window",
+            "le": "65536"
+          },
+          "stats": {
+            "total": 453.03859259903675,
+            "rate": 0.6581230779675179
+          }
+        }
+      ]
+    },
+    "insystem_attention_probes": {
+      "type": "counter",
+      "description": "Attention probes: one query token in one layer, its mass averaged over heads.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full"
+          },
+          "stats": {
+            "total": 888.0,
+            "rate": 1.289985671821987
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window"
+          },
+          "stats": {
+            "total": 888.0,
+            "rate": 1.289985671821987
+          }
+        }
+      ]
+    },
+    "insystem_attention_sink_logit_mass": {
+      "type": "counter",
+      "description": "Probed attention mass on learned sink logits, outside every block.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "full"
+          },
+          "stats": {
+            "total": 206.88632163591683,
+            "rate": 0.30054098041248634
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "kind": "window"
+          },
+          "stats": {
+            "total": 434.96139004826546,
+            "rate": 0.6318625686464382
+          }
+        }
+      ]
+    },
+    "insystem_exec_seconds": {
+      "type": "counter",
+      "description": "Time the engine waited on the executor.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 32.764356365,
+            "rate": 0.04759634037986433
+          }
+        }
+      ]
+    },
+    "insystem_generation_tokens": {
+      "type": "counter",
+      "description": "Tokens generated for finished requests.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 132.0,
+            "rate": 0.19175462689245754
+          }
+        }
+      ]
+    },
+    "insystem_http_responses": {
+      "type": "counter",
+      "description": "Responses, by path and status.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "code": "200",
+            "path": "/metrics"
+          },
+          "stats": {
+            "total": 2646.0,
+            "rate": 3.8438086572533536
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "code": "200",
+            "path": "/v1/chat/completions"
+          },
+          "stats": {
+            "total": 115.0,
+            "rate": 0.1671727294665529
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "code": "200",
+            "path": "/v1/models"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_inter_token_latency_seconds": {
+      "type": "histogram",
+      "description": "Between consecutive output tokens.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 0
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 0,
+            "0.075": 0,
+            "0.1": 0,
+            "0.15": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 0,
+            "0.75": 0,
+            "1": 0,
+            "2.5": 0,
+            "5": 0,
+            "10": 0,
+            "20": 0,
+            "40": 0,
+            "80": 0,
+            "+Inf": 0
+          }
+        }
+      ]
+    },
+    "insystem_kv_cache_usage_ratio": {
+      "type": "gauge",
+      "description": "Share of KV cache blocks in use, over all groups.",
+      "unit": "ratio",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.012343251893660886,
+            "min": 0.0,
+            "max": 0.02826184018499145,
+            "std": 0.005713870311012874,
+            "p1": 0.0019058916040810114,
+            "p5": 0.0032886626105383954,
+            "p10": 0.004761397031873726,
+            "p25": 0.00794343633589012,
+            "p50": 0.012121737160221469,
+            "p75": 0.01659658405581732,
+            "p90": 0.020001865907864125,
+            "p95": 0.021954405208548522,
+            "p99": 0.02505581063700757
+          }
+        }
+      ]
+    },
+    "insystem_kv_cached_blocks": {
+      "type": "gauge",
+      "description": "KV cache blocks holding a cached prefix, over all groups.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 270607.5992083127,
+            "min": 0.0,
+            "max": 300120.0,
+            "std": 68975.16753831263,
+            "p1": 20987.6,
+            "p5": 82930.0,
+            "p10": 158952.0,
+            "p25": 299862.0,
+            "p50": 299864.0,
+            "p75": 299864.0,
+            "p90": 299864.0,
+            "p95": 299866.0,
+            "p99": 299866.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_disk_blocks": {
+      "type": "gauge",
+      "description": "Block store entries on disk.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "p1": 0.0,
+            "p5": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_disk_usage_ratio": {
+      "type": "gauge",
+      "description": "Share of the disk tier's entries in use.",
+      "unit": "ratio",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "p1": 0.0,
+            "p5": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_evicted_blocks": {
+      "type": "counter",
+      "description": "Cached blocks the KV cache gave up, by group.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "group": "0"
+          },
+          "stats": {
+            "total": 448095.0,
+            "rate": 650.9415874043618
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "group": "1"
+          },
+          "stats": {
+            "total": 448095.0,
+            "rate": 650.9415874043618
+          }
+        }
+      ]
+    },
+    "insystem_kv_group_usage_ratio": {
+      "type": "gauge",
+      "description": "Share of a KV group's blocks in use.",
+      "unit": "ratio",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "group": "0"
+          },
+          "stats": {
+            "avg": 0.0009385132744351704,
+            "min": 0.0,
+            "max": 0.0017992682975589425,
+            "std": 0.00014579304588872207,
+            "p1": 0.0009062981054370756,
+            "p5": 0.0009062981054370756,
+            "p10": 0.0009062981054370756,
+            "p25": 0.0009129620620947909,
+            "p50": 0.0009129620620947909,
+            "p75": 0.0009129620620947909,
+            "p90": 0.0009129620620947909,
+            "p95": 0.0011328726317964,
+            "p99": 0.0016579924164172863
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "group": "1"
+          },
+          "stats": {
+            "avg": 0.023747990512886626,
+            "min": 0.0,
+            "max": 0.055164233211827174,
+            "std": 0.011391277958749717,
+            "p1": 0.0028988211460672987,
+            "p5": 0.005664363158982,
+            "p10": 0.008609832001652662,
+            "p25": 0.014973910609685448,
+            "p50": 0.023330512258348257,
+            "p75": 0.03226687813622464,
+            "p90": 0.03905744997034544,
+            "p95": 0.04279592965527357,
+            "p99": 0.04918799688126827
+          }
+        }
+      ]
+    },
+    "insystem_kv_lookup_blocks": {
+      "type": "counter",
+      "description": "Prompt blocks of admitted requests, by where they were found.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "tier": "device"
+          },
+          "stats": {
+            "total": 9650.0,
+            "rate": 14.01842537509254
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "tier": "disk"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "tier": "miss"
+          },
+          "stats": {
+            "total": 598145.0,
+            "rate": 868.9172068377956
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "tier": "store"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_recomputed_tokens": {
+      "type": "counter",
+      "description": "Prompt tokens computed again whose blocks this engine had computed and given up.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 30064.0,
+            "rate": 43.67356896132457
+          }
+        }
+      ]
+    },
+    "insystem_kv_reuse_distance_evictions": {
+      "type": "histogram",
+      "description": "Blocks the KV cache gave up between giving a block up and a request asking for it again.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 1879,
+            "sum": 519036170.0,
+            "avg": 276230.0,
+            "count_rate": 2.7295980600827856,
+            "sum_rate": 753996.872136668,
+            "p1_estimate": 262144.0,
+            "p5_estimate": 262144.0,
+            "p10_estimate": 262144.0,
+            "p25_estimate": 262144.0,
+            "p50_estimate": 262144.0,
+            "p75_estimate": 315627.6825958799,
+            "p90_estimate": 354928.355719882,
+            "p95_estimate": 368028.5800945494,
+            "p99_estimate": 378508.7595942833
+          },
+          "buckets": {
+            "1": 0,
+            "2": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0,
+            "64": 0,
+            "128": 0,
+            "256": 0,
+            "512": 0,
+            "1024": 0,
+            "2048": 0,
+            "4096": 0,
+            "8192": 0,
+            "16384": 0,
+            "32768": 0,
+            "65536": 0,
+            "131072": 0,
+            "262144": 0,
+            "524288": 1879,
+            "1048576": 1879,
+            "2097152": 1879,
+            "4194304": 1879,
+            "+Inf": 1879
+          }
+        }
+      ]
+    },
+    "insystem_kv_store_blocks": {
+      "type": "gauge",
+      "description": "Block store entries in memory.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "p1": 0.0,
+            "p5": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_store_evicted_blocks": {
+      "type": "counter",
+      "description": "Block store entries dropped for room, by tier.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "medium": "disk"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "medium": "store"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_kv_store_loaded_blocks": {
+      "type": "counter",
+      "description": "Block store entries loaded into the KV cache, by tier.",
+      "unit": "blocks",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "medium": "disk"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "medium": "store"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_preemptions": {
+      "type": "counter",
+      "description": "Sequences preempted for KV room.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_prefill_tokens": {
+      "type": "counter",
+      "description": "Input tokens computed in prompt chunks of more than one token.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 9571393.0,
+            "rate": 13904.234042091513
+          }
+        }
+      ]
+    },
+    "insystem_prompt_tokens": {
+      "type": "counter",
+      "description": "Prompt tokens of finished requests.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 9725793.0,
+            "rate": 14128.528848092994
+          }
+        }
+      ]
+    },
+    "insystem_prompt_tokens_cached": {
+      "type": "counter",
+      "description": "Prompt tokens of finished requests found in the prefix cache.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 154400.0,
+            "rate": 224.29480600148065
+          }
+        }
+      ]
+    },
+    "insystem_prompt_uncached_tokens": {
+      "type": "histogram",
+      "description": "Prompt tokens of a finished request found in no cache.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 132,
+            "sum": 9571393.0,
+            "avg": 72510.55303030302,
+            "count_rate": 0.19175462689245754,
+            "sum_rate": 13904.234042091513,
+            "p1_estimate": 5273.614953983415,
+            "p5_estimate": 32768.0,
+            "p10_estimate": 37300.98301983658,
+            "p25_estimate": 52114.010031862475,
+            "p50_estimate": 70694.69497210512,
+            "p75_estimate": 93357.75569955264,
+            "p90_estimate": 114030.65138934595,
+            "p95_estimate": 120921.61661927702,
+            "p99_estimate": 126434.38880322193
+          },
+          "buckets": {
+            "16": 1,
+            "64": 1,
+            "256": 1,
+            "1024": 1,
+            "4096": 1,
+            "8192": 3,
+            "16384": 3,
+            "32768": 6,
+            "65536": 53,
+            "131072": 132,
+            "262144": 132,
+            "+Inf": 132
+          }
+        }
+      ]
+    },
+    "insystem_queue_wait_seconds": {
+      "type": "histogram",
+      "description": "From request arrival to its admission.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 132,
+            "sum": 39662.852341945996,
+            "avg": 300.47615410565146,
+            "count_rate": 0.19175462689245754,
+            "sum_rate": 57.617692820609776,
+            "p1_estimate": 1.9321885121240463,
+            "p5_estimate": 10.6659462993916,
+            "p10_estimate": 30.55838343230454,
+            "p25_estimate": 84.62019536696076,
+            "p50_estimate": 286.3687263909138,
+            "p75_estimate": 488.1172574148668,
+            "p90_estimate": 609.1663760292387,
+            "p95_estimate": 649.5160822340291,
+            "p99_estimate": 681.7958471978617
+          },
+          "buckets": {
+            "0.001": 1,
+            "0.0025": 1,
+            "0.005": 1,
+            "0.01": 1,
+            "0.025": 1,
+            "0.05": 1,
+            "0.075": 1,
+            "0.1": 1,
+            "0.15": 1,
+            "0.2": 1,
+            "0.3": 1,
+            "0.5": 1,
+            "0.75": 1,
+            "1": 1,
+            "2.5": 2,
+            "5": 4,
+            "10": 7,
+            "20": 10,
+            "40": 17,
+            "80": 32,
+            "+Inf": 132
+          }
+        }
+      ]
+    },
+    "insystem_request_latency_seconds": {
+      "type": "histogram",
+      "description": "From request arrival to its last token.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 132,
+            "sum": 40430.94188332901,
+            "avg": 306.29501426764404,
+            "count_rate": 0.19175462689245754,
+            "sum_rate": 58.73348617991204,
+            "p1_estimate": 4.779645759335189,
+            "p5_estimate": 14.064107907171246,
+            "p10_estimate": 33.80375316964672,
+            "p25_estimate": 90.800237913482,
+            "p50_estimate": 292.9189760086448,
+            "p75_estimate": 495.0377141038077,
+            "p90_estimate": 616.3089569609053,
+            "p95_estimate": 656.7327045799378,
+            "p99_estimate": 689.0717026751639
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 0,
+            "0.075": 0,
+            "0.1": 0,
+            "0.15": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 0,
+            "0.75": 0,
+            "1": 0,
+            "2.5": 1,
+            "5": 2,
+            "10": 6,
+            "20": 9,
+            "40": 16,
+            "80": 31,
+            "+Inf": 132
+          }
+        }
+      ]
+    },
+    "insystem_requests_finished": {
+      "type": "counter",
+      "description": "Requests finished, by reason.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "reason": "length"
+          },
+          "stats": {
+            "total": 131.0,
+            "rate": 0.19091470195210544
+          }
+        }
+      ]
+    },
+    "insystem_requests_in_flight": {
+      "type": "gauge",
+      "description": "Requests the server holds: queued, running or being answered.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 58.701138050470064,
+            "min": 0.0,
+            "max": 126.0,
+            "std": 32.30824226890377,
+            "p1": 1.0,
+            "p5": 7.0,
+            "p10": 15.0,
+            "p25": 33.0,
+            "p50": 57.0,
+            "p75": 83.0,
+            "p90": 103.0,
+            "p95": 116.0,
+            "p99": 125.0
+          }
+        }
+      ]
+    },
+    "insystem_requests_running": {
+      "type": "gauge",
+      "description": "Requests being computed.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 1.0306778822365166,
+            "min": 0.0,
+            "max": 2.0,
+            "std": 0.1966274701824858,
+            "p1": 1.0,
+            "p5": 1.0,
+            "p10": 1.0,
+            "p25": 1.0,
+            "p50": 1.0,
+            "p75": 1.0,
+            "p90": 1.0,
+            "p95": 1.0,
+            "p99": 2.0
+          }
+        }
+      ]
+    },
+    "insystem_requests_waiting": {
+      "type": "gauge",
+      "description": "Requests queued for admission.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 57.65413161801089,
+            "min": 0.0,
+            "max": 125.0,
+            "std": 32.29585724284146,
+            "p1": 0.0,
+            "p5": 6.0,
+            "p10": 14.0,
+            "p25": 32.0,
+            "p50": 56.0,
+            "p75": 82.0,
+            "p90": 102.0,
+            "p95": 115.0,
+            "p99": 123.79999999999995
+          }
+        }
+      ]
+    },
+    "insystem_sampled_tokens": {
+      "type": "counter",
+      "description": "Tokens sampled by engine steps.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 132.0,
+            "rate": 0.19175462689245754
+          }
+        }
+      ]
+    },
+    "insystem_sched_seconds": {
+      "type": "counter",
+      "description": "Time the engine spent scheduling.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 653.268859597,
+            "rate": 0.9489948972157876
+          }
+        }
+      ]
+    },
+    "insystem_scheduled_tokens": {
+      "type": "counter",
+      "description": "Input tokens computed by engine steps.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 9571393.0,
+            "rate": 13904.234042091513
+          }
+        }
+      ]
+    },
+    "insystem_session_prefix_kept_ratio": {
+      "type": "histogram",
+      "description": "Share of a session's previous prompt its next one starts with (below 1 when the context was compacted or edited).",
+      "unit": "ratio",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 0
+          },
+          "buckets": {
+            "0.1": 0,
+            "0.25": 0,
+            "0.5": 0,
+            "0.75": 0,
+            "0.9": 0,
+            "0.99": 0,
+            "1": 0,
+            "+Inf": 0
+          }
+        }
+      ]
+    },
+    "insystem_session_turn_gap_seconds": {
+      "type": "histogram",
+      "description": "From a session's last request finishing to its next arriving, with none in flight.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 0
+          },
+          "buckets": {
+            "0.1": 0,
+            "0.25": 0,
+            "0.5": 0,
+            "1": 0,
+            "2": 0,
+            "5": 0,
+            "10": 0,
+            "20": 0,
+            "30": 0,
+            "60": 0,
+            "120": 0,
+            "300": 0,
+            "600": 0,
+            "1800": 0,
+            "3600": 0,
+            "+Inf": 0
+          }
+        }
+      ]
+    },
+    "insystem_sessions_active": {
+      "type": "gauge",
+      "description": "Sessions with a request in flight.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 58.701138050470064,
+            "min": 0.0,
+            "max": 126.0,
+            "std": 32.30824226890377,
+            "p1": 1.0,
+            "p5": 7.0,
+            "p10": 15.0,
+            "p25": 33.0,
+            "p50": 57.0,
+            "p75": 83.0,
+            "p90": 103.0,
+            "p95": 116.0,
+            "p99": 125.0
+          }
+        }
+      ]
+    },
+    "insystem_sessions_parked": {
+      "type": "gauge",
+      "description": "Sessions with nothing in flight whose last turn ended in the last 300s.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 45.11133102424542,
+            "min": 0.0,
+            "max": 68.0,
+            "std": 13.148277576454545,
+            "p1": 4.199999999999999,
+            "p5": 14.0,
+            "p10": 28.0,
+            "p25": 43.0,
+            "p50": 45.0,
+            "p75": 52.0,
+            "p90": 62.0,
+            "p95": 64.0,
+            "p99": 68.0
+          }
+        }
+      ]
+    },
+    "insystem_setup_script_errors": {
+      "type": "gauge",
+      "description": "Calls the current setup's script failed.",
+      "unit": "errors",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "p1": 0.0,
+            "p5": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_setup_version": {
+      "type": "gauge",
+      "description": "Setups applied since start.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "std": 0.0,
+            "p1": 0.0,
+            "p5": 0.0,
+            "p10": 0.0,
+            "p25": 0.0,
+            "p50": 0.0,
+            "p75": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_spec_accepted_tokens": {
+      "type": "counter",
+      "description": "Draft tokens accepted.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_spec_draft_tokens": {
+      "type": "counter",
+      "description": "Draft tokens proposed.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "insystem_step_tokens": {
+      "type": "histogram",
+      "description": "Tokens computed per engine step, by phase (decode: one token per sequence; mixed: any prompt tokens).",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "phase": "decode"
+          },
+          "stats": {
+            "count": 0
+          },
+          "buckets": {
+            "1": 0,
+            "2": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0,
+            "64": 0,
+            "128": 0,
+            "256": 0,
+            "512": 0,
+            "1024": 0,
+            "2048": 0,
+            "4096": 0,
+            "8192": 0,
+            "16384": 0,
+            "32768": 0,
+            "+Inf": 0
+          }
+        },
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "phase": "mixed"
+          },
+          "stats": {
+            "count": 4674,
+            "sum": 9571393.0,
+            "avg": 2047.7948224219085,
+            "count_rate": 6.789857015873838,
+            "sum_rate": 13904.234042091513,
+            "p1_estimate": 2000.9351084632506,
+            "p5_estimate": 2006.065174240801,
+            "p10_estimate": 2012.4777564627395,
+            "p25_estimate": 2031.7155031285542,
+            "p50_estimate": 2048.0,
+            "p75_estimate": 2048.0,
+            "p90_estimate": 2048.0,
+            "p95_estimate": 2048.0,
+            "p99_estimate": 2048.0
+          },
+          "buckets": {
+            "1": 0,
+            "2": 0,
+            "4": 0,
+            "8": 0,
+            "16": 0,
+            "32": 0,
+            "64": 0,
+            "128": 0,
+            "256": 0,
+            "512": 0,
+            "1024": 0,
+            "2048": 4674,
+            "4096": 4674,
+            "8192": 4674,
+            "16384": 4674,
+            "32768": 4674,
+            "+Inf": 4674
+          }
+        }
+      ]
+    },
+    "insystem_steps": {
+      "type": "counter",
+      "description": "Engine steps run.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "total": 4674.0,
+            "rate": 6.789857015873838
+          }
+        }
+      ]
+    },
+    "insystem_steps_in_flight": {
+      "type": "gauge",
+      "description": "Engine steps submitted and not yet returned.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "avg": 0.9955467590301831,
+            "min": 0.0,
+            "max": 1.0,
+            "std": 0.06660033312166432,
+            "p1": 1.0,
+            "p5": 1.0,
+            "p10": 1.0,
+            "p25": 1.0,
+            "p50": 1.0,
+            "p75": 1.0,
+            "p90": 1.0,
+            "p95": 1.0,
+            "p99": 1.0
+          }
+        }
+      ]
+    },
+    "insystem_time_to_first_token_seconds": {
+      "type": "histogram",
+      "description": "From request arrival to its first token.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "stats": {
+            "count": 132,
+            "sum": 40430.937534793,
+            "avg": 306.2949813241894,
+            "count_rate": 0.19175462689245754,
+            "sum_rate": 58.73347986285219,
+            "p1_estimate": 4.77962100899379,
+            "p5_estimate": 14.06408102632124,
+            "p10_estimate": 33.803718215010164,
+            "p25_estimate": 90.80023673537228,
+            "p50_estimate": 292.91895278305356,
+            "p75_estimate": 495.0376688307348,
+            "p90_estimate": 616.3088984593435,
+            "p95_estimate": 656.7326416688798,
+            "p99_estimate": 689.0716362365088
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 0,
+            "0.075": 0,
+            "0.1": 0,
+            "0.15": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 0,
+            "0.75": 0,
+            "1": 0,
+            "2.5": 1,
+            "5": 2,
+            "10": 6,
+            "20": 9,
+            "40": 16,
+            "80": 31,
+            "+Inf": 132
+          }
+        }
+      ]
+    },
+    "vllm:e2e_request_latency_seconds": {
+      "type": "histogram",
+      "description": "From request arrival to its last token.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "count": 132,
+            "sum": 40430.94188332901,
+            "avg": 306.29501426764404,
+            "count_rate": 0.19175462689245754,
+            "sum_rate": 58.73348617991204,
+            "p1_estimate": 4.779645759335189,
+            "p5_estimate": 14.064107907171246,
+            "p10_estimate": 33.80375316964672,
+            "p25_estimate": 90.800237913482,
+            "p50_estimate": 292.9189760086448,
+            "p75_estimate": 495.0377141038077,
+            "p90_estimate": 616.3089569609053,
+            "p95_estimate": 656.7327045799378,
+            "p99_estimate": 689.0717026751639
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 0,
+            "0.075": 0,
+            "0.1": 0,
+            "0.15": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 0,
+            "0.75": 0,
+            "1": 0,
+            "2.5": 1,
+            "5": 2,
+            "10": 6,
+            "20": 9,
+            "40": 16,
+            "80": 31,
+            "+Inf": 132
+          }
+        }
+      ]
+    },
+    "vllm:generation_tokens": {
+      "type": "counter",
+      "description": "Tokens generated for finished requests.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 132.0,
+            "rate": 0.19175462689245754
+          }
+        }
+      ]
+    },
+    "vllm:gpu_cache_usage_perc": {
+      "type": "gauge",
+      "description": "Share of KV cache blocks in use, over all groups.",
+      "unit": "percent",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "avg": 0.012343251893660886,
+            "min": 0.0,
+            "max": 0.02826184018499145,
+            "std": 0.005713870311012874,
+            "p1": 0.0019058916040810114,
+            "p5": 0.0032886626105383954,
+            "p10": 0.004761397031873726,
+            "p25": 0.00794343633589012,
+            "p50": 0.012121737160221469,
+            "p75": 0.01659658405581732,
+            "p90": 0.020001865907864125,
+            "p95": 0.021954405208548522,
+            "p99": 0.02505581063700757
+          }
+        }
+      ]
+    },
+    "vllm:inter_token_latency_seconds": {
+      "type": "histogram",
+      "description": "Between consecutive output tokens.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "count": 0
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 0,
+            "0.075": 0,
+            "0.1": 0,
+            "0.15": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 0,
+            "0.75": 0,
+            "1": 0,
+            "2.5": 0,
+            "5": 0,
+            "10": 0,
+            "20": 0,
+            "40": 0,
+            "80": 0,
+            "+Inf": 0
+          }
+        }
+      ]
+    },
+    "vllm:kv_cache_usage_perc": {
+      "type": "gauge",
+      "description": "Share of KV cache blocks in use, over all groups.",
+      "unit": "percent",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "avg": 0.012343251893660886,
+            "min": 0.0,
+            "max": 0.02826184018499145,
+            "std": 0.005713870311012874,
+            "p1": 0.0019058916040810114,
+            "p5": 0.0032886626105383954,
+            "p10": 0.004761397031873726,
+            "p25": 0.00794343633589012,
+            "p50": 0.012121737160221469,
+            "p75": 0.01659658405581732,
+            "p90": 0.020001865907864125,
+            "p95": 0.021954405208548522,
+            "p99": 0.02505581063700757
+          }
+        }
+      ]
+    },
+    "vllm:num_preemptions": {
+      "type": "counter",
+      "description": "Sequences preempted for KV room.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 0.0,
+            "rate": 0.0
+          }
+        }
+      ]
+    },
+    "vllm:num_requests_running": {
+      "type": "gauge",
+      "description": "Requests being computed.",
+      "unit": "requests",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "avg": 1.0306778822365166,
+            "min": 0.0,
+            "max": 2.0,
+            "std": 0.1966274701824858,
+            "p1": 1.0,
+            "p5": 1.0,
+            "p10": 1.0,
+            "p25": 1.0,
+            "p50": 1.0,
+            "p75": 1.0,
+            "p90": 1.0,
+            "p95": 1.0,
+            "p99": 2.0
+          }
+        }
+      ]
+    },
+    "vllm:num_requests_waiting": {
+      "type": "gauge",
+      "description": "Requests queued for admission.",
+      "unit": "requests",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "avg": 57.65413161801089,
+            "min": 0.0,
+            "max": 125.0,
+            "std": 32.29585724284146,
+            "p1": 0.0,
+            "p5": 6.0,
+            "p10": 14.0,
+            "p25": 32.0,
+            "p50": 56.0,
+            "p75": 82.0,
+            "p90": 102.0,
+            "p95": 115.0,
+            "p99": 123.79999999999995
+          }
+        }
+      ]
+    },
+    "vllm:prefix_cache_hits": {
+      "type": "counter",
+      "description": "Prompt tokens of finished requests found in the prefix cache.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 154400.0,
+            "rate": 224.29480600148065
+          }
+        }
+      ]
+    },
+    "vllm:prefix_cache_queries": {
+      "type": "counter",
+      "description": "Prompt tokens of finished requests.",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 9725793.0,
+            "rate": 14128.528848092994
+          }
+        }
+      ]
+    },
+    "vllm:prompt_tokens": {
+      "type": "counter",
+      "description": "Prompt tokens of finished requests.",
+      "unit": "tokens",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 9725793.0,
+            "rate": 14128.528848092994
+          }
+        }
+      ]
+    },
+    "vllm:request_success": {
+      "type": "counter",
+      "description": "Requests finished, by reason.",
+      "unit": "requests",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "finished_reason": "length",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "total": 131.0,
+            "rate": 0.19091470195210544
+          }
+        }
+      ]
+    },
+    "vllm:time_per_output_token_seconds": {
+      "type": "histogram",
+      "description": "Between consecutive output tokens.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "count": 0
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 0,
+            "0.075": 0,
+            "0.1": 0,
+            "0.15": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 0,
+            "0.75": 0,
+            "1": 0,
+            "2.5": 0,
+            "5": 0,
+            "10": 0,
+            "20": 0,
+            "40": 0,
+            "80": 0,
+            "+Inf": 0
+          }
+        }
+      ]
+    },
+    "vllm:time_to_first_token_seconds": {
+      "type": "histogram",
+      "description": "From request arrival to its first token.",
+      "unit": "seconds",
+      "series": [
+        {
+          "endpoint_url": "http://localhost:8000/metrics",
+          "labels": {
+            "engine": "0",
+            "model_name": "openai/gpt-oss-20b"
+          },
+          "stats": {
+            "count": 132,
+            "sum": 40430.937534793,
+            "avg": 306.2949813241894,
+            "count_rate": 0.19175462689245754,
+            "sum_rate": 58.73347986285219,
+            "p1_estimate": 4.77962100899379,
+            "p5_estimate": 14.06408102632124,
+            "p10_estimate": 33.803718215010164,
+            "p25_estimate": 90.80023673537228,
+            "p50_estimate": 292.91895278305356,
+            "p75_estimate": 495.0376688307348,
+            "p90_estimate": 616.3088984593435,
+            "p95_estimate": 656.7326416688798,
+            "p99_estimate": 689.0716362365088
+          },
+          "buckets": {
+            "0.001": 0,
+            "0.0025": 0,
+            "0.005": 0,
+            "0.01": 0,
+            "0.025": 0,
+            "0.05": 0,
+            "0.075": 0,
+            "0.1": 0,
+            "0.15": 0,
+            "0.2": 0,
+            "0.3": 0,
+            "0.5": 0,
+            "0.75": 0,
+            "1": 0,
+            "2.5": 1,
+            "5": 2,
+            "10": 6,
+            "20": 9,
+            "40": 16,
+            "80": 31,
+            "+Inf": 132
+          }
+        }
+      ]
+    }
+  },
+  "input_config": {
+    "models": {
+      "items": [
+        {
+          "name": "openai/gpt-oss-20b"
+        }
+      ]
+    },
+    "endpoint": {
+      "urls": [
+        "http://localhost:8000"
+      ],
+      "type": "chat",
+      "streaming": true,
+      "use_server_token_count": true
+    },
+    "datasets": [
+      {
+        "name": "main",
+        "type": "public",
+        "dataset": "semianalysis_cc_traces_weka_062126",
+        "random_seed": 20260707,
+        "max_context_length": 131072
+      }
+    ],
+    "phases": [
+      {
+        "name": "profiling",
+        "kind": "profiling",
+        "type": "concurrency",
+        "duration": 900.0,
+        "concurrency": 128,
+        "grace_period": 30.0,
+        "timing_mode": "agentic_replay",
+        "trajectory_start_min_ratio": 0.0,
+        "trajectory_start_max_ratio": 1.0,
+        "system_idle_gap_cap_seconds": 10.0
+      }
+    ],
+    "artifacts": {
+      "dir": "/home/lab/insystem/local/gap/insystem-full/agentx-c128",
+      "auto_plot": false,
+      "plot_required": false
+    },
+    "tokenizer": {
+      "name": "openai/gpt-oss-20b"
+    },
+    "gpu_telemetry": {
+      "enabled": true
+    },
+    "server_metrics": {
+      "enabled": true,
+      "urls": [],
+      "formats": [
+        "json",
+        "csv"
+      ]
+    },
+    "network_latency": {
+      "enabled": false
+    },
+    "otel": {},
+    "mlflow": {},
+    "wandb": {},
+    "runtime": {
+      "ui": "simple"
+    },
+    "scenario": "inferencex-agentx-mvp"
+  }
+}
